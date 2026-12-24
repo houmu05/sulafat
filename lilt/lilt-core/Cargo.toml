@@ -1,0 +1,15 @@
+[package]
+name = "lilt-core"
+description = "Lilt: the engine implementing the native UI protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bern.workspace = true
+lilt-protocol.workspace = true
+lilt-domain.workspace = true
+lilt-audio.workspace = true
+lofty = "0.22"
+walkdir = "2"

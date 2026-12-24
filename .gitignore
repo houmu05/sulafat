@@ -1,0 +1,22 @@
+# Toolchains, local caches and restored dependencies (never source)
+/.tools/
+/.lilt-demo/
+/desktop/node_modules/
+/desktop/.tools/
+/lilt/target/
+/lilt/target-*/
+
+# Release staging, archives and smoke-test leftovers (reproducible build outputs)
+/artifacts/release/
+/.build-*/
+/.smoke-*/
+
+# Local diagnostics and audit logs
+*.log
+*.tmp
+*.bak
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini

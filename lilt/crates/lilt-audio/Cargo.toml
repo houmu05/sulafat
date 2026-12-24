@@ -1,0 +1,14 @@
+[package]
+name = "lilt-audio"
+description = "Decode, resample and play local audio for Lilt without UI or database dependencies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cpal = "0.16"
+rubato = "0.16"
+rtrb = "0.3"
+symphonia = { version = "0.5.4", features = ["all"] }
+thiserror = "2"

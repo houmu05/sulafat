@@ -1,0 +1,52 @@
+const ICONS = {
+  logo: '<path d="M4 5.5 11.2 3v13.7L4 19.2V5.5Z" fill="currentColor" stroke="none"/><path d="m12.8 7.2 7.2-2.5v12.8l-7.2 2.5V7.2Z" fill="currentColor" stroke="none" opacity=".55"/><path d="M7.8 9.1v6.5" stroke="#0e0d13" stroke-width="1.5" stroke-linecap="round"/>',
+  home: '<path d="M3.5 10.7 12 3.6l8.5 7.1"/><path d="M5.5 9.4v10.4h13V9.4"/><path d="M9.8 19.8v-6.2h4.4v6.2"/>',
+  search: '<circle cx="10.7" cy="10.7" r="6.7"/><path d="m15.8 15.8 4.4 4.4"/>',
+  library: '<path d="M4.5 5.2v13.6"/><path d="M8 4v16"/><rect x="11.2" y="5" width="8.3" height="14" rx="2"/><path d="M14 9.1h2.7"/><path d="M14 12h2.7"/>',
+  heart: '<path d="M20.5 8.7c0 5.3-8.5 10.3-8.5 10.3S3.5 14 3.5 8.7A4.6 4.6 0 0 1 12 6.2a4.6 4.6 0 0 1 8.5 2.5Z"/>',
+  heartFilled: '<path d="M20.5 8.7c0 5.3-8.5 10.3-8.5 10.3S3.5 14 3.5 8.7A4.6 4.6 0 0 1 12 6.2a4.6 4.6 0 0 1 8.5 2.5Z" fill="currentColor" stroke="none"/>',
+  settings: '<circle cx="12" cy="12" r="3.2"/><path d="M19.3 13.8a7.7 7.7 0 0 0 0-3.6l2-1.5-2-3.4-2.4.9a8 8 0 0 0-3.1-1.8L13.3 2h-4l-.5 2.4a8 8 0 0 0-3.1 1.8l-2.4-.9-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3.6l-2 1.5 2 3.4 2.4-.9a8 8 0 0 0 3.1 1.8l.5 2.4h4l.5-2.4a8 8 0 0 0 3.1-1.8l2.4.9 2-3.4-2-1.5Z" transform="translate(1.2) scale(.9)"/>',
+  play: '<path d="M8.2 5.2v13.6L19.5 12 8.2 5.2Z" fill="currentColor" stroke="none"/>',
+  pause: '<rect x="6.8" y="5" width="3.8" height="14" rx="1.2" fill="currentColor" stroke="none"/><rect x="13.4" y="5" width="3.8" height="14" rx="1.2" fill="currentColor" stroke="none"/>',
+  previous: '<path d="M6 5.5v13"/><path d="M19 6.2v11.6L9.1 12 19 6.2Z" fill="currentColor" stroke="none"/>',
+  next: '<path d="M18 5.5v13"/><path d="M5 6.2v11.6L14.9 12 5 6.2Z" fill="currentColor" stroke="none"/>',
+  repeat: '<path d="m17 2.7 3.4 3.4L17 9.5"/><path d="M3.7 11.2V9.6a3.5 3.5 0 0 1 3.5-3.5h13"/><path d="m7 21.3-3.4-3.4L7 14.5"/><path d="M20.3 12.8v1.6a3.5 3.5 0 0 1-3.5 3.5h-13"/>',
+  repeatOne: '<path d="m17 2.7 3.4 3.4L17 9.5"/><path d="M3.7 11.2V9.6a3.5 3.5 0 0 1 3.5-3.5h13"/><path d="m7 21.3-3.4-3.4L7 14.5"/><path d="M20.3 12.8v1.6a3.5 3.5 0 0 1-3.5 3.5h-13"/><path d="M11.2 9.3 12.8 8v8" stroke-width="1.6"/>',
+  shuffle: '<path d="M3.7 6.8h3.2c4.3 0 6.5 10.4 10.5 10.4h2.8"/><path d="m17.4 14.3 3 2.9-3 2.9"/><path d="M3.7 17.2h3.2c1.7 0 3-1.6 4.4-3.7"/><path d="M13.8 9.7c1.1-1.7 2.3-2.9 3.6-2.9h2.8"/><path d="m17.4 3.9 3 2.9-3 2.9"/>',
+  volume: '<path d="M4 9.2h3.4L12 5v14l-4.6-4.2H4V9.2Z"/><path d="M15.2 8.4a5.2 5.2 0 0 1 0 7.2"/><path d="M17.8 5.8a8.8 8.8 0 0 1 0 12.4"/>',
+  volumeMute: '<path d="M4 9.2h3.4L12 5v14l-4.6-4.2H4V9.2Z"/><path d="m16 9 5 6"/><path d="m21 9-5 6"/>',
+  queue: '<path d="M4 6h11"/><path d="M4 11h11"/><path d="M4 16h7"/><path d="M18.5 11v8.1"/><ellipse cx="16.2" cy="19.2" rx="2.3" ry="1.8"/><path d="M18.5 11.2 22 10"/>',
+  expand: '<path d="M8.5 3.5h-5v5"/><path d="M15.5 3.5h5v5"/><path d="M20.5 15.5v5h-5"/><path d="M3.5 15.5v5h5"/>',
+  collapse: '<path d="M3.5 8.5h5v-5"/><path d="M20.5 8.5h-5v-5"/><path d="M15.5 20.5v-5h5"/><path d="M8.5 20.5v-5h-5"/>',
+  plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+  more: '<circle cx="5" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.3" fill="currentColor" stroke="none"/>',
+  clock: '<circle cx="12" cy="12" r="8.6"/><path d="M12 7.2v5.2l3.3 2"/>',
+  chevronLeft: '<path d="m14.6 5.8-6.3 6.2 6.3 6.2"/>',
+  chevronRight: '<path d="m9.4 5.8 6.3 6.2-6.3 6.2"/>',
+  chevronDown: '<path d="m5.8 9.4 6.2 6.3 6.2-6.3"/>',
+  arrowLeft: '<path d="M19.5 12h-15"/><path d="m10.2 5.7-6.3 6.3 6.3 6.3"/>',
+  arrowRight: '<path d="M4.5 12h15"/><path d="m13.8 5.7 6.3 6.3-6.3 6.3"/>',
+  sparkles: '<path d="m12 3 1.7 5.2L19 10l-5.3 1.8L12 17l-1.7-5.2L5 10l5.3-1.8L12 3Z"/><path d="m19 15 .7 2.1 2.1.7-2.1.7L19 21l-.7-2.5-2.1-.7 2.1-.7L19 15Z"/><path d="m5 3 .6 1.8 1.8.6-1.8.6L5 7.8l-.6-1.8-1.8-.6 1.8-.6L5 3Z"/>',
+  music: '<path d="M9 17.6V5.4l10-2v12.4"/><ellipse cx="6.5" cy="18" rx="2.6" ry="2.1"/><ellipse cx="16.5" cy="16" rx="2.6" ry="2.1"/>',
+  folder: '<path d="M3.4 7.2a2 2 0 0 1 2-2h4l2.1 2.4h7.1a2 2 0 0 1 2 2v7.9a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2V7.2Z"/>',
+  refresh: '<path d="M20 7.2v4.3h-4.3"/><path d="M4 16.8v-4.3h4.3"/><path d="M6.2 8.2a6.9 6.9 0 0 1 11.6-1l2.2 4.3"/><path d="M17.8 15.8a6.9 6.9 0 0 1-11.6 1L4 12.5"/>',
+  offline: '<path d="M4 4.5 20 20.5"/><path d="M8.3 5.9A9.2 9.2 0 0 1 12 5.1c4.4 0 8.4 2.6 8.4 6.8 0 1.4-.6 2.8-1.5 4"/><path d="M15.2 18.3c-1 .5-2.1.9-3.2.9-4.4 0-8.4-2.6-8.4-6.8 0-1.5.7-3 1.7-4.2"/><circle cx="12" cy="18.6" r="1.1" fill="currentColor" stroke="none"/>',
+  online: '<path d="M4.1 9.7a12 12 0 0 1 15.8 0"/><path d="M7.2 13.1a7.3 7.3 0 0 1 9.6 0"/><path d="M10.4 16.4a2.6 2.6 0 0 1 3.2 0"/><circle cx="12" cy="19.2" r="1" fill="currentColor" stroke="none"/>',
+  check: '<path d="m4.7 12.6 4.4 4.3L19.3 6.6"/>',
+  close: '<path d="m5.7 5.7 12.6 12.6"/><path d="M18.3 5.7 5.7 18.3"/>',
+  lyrics: '<path d="M5 5.5h9.3a3.2 3.2 0 0 1 3.2 3.2v3.8a3.2 3.2 0 0 1-3.2 3.2H9l-4 3V5.5Z"/><path d="M7.5 9.2h6.8"/><path d="M7.5 12.2h4.2"/>',
+  external: '<path d="M13.5 4h6.5v6.5"/><path d="M20 4 10.2 13.8"/><path d="M18.4 14.1v4.6a1.8 1.8 0 0 1-1.8 1.8H5.1a1.8 1.8 0 0 1-1.8-1.8V7.2a1.8 1.8 0 0 1 1.8-1.8h4.6"/>',
+  info: '<circle cx="12" cy="12" r="8.9"/><path d="M12 10.8v5.3"/><circle cx="12" cy="7.6" r="1" fill="currentColor" stroke="none"/>',
+  copy: '<rect x="8.2" y="8.2" width="11.5" height="11.5" rx="2"/><path d="M15.8 8.2V6.3a2 2 0 0 0-2-2H6.3a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h1.9"/>',
+  disc: '<circle cx="12" cy="12" r="8.9"/><circle cx="12" cy="12" r="2.2"/><path d="M12 3.1a8.9 8.9 0 0 1 8.9 8.9" opacity=".35"/>',
+  list: '<path d="M8.3 6.3h11.3"/><path d="M8.3 12h11.3"/><path d="M8.3 17.7h11.3"/><circle cx="4.4" cy="6.3" r="1" fill="currentColor" stroke="none"/><circle cx="4.4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.4" cy="17.7" r="1" fill="currentColor" stroke="none"/>',
+  wave: '<path d="M3.5 12h2.2l1.8-5.4 3 11 2.8-13 2.7 10.2 2-5.8 1.3 3h1.9"/>',
+  ban: '<circle cx="12" cy="12" r="8.9"/><path d="m5.7 5.7 12.6 12.6"/>',
+};
+
+export function icon(name, size = 20, className = '') {
+  const body = ICONS[name] ?? ICONS.music;
+  return `<svg class="icon ${className}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
+}
+
+export const ICON_NAMES = Object.keys(ICONS);

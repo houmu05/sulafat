@@ -1,0 +1,11 @@
+[package]
+name = "gate-ui"
+description = "Gate: the interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bern.workspace = true
+gate-protocol.workspace = true

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["gate-protocol", "gate-core", "gate-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+bern = { version = "0.7.1" }
+gate-protocol = { path = "gate-protocol" }
+
+# writable probe

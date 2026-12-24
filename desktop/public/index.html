@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b0b11" />
+    <title>Sulafat · 天琴 — 本地优先音乐播放器</title>
+    <link rel="icon" href="/assets/sulafat.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/assets/sulafat-256.png" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="ambient-bg" aria-hidden="true"></div>
+    <div id="app-shell" class="app-shell">
+      <aside id="sidebar" class="sidebar" aria-label="导航"></aside>
+      <div class="main-shell">
+        <header id="topbar" class="topbar"></header>
+        <main id="view-root" class="view-root" aria-label="主内容" tabindex="-1"></main>
+      </div>
+      <footer id="player-dock" class="player-dock" aria-label="播放控制"></footer>
+    </div>
+    <div id="overlay-root"></div>
+    <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+    <audio id="audio" preload="metadata"></audio>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

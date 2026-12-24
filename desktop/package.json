@@ -1,0 +1,1 @@
+{"name":"lilt-desktop","version":"0.2.0","private":true,"type":"module","description":"Lilt local-first desktop music player","scripts":{"start":"node src/server.js","cli":"node src/cli.js","test":"node test/run.js"},"bin":{"lilt":"./src/cli.js"},"dependencies":{"music-metadata":"^13.6.5"}}

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "lilt-protocol",
+    "lilt-core",
+    "lilt-ui",
+    "crates/lilt-domain",
+    "crates/lilt-audio",
+    "crates/lilt-lua",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+bern = { version = "0.7.1" }
+lilt-protocol = { path = "lilt-protocol" }
+lilt-domain = { path = "crates/lilt-domain" }
+lilt-audio = { path = "crates/lilt-audio" }
+lilt-lua = { path = "crates/lilt-lua" }

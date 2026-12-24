@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">Sulafat / 天琴</title>
+  <desc id="desc">深墨色圆角底上，两片玫红与暖金的琴翼，中间一颗浅金四芒星。</desc>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d1523"/><stop offset="1" stop-color="#08090f"/>
+    </linearGradient>
+    <radialGradient id="bloom" cx="58%" cy="39%" r="56%">
+      <stop offset="0" stop-color="#ff8099" stop-opacity=".22"/><stop offset="1" stop-color="#ff8099" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rose" gradientUnits="userSpaceOnUse" x1="0" y1="38" x2="0" y2="220">
+      <stop offset="0" stop-color="#ffc0d7"/><stop offset="1" stop-color="#ff4f8a"/>
+    </linearGradient>
+    <linearGradient id="ember" gradientUnits="userSpaceOnUse" x1="0" y1="39" x2="0" y2="221">
+      <stop offset="0" stop-color="#ffd391"/><stop offset="1" stop-color="#ed5d91"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#ink)"/>
+  <rect width="256" height="256" rx="58" fill="url(#bloom)"/>
+  <path d="M43 69 116 38v150L43 220Z" fill="url(#rose)"/>
+  <path d="m140 72 73-33v149l-73 33Z" fill="url(#ember)"/>
+  <path d="M78 94v89" fill="none" stroke="#4a132d" stroke-width="6.2" stroke-linecap="round" opacity=".9"/>
+  <path d="M177 98v82" fill="none" stroke="#6c2b21" stroke-width="5" stroke-linecap="round" opacity=".82"/>
+  <path d="M128 44.5 130.4 52.6 138.5 55 130.4 57.4 128 65.5 125.6 57.4 117.5 55 125.6 52.6Z" fill="#ffecbb"/>
+  <rect x="4" y="4" width="248" height="248" rx="54" fill="none" stroke="#fff" stroke-opacity=".094"/>
+</svg>
