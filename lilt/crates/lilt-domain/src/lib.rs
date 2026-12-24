@@ -1,7 +1,7 @@
 //! Pure, UI-independent player rules and text normalisation.
 
-use serde::{Deserialize, Serialize};
 use pinyin::ToPinyin;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 
@@ -17,17 +17,31 @@ pub struct Track {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackOrigin {
-    Local { path: String },
-    Remote { plugin: String, provider: String, item_id: String },
+    Local {
+        path: String,
+    },
+    Remote {
+        plugin: String,
+        provider: String,
+        item_id: String,
+    },
 }
 
 impl Track {
     pub fn display_artist(&self) -> &str {
-        if self.artist.trim().is_empty() { "未知艺术家" } else { &self.artist }
+        if self.artist.trim().is_empty() {
+            "未知艺术家"
+        } else {
+            &self.artist
+        }
     }
 
     pub fn display_album(&self) -> &str {
-        if self.album.trim().is_empty() { "未知专辑" } else { &self.album }
+        if self.album.trim().is_empty() {
+            "未知专辑"
+        } else {
+            &self.album
+        }
     }
 }
 
@@ -120,7 +134,11 @@ impl Queue {
 
     pub fn replace(&mut self, items: Vec<Track>, start: usize) {
         self.items = items;
-        self.current = if start < self.items.len() { Some(start) } else { None };
+        self.current = if start < self.items.len() {
+            Some(start)
+        } else {
+            None
+        };
         self.reset_shuffle();
     }
 
@@ -219,7 +237,10 @@ impl Queue {
             .filter(|i| Some(*i) != self.current)
             .collect();
         for i in (1..order.len()).rev() {
-            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.rng = self
+                .rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let j = ((self.rng >> 33) as usize) % (i + 1);
             order.swap(i, j);
         }
@@ -237,8 +258,13 @@ pub struct SearchFields {
 }
 
 pub fn normalize(input: &str) -> String {
-    input.nfkc().flat_map(char::to_lowercase).collect::<String>()
-        .split_whitespace().collect::<Vec<_>>().join(" ")
+    input
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Romanise Han characters for search keys and deterministic Chinese pinyin ordering.
@@ -280,8 +306,15 @@ pub fn search_fields(title: &str, artist: &str, album: &str) -> SearchFields {
         album_sort: format!("{} {}", album_full, album_norm),
         search: format!(
             "{} {} {} {} {} {} {} {} {}",
-            title_norm, artist_norm, album_norm,
-            title_full, title_initials, artist_full, artist_initials, album_full, album_initials
+            title_norm,
+            artist_norm,
+            album_norm,
+            title_full,
+            title_initials,
+            artist_full,
+            artist_initials,
+            album_full,
+            album_initials
         ),
     }
 }
@@ -289,7 +322,11 @@ pub fn search_fields(title: &str, artist: &str, album: &str) -> SearchFields {
 pub fn format_duration(ms: u64) -> String {
     let total = ms / 1000;
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 pub fn format_ms(ms: u64) -> String {
@@ -308,8 +345,14 @@ mod tests {
 
     fn track(id: &str) -> Track {
         Track {
-            id: id.into(), title: id.into(), artist: "A".into(), album: "B".into(),
-            duration_ms: 1000, origin: TrackOrigin::Local { path: String::new() },
+            id: id.into(),
+            title: id.into(),
+            artist: "A".into(),
+            album: "B".into(),
+            duration_ms: 1000,
+            origin: TrackOrigin::Local {
+                path: String::new(),
+            },
         }
     }
 
@@ -335,13 +378,21 @@ mod tests {
         let first = q.next_index(true).unwrap();
         let second = q.next_index(true).unwrap();
         let third = q.next_index(true).unwrap();
-        assert_eq!([first, second, third].iter().copied().collect::<std::collections::BTreeSet<_>>(), [1, 2, 3].into_iter().collect());
+        assert_eq!(
+            [first, second, third]
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [1, 2, 3].into_iter().collect()
+        );
         assert_eq!(q.previous_index(), Some(second));
         assert_eq!(q.previous_index(), Some(first));
         assert_eq!(q.previous_index(), Some(0));
         // Refill never repeats current immediately and contains every other index.
         let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..3 { seen.insert(q.next_index(true).unwrap()); }
+        for _ in 0..3 {
+            seen.insert(q.next_index(true).unwrap());
+        }
         assert_eq!(seen, [1, 2, 3].into_iter().collect());
     }
 

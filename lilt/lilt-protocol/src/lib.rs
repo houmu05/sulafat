@@ -4,9 +4,93 @@
 pub mod lilt {
     use bern::prelude::*;
 
+    /// The pages of the Sulafat shell.
+    #[value]
+    pub enum Page {
+        #[label(tr! { "zh-Hans" => "首页", "en" => "Home" })]
+        Home,
+        #[label(tr! { "zh-Hans" => "搜索", "en" => "Search" })]
+        Search,
+        #[label(tr! { "zh-Hans" => "曲库", "en" => "Library" })]
+        Library,
+        #[label(tr! { "zh-Hans" => "专辑", "en" => "Album" })]
+        Album,
+        #[label(tr! { "zh-Hans" => "艺术家", "en" => "Artist" })]
+        Artist,
+        #[label(tr! { "zh-Hans" => "正在播放", "en" => "Now Playing" })]
+        NowPlaying,
+        #[label(tr! { "zh-Hans" => "歌单", "en" => "Playlists" })]
+        Playlists,
+        #[label(tr! { "zh-Hans" => "歌单详情", "en" => "Playlist" })]
+        PlaylistDetail,
+        #[label(tr! { "zh-Hans" => "设置", "en" => "Settings" })]
+        Settings,
+    }
+
+    /// Tabs of the music library.
+    #[value]
+    pub enum LibraryTab {
+        #[label(tr! { "zh-Hans" => "本地音乐", "en" => "Local music" })]
+        Tracks,
+        #[label(tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" })]
+        Favorites,
+        #[label(tr! { "zh-Hans" => "专辑", "en" => "Albums" })]
+        Albums,
+        #[label(tr! { "zh-Hans" => "艺术家", "en" => "Artists" })]
+        Artists,
+    }
+
+    /// Categories of search results.
+    #[value]
+    pub enum SearchTab {
+        #[label(tr! { "zh-Hans" => "全部", "en" => "All" })]
+        All,
+        #[label(tr! { "zh-Hans" => "歌曲", "en" => "Songs" })]
+        Songs,
+        #[label(tr! { "zh-Hans" => "专辑", "en" => "Albums" })]
+        Albums,
+        #[label(tr! { "zh-Hans" => "艺术家", "en" => "Artists" })]
+        Artists,
+        #[label(tr! { "zh-Hans" => "来源", "en" => "Sources" })]
+        Sources,
+    }
+
+    /// Sorting of the local library, favorites and the queue.
+    #[value]
+    pub enum SortKey {
+        #[label(tr! { "zh-Hans" => "加入时间", "en" => "Date added" })]
+        Added,
+        #[label(tr! { "zh-Hans" => "歌曲名", "en" => "Title" })]
+        Title,
+        #[label(tr! { "zh-Hans" => "歌手名", "en" => "Artist" })]
+        Artist,
+        #[label(tr! { "zh-Hans" => "收藏时间", "en" => "Date favorited" })]
+        FavoriteTime,
+    }
+
+    /// Sections of Settings.
+    #[value]
+    pub enum SettingsSection {
+        #[label(tr! { "zh-Hans" => "设置", "en" => "Settings" })]
+        Overview,
+        #[label(tr! { "zh-Hans" => "外观", "en" => "Appearance" })]
+        Appearance,
+        #[label(tr! { "zh-Hans" => "音频", "en" => "Audio" })]
+        Audio,
+        #[label(tr! { "zh-Hans" => "插件", "en" => "Plugins" })]
+        Plugins,
+        #[label(tr! { "zh-Hans" => "存储", "en" => "Storage" })]
+        Storage,
+        #[label(tr! { "zh-Hans" => "关于", "en" => "About" })]
+        About,
+    }
+
+    /// One row of the local library.
     #[value]
     pub struct TrackRow {
         pub id: String,
+        #[content]
+        pub index: String,
         #[content]
         pub title: String,
         #[content]
@@ -15,12 +99,125 @@ pub mod lilt {
         pub album: String,
         #[content]
         pub duration: String,
+        pub favorite: bool,
+    }
+
+    /// One album card.
+    #[value]
+    pub struct AlbumCard {
+        pub id: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub count: String,
+        pub cover: MediaSource,
+        pub has_cover: bool,
+    }
+
+    /// One artist card.
+    #[value]
+    pub struct ArtistRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub count: String,
+        #[content]
+        pub album_count: String,
+        pub cover: MediaSource,
+        pub has_cover: bool,
+    }
+
+    /// One source row in Search → Sources.
+    #[value]
+    pub struct SourceRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub detail: String,
+        pub active: bool,
+    }
+
+    /// One user playlist.
+    #[value]
+    pub struct PlaylistRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub description: String,
+        #[content]
+        pub count: String,
+    }
+
+    /// One entry of the playback queue.
+    #[value]
+    pub struct QueueRow {
+        pub id: String,
+        #[content]
+        pub index_label: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub duration: String,
+        pub position: i64,
+        pub active: bool,
+    }
+
+    /// One lyric line, with the time the engine keeps for highlighting.
+    #[value]
+    pub struct LyricLine {
+        pub id: String,
+        #[content]
+        pub text: String,
+        pub active: bool,
+    }
+
+    /// One locally installed Luau plugin, listed in Settings.
+    #[value]
+    pub struct PluginRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub version: String,
+        #[content]
+        pub status: String,
+        #[content]
+        pub permissions: String,
+        #[content]
+        pub description: String,
+        pub ok: bool,
     }
 
     #[state]
     pub struct State {
         #[keyed(id)]
         pub tracks: Vec<TrackRow>,
+        #[keyed(id)]
+        pub albums: Vec<AlbumCard>,
+        #[keyed(id)]
+        pub artists: Vec<ArtistRow>,
+        #[keyed(id)]
+        pub recent: Vec<TrackRow>,
+        #[keyed(id)]
+        pub daily: Vec<TrackRow>,
+        #[keyed(id)]
+        pub playlists: Vec<PlaylistRow>,
+        #[keyed(id)]
+        pub queue_rows: Vec<QueueRow>,
+        #[keyed(id)]
+        pub sources: Vec<SourceRow>,
+        #[keyed(id)]
+        pub lyrics: Vec<LyricLine>,
+        #[keyed(id)]
+        pub plugins: Vec<PluginRow>,
         #[content]
         pub status: String,
         #[content]
@@ -30,34 +227,159 @@ pub mod lilt {
         #[content]
         pub query: String,
         pub scanning: bool,
+        pub page: Page,
+        pub library_tab: LibraryTab,
+        pub search_tab: SearchTab,
+        pub sort_key: SortKey,
+        pub settings_section: SettingsSection,
+        pub has_tracks: bool,
+        pub has_albums: bool,
+        pub has_artists: bool,
+        pub has_recent: bool,
+        pub has_daily: bool,
+        pub has_playlists: bool,
+        pub has_queue: bool,
         pub has_current: bool,
+        pub has_cover: bool,
+        pub has_hero_cover: bool,
+        pub has_lyrics: bool,
+        pub has_plugins: bool,
+        pub current_favorite: bool,
+        /// The album at the head of the home page.
+        pub hero_album: String,
+        #[content]
+        pub hero_title: String,
+        #[content]
+        pub hero_artist: String,
+        #[content]
+        pub hero_note: String,
+        /// Album detail fields.
+        #[content]
+        pub detail_id: String,
+        #[content]
+        pub detail_title: String,
+        #[content]
+        pub detail_artist: String,
+        #[content]
+        pub detail_count: String,
+        #[content]
+        pub detail_meta: String,
+        pub detail_cover: MediaSource,
+        pub detail_has_cover: bool,
+        /// Artist detail fields.
+        #[content]
+        pub artist_name: String,
+        #[content]
+        pub artist_meta: String,
+        /// Selected playlist fields.
+        #[content]
+        pub playlist_id: String,
+        #[content]
+        pub playlist_name: String,
+        #[content]
+        pub playlist_description: String,
+        #[content]
+        pub playlist_count: String,
+        /// The artwork of the current track, when the files carry one.
+        pub cover: MediaSource,
+        pub hero_cover: MediaSource,
+        pub current_id: String,
         #[content]
         pub current_title: String,
         #[content]
         pub current_artist: String,
+        #[content]
+        pub current_album: String,
+        #[content]
+        pub current_meta: String,
         #[content]
         pub position_label: String,
         #[content]
         pub duration_label: String,
         #[content]
         pub mode_label: String,
+        #[content]
+        pub library_count: String,
+        #[content]
+        pub page_label: String,
+        #[content]
+        pub queue_count: String,
+        #[content]
+        pub lyric_source: String,
+        #[content]
+        pub lyric_note: String,
+        /// JSON semantic palette derived from the current album artwork.
+        #[content]
+        pub palette: String,
         pub progress: i64,
         pub volume: i64,
         pub playing: bool,
+        pub has_prev: bool,
+        pub has_next: bool,
+        /// Whether the local Luau plugin list is enabled. Beta: listing only.
+        pub lua_enabled: bool,
+        #[content]
+        pub lua_status: String,
+        #[content]
+        pub plugin_dir: String,
     }
 
     #[commands]
     pub trait Commands {
+        /// Switch the visible page.
+        fn go(&mut self, page: Page) -> Result<(), CommandError>;
+        /// Return one level: album/artist -> library, playlist detail -> playlists.
+        fn back(&mut self) -> Result<(), CommandError>;
+        fn set_library_tab(&mut self, tab: LibraryTab) -> Result<(), CommandError>;
+        fn set_search_tab(&mut self, tab: SearchTab) -> Result<(), CommandError>;
+        fn set_sort(&mut self, key: SortKey) -> Result<(), CommandError>;
+        fn set_settings_section(&mut self, section: SettingsSection) -> Result<(), CommandError>;
         /// Start scanning a folder in the background. An empty folder means the default music folder.
         fn scan(&mut self, folder: String) -> Result<(), CommandError>;
+        /// Scan the folder the engine already holds.
+        fn rescan(&mut self) -> Result<(), CommandError>;
         fn search(&mut self, query: String) -> Result<(), CommandError>;
         fn clear_search(&mut self) -> Result<(), CommandError>;
         fn next_page(&mut self) -> Result<(), CommandError>;
         fn previous_page(&mut self) -> Result<(), CommandError>;
         /// Play the selected tracks in list order.
         fn play(&mut self, ids: Vec<String>) -> Result<(), CommandError>;
+        /// Play one row of the current list, queuing the whole visible list.
+        fn play_track(&mut self, id: String) -> Result<(), CommandError>;
+        /// Play every track of one album, in track order.
+        fn play_album(&mut self, album: String) -> Result<(), CommandError>;
         /// Play all currently filtered tracks from the first one.
         fn play_first(&mut self) -> Result<(), CommandError>;
+        /// Play one of the recently played tracks, queuing the recent list.
+        fn play_recent(&mut self, id: String) -> Result<(), CommandError>;
+        /// Play one of today's picks, queuing today's list.
+        fn play_daily(&mut self, id: String) -> Result<(), CommandError>;
+        fn toggle_favorite(&mut self, id: String) -> Result<(), CommandError>;
+        fn open_album(&mut self, album: String) -> Result<(), CommandError>;
+        fn open_artist(&mut self, artist: String) -> Result<(), CommandError>;
+        fn create_playlist(&mut self, name: String) -> Result<(), CommandError>;
+        fn open_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn rename_playlist(&mut self, id: String, name: String) -> Result<(), CommandError>;
+        fn delete_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn play_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn add_current_to_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn remove_from_playlist(
+            &mut self,
+            id: String,
+            track_id: String,
+        ) -> Result<(), CommandError>;
+        /// Move a track inside a playlist by -1 (up) or +1 (down).
+        fn move_playlist_track(
+            &mut self,
+            id: String,
+            track_id: String,
+            delta: i64,
+        ) -> Result<(), CommandError>;
+        /// Reorder the playback queue by title or artist. The current track keeps playing.
+        fn sort_queue(&mut self, key: SortKey) -> Result<(), CommandError>;
+        fn play_queue_at(&mut self, position: i64) -> Result<(), CommandError>;
+        fn remove_queue_at(&mut self, position: i64) -> Result<(), CommandError>;
+        fn move_queue_at(&mut self, position: i64, delta: i64) -> Result<(), CommandError>;
         fn toggle_pause(&mut self) -> Result<(), CommandError>;
         fn next_track(&mut self) -> Result<(), CommandError>;
         fn previous_track(&mut self) -> Result<(), CommandError>;
@@ -65,5 +387,9 @@ pub mod lilt {
         /// Seek to a position measured in thousandths of the track duration.
         fn seek(&mut self, permille: i64) -> Result<(), CommandError>;
         fn set_volume(&mut self, percent: i64) -> Result<(), CommandError>;
+        /// Turn the local Luau plugin loader on or off. This beta lists plugins only.
+        fn set_lua(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Scan the local plugin folder again while the Lua switch is on.
+        fn reload_plugins(&mut self) -> Result<(), CommandError>;
     }
 }

@@ -53,7 +53,9 @@ fn valid_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
         && segment != ".."
-        && segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub fn validate_manifest(manifest: &Manifest) -> Result<(), PluginError> {
@@ -61,10 +63,14 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), PluginError> {
         return Err(PluginError::Manifest("id has invalid characters".into()));
     }
     if !manifest.id.split('.').all(valid_segment) {
-        return Err(PluginError::Manifest("id must be dot-separated ASCII segments".into()));
+        return Err(PluginError::Manifest(
+            "id must be dot-separated ASCII segments".into(),
+        ));
     }
     if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
-        return Err(PluginError::Manifest("name and version must not be empty".into()));
+        return Err(PluginError::Manifest(
+            "name and version must not be empty".into(),
+        ));
     }
     if manifest.api_version != 1 {
         return Err(PluginError::ApiVersion(manifest.api_version));
@@ -77,7 +83,9 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), PluginError> {
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
         || manifest.entry.contains('\\')
     {
-        return Err(PluginError::Entry("entry must be a relative forward-slash Lua file".into()));
+        return Err(PluginError::Entry(
+            "entry must be a relative forward-slash Lua file".into(),
+        ));
     }
     if !manifest.entry.ends_with(".lua") {
         return Err(PluginError::Entry("entry must end in .lua".into()));
@@ -100,7 +108,10 @@ impl PluginSource {
         validate_manifest(&manifest)?;
         let entry_source = std::fs::read_to_string(root.join(&manifest.entry))
             .map_err(|e| PluginError::Entry(e.to_string()))?;
-        Ok(Self { manifest, entry_source })
+        Ok(Self {
+            manifest,
+            entry_source,
+        })
     }
 }
 
@@ -119,8 +130,10 @@ impl PluginRuntime {
         let host = lua.create_table().map_err(lua_error)?;
         host.set(
             "log",
-            lua.create_function(|_, (_level, _message, _fields): (String, String, Option<Value>)| Ok(()))
-                .map_err(lua_error)?,
+            lua.create_function(
+                |_, (_level, _message, _fields): (String, String, Option<Value>)| Ok(()),
+            )
+            .map_err(lua_error)?,
         )
         .map_err(lua_error)?;
         host.set(
@@ -136,7 +149,8 @@ impl PluginRuntime {
         host.set(
             "json_encode",
             lua.create_function(|lua, value: Value| {
-                let json: serde_json::Value = lua.from_value(value).map_err(mlua::Error::external)?;
+                let json: serde_json::Value =
+                    lua.from_value(value).map_err(mlua::Error::external)?;
                 serde_json::to_string(&json).map_err(mlua::Error::external)
             })
             .map_err(lua_error)?,
@@ -151,16 +165,26 @@ impl PluginRuntime {
         if let Value::Function(_) = entry.get::<Value>("call").map_err(lua_error)? {
             // required dispatcher exists
         } else {
-            return Err(PluginError::Entry("entry must return a table with call(operation, args)".into()));
+            return Err(PluginError::Entry(
+                "entry must return a table with call(operation, args)".into(),
+            ));
         }
-        Ok(Self { lua, entry, manifest: source.manifest.clone() })
+        Ok(Self {
+            lua,
+            entry,
+            manifest: source.manifest.clone(),
+        })
     }
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
 
-    pub fn call(&self, operation: &str, args: serde_json::Value) -> Result<serde_json::Value, PluginError> {
+    pub fn call(
+        &self,
+        operation: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, PluginError> {
         let call: mlua::Function = self.entry.get("call").map_err(lua_error)?;
         let args = self.lua.to_value(&args).map_err(lua_error)?;
         let result: Value = call.call((operation, args)).map_err(lua_error)?;
@@ -171,8 +195,17 @@ impl PluginRuntime {
         self.call("describe", json!({}))
     }
 
-    pub fn search(&self, provider: &str, query: &str, cursor: Option<&str>, limit: usize) -> Result<serde_json::Value, PluginError> {
-        self.call("search", json!({"provider": provider, "query": query, "cursor": cursor, "limit": limit}))
+    pub fn search(
+        &self,
+        provider: &str,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value, PluginError> {
+        self.call(
+            "search",
+            json!({"provider": provider, "query": query, "cursor": cursor, "limit": limit}),
+        )
     }
 
     pub fn resolve(&self, provider: &str, item_id: &str) -> Result<serde_json::Value, PluginError> {
@@ -224,7 +257,8 @@ impl Permissions {
         if host.is_empty() {
             return false;
         }
-        list.iter().any(|pattern| host_matches(&normalize_host(pattern), &host))
+        list.iter()
+            .any(|pattern| host_matches(&normalize_host(pattern), &host))
     }
 }
 
@@ -331,7 +365,10 @@ mod tests {
         assert!(validate_manifest(&bad).is_err());
         let mut wrong = manifest();
         wrong.api_version = 2;
-        assert!(matches!(validate_manifest(&wrong), Err(PluginError::ApiVersion(2))));
+        assert!(matches!(
+            validate_manifest(&wrong),
+            Err(PluginError::ApiVersion(2))
+        ));
         let mut escape = manifest();
         escape.id = "../evil".into();
         assert!(validate_manifest(&escape).is_err());
@@ -381,7 +418,8 @@ mod tests {
                     error("unknown operation: " .. tostring(operation))
                   end
                 }
-            "#.into(),
+            "#
+            .into(),
         };
         let runtime = PluginRuntime::new(&source).unwrap();
 
@@ -407,24 +445,47 @@ mod tests {
 
     #[test]
     fn host_allow_list_matches_exact_and_wildcard_at_label_boundary() {
-        let p = perms(&["api.example.com", "*.cdn.example.org"], &["media.example.com"]);
+        let p = perms(
+            &["api.example.com", "*.cdn.example.org"],
+            &["media.example.com"],
+        );
         assert!(p.allows_host("api.example.com", AccessKind::Network));
-        assert!(p.allows_host("API.Example.COM", AccessKind::Network), "case-insensitive");
+        assert!(
+            p.allows_host("API.Example.COM", AccessKind::Network),
+            "case-insensitive"
+        );
         assert!(!p.allows_host("example.com", AccessKind::Network));
         assert!(!p.allows_host("evil.com", AccessKind::Network));
         assert!(p.allows_host("a.cdn.example.org", AccessKind::Network));
         assert!(p.allows_host("deep.a.cdn.example.org", AccessKind::Network));
-        assert!(!p.allows_host("cdn.example.org", AccessKind::Network), "apex not covered by *.");
-        assert!(!p.allows_host("xcdn.example.org", AccessKind::Network), "no look-alike suffix");
+        assert!(
+            !p.allows_host("cdn.example.org", AccessKind::Network),
+            "apex not covered by *."
+        );
+        assert!(
+            !p.allows_host("xcdn.example.org", AccessKind::Network),
+            "no look-alike suffix"
+        );
         assert!(p.allows_host("media.example.com", AccessKind::Media));
-        assert!(!p.allows_host("api.example.com", AccessKind::Media), "network != media list");
+        assert!(
+            !p.allows_host("api.example.com", AccessKind::Media),
+            "network != media list"
+        );
         assert!(!p.allows_host("", AccessKind::Network));
     }
 
     #[test]
     fn public_ip_guard_blocks_local_and_reserved_ranges() {
-        for s in ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
-            assert!(is_public_ip(s.parse::<IpAddr>().unwrap()), "{s} should be allowed");
+        for s in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            assert!(
+                is_public_ip(s.parse::<IpAddr>().unwrap()),
+                "{s} should be allowed"
+            );
         }
         let blocked = [
             "127.0.0.1",
@@ -449,7 +510,10 @@ mod tests {
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
         ];
         for s in blocked {
-            assert!(!is_public_ip(s.parse::<IpAddr>().unwrap()), "{s} should be blocked");
+            assert!(
+                !is_public_ip(s.parse::<IpAddr>().unwrap()),
+                "{s} should be blocked"
+            );
         }
     }
 }

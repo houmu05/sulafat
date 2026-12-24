@@ -7,12 +7,14 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
-use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
@@ -116,7 +118,9 @@ impl AudioHandle {
                 let _ = worker.join();
                 Err(AudioError::Device(error))
             }
-            Err(_) => Err(AudioError::Device("output device did not become ready".into())),
+            Err(_) => Err(AudioError::Device(
+                "output device did not become ready".into(),
+            )),
         }
     }
 
@@ -138,7 +142,9 @@ impl AudioHandle {
 
     pub fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
         let volume = volume.clamp(0.0, 1.5);
-        self.shared.volume_bits.store(volume.to_bits(), Ordering::Relaxed);
+        self.shared
+            .volume_bits
+            .store(volume.to_bits(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -160,7 +166,9 @@ impl AudioHandle {
     }
 
     fn send(&self, command: AudioCommand) -> Result<(), AudioError> {
-        self.commands.send(command).map_err(|_| AudioError::WorkerStopped)
+        self.commands
+            .send(command)
+            .map_err(|_| AudioError::WorkerStopped)
     }
 }
 
@@ -193,14 +201,23 @@ enum Pump {
 
 impl Playback {
     fn open(path: &Path, start_ms: u64, ring_rate: u32) -> Result<Self, AudioError> {
-        let file = File::open(path).map_err(|e| AudioError::Unsupported(format!("{}: {e}", path.display())))?;
+        let file = File::open(path)
+            .map_err(|e| AudioError::Unsupported(format!("{}: {e}", path.display())))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
             hint.with_extension(ext);
         }
         let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+            .format(
+                &hint,
+                mss,
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..Default::default()
+                },
+                &MetadataOptions::default(),
+            )
             .map_err(|e| AudioError::Decode(e.to_string()))?;
         let format = probed.format;
         let track = format
@@ -209,10 +226,14 @@ impl Playback {
             .ok_or_else(|| AudioError::Unsupported("no audio track".into()))?;
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
-        let input_rate = codec_params.sample_rate.ok_or_else(|| AudioError::Unsupported("sample rate is unknown".into()))?;
+        let input_rate = codec_params
+            .sample_rate
+            .ok_or_else(|| AudioError::Unsupported("sample rate is unknown".into()))?;
         let channels = codec_params.channels.map(|c| c.count()).unwrap_or(0);
         if channels != 1 && channels != 2 {
-            return Err(AudioError::Unsupported(format!("{channels}-channel audio is not supported (mono/stereo only)")));
+            return Err(AudioError::Unsupported(format!(
+                "{channels}-channel audio is not supported (mono/stereo only)"
+            )));
         }
         let decoder = symphonia::default::get_codecs()
             .make(&codec_params, &Default::default())
@@ -226,8 +247,14 @@ impl Playback {
                 window: WindowFunction::BlackmanHarris2,
             };
             Some(
-                SincFixedIn::<f32>::new(ring_rate as f64 / input_rate as f64, 2.0, params, CHUNK_FRAMES, 2)
-                    .map_err(|e| AudioError::Decode(e.to_string()))?,
+                SincFixedIn::<f32>::new(
+                    ring_rate as f64 / input_rate as f64,
+                    2.0,
+                    params,
+                    CHUNK_FRAMES,
+                    2,
+                )
+                .map_err(|e| AudioError::Decode(e.to_string()))?,
             )
         } else {
             None
@@ -249,7 +276,9 @@ impl Playback {
         while self.pending.len() < CHUNK_FRAMES * 2 {
             let packet = match self.format.next_packet() {
                 Ok(packet) => packet,
-                Err(SymphoniaError::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
                     self.eof = true;
                     return Ok(());
                 }
@@ -258,7 +287,10 @@ impl Playback {
             if packet.track_id() != self.track_id {
                 continue;
             }
-            let decoded = self.decoder.decode(&packet).map_err(|e| AudioError::Decode(e.to_string()))?;
+            let decoded = self
+                .decoder
+                .decode(&packet)
+                .map_err(|e| AudioError::Decode(e.to_string()))?;
             let spec = *decoded.spec();
             let channels = spec.channels.count();
             let frames = decoded.frames() as u64;
@@ -293,12 +325,18 @@ impl Playback {
         }
         let available = self.pending.len() / 2;
         if available == 0 {
-            return Ok(if self.eof { Pump::Finished } else { Pump::Waiting });
+            return Ok(if self.eof {
+                Pump::Finished
+            } else {
+                Pump::Waiting
+            });
         }
         if self.resampler.is_none() {
             let frames = available.min(CHUNK_FRAMES);
             for sample in self.pending.drain(..frames * 2) {
-                producer.push(sample).map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
+                producer
+                    .push(sample)
+                    .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
             }
         } else {
             let mut left = vec![0.0f32; CHUNK_FRAMES];
@@ -319,8 +357,12 @@ impl Playback {
                 .map_err(|e| AudioError::Decode(e.to_string()))?;
             let out_frames = output[0].len().min(output[1].len());
             for i in 0..out_frames {
-                producer.push(output[0][i]).map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
-                producer.push(output[1][i]).map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
+                producer
+                    .push(output[0][i])
+                    .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
+                producer
+                    .push(output[1][i])
+                    .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
             }
         }
         Ok(Pump::Progress)
@@ -426,7 +468,9 @@ fn audio_thread(
                     let _ = wake.as_ref().map(|wake| wake());
                 }
                 AudioCommand::Seek(position_ms) => {
-                    let Some(path) = current_path.clone() else { continue };
+                    let Some(path) = current_path.clone() else {
+                        continue;
+                    };
                     base_ms = position_ms;
                     let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     shared.eof.store(false, Ordering::Release);
@@ -605,7 +649,11 @@ where
                     generation = wanted;
                     shared.ack_generation.store(wanted, Ordering::Release);
                 }
-                let target = if shared.paused.load(Ordering::Acquire) { 0.0 } else { shared.volume() };
+                let target = if shared.paused.load(Ordering::Acquire) {
+                    0.0
+                } else {
+                    shared.volume()
+                };
                 for frame in data.chunks_mut(channels) {
                     gain += (target - gain) * 0.015;
                     if (target - gain).abs() < 0.0005 {
@@ -682,7 +730,10 @@ mod tests {
         let path = fixture("01 夜曲 - 周杰伦.wav");
         assert!(path.exists(), "missing fixture {}", path.display());
         let playback = Playback::open(&path, 0, 44_100).expect("open fixture");
-        assert!(playback.resampler.is_none(), "44.1 kHz input needs no resampler");
+        assert!(
+            playback.resampler.is_none(),
+            "44.1 kHz input needs no resampler"
+        );
         // 4 s of 44.1 kHz stereo 16-bit PCM ≈ 352,800 interleaved samples.
         let (samples, nonzero, eof) = drain(&path, 0, 44_100);
         assert!(eof, "eof flag should be set after a full decode");
@@ -698,7 +749,10 @@ mod tests {
         let path = fixture("02 晴天 - 周杰伦.wav");
         assert!(path.exists(), "missing fixture {}", path.display());
         let playback = Playback::open(&path, 0, 48_000).expect("open fixture");
-        assert!(playback.resampler.is_some(), "44.1→48 kHz needs a resampler");
+        assert!(
+            playback.resampler.is_some(),
+            "44.1→48 kHz needs a resampler"
+        );
         assert_eq!(playback.rate(), 48_000);
         let (samples, nonzero, eof) = drain(&path, 0, 48_000);
         assert!(eof, "resampled decode should reach eof");
@@ -715,7 +769,10 @@ mod tests {
         let (tail, nonzero, eof) = drain(&path, 3_000, 44_100);
         assert!(full_eof && eof, "both decodes reach eof");
         assert!(nonzero, "seeked decode should not be silent");
-        assert!(tail < full, "seeking forward decodes fewer samples ({tail} < {full})");
+        assert!(
+            tail < full,
+            "seeking forward decodes fewer samples ({tail} < {full})"
+        );
         assert!(
             tail > full / 4 && tail < full * 3 / 4,
             "3 s into a 5 s file should leave ~40% of samples, got {tail} of {full}"

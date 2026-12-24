@@ -12,6 +12,9 @@ background_audio = true
 [app.icon]
 default = "assets/sulafat.png"
 
+[resources]
+paths = ["assets/sulafat.png"]
+
 [theme]
 mode = "dark"
 brand_seed = "#F0646C"

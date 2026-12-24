@@ -2,6 +2,10 @@
 
 日期：2026-12-24 · 状态：**已接受（用户明确纠正）**
 
+> 当日续作：旧 Node + Edge/Chrome 预览已整体移入 `legacy-desktop/`；正式主线
+> `lilt/` 已交付 Windows x64 原生测试版 0.2.0-beta.1（Sulafat 深色界面、本地曲库/
+> 封面/歌词/播放、Lua 插件加载与清单展示）。实测记录见 `docs/BETA-RELEASE.md`。
+
 ## 1. 原始约束与这次偏离
 
 Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
@@ -26,7 +30,7 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
 - 旧 Rust / Bern 原型单可执行文件 `lilt/target/bern/windows/Lilt/lilt.exe` 为 **约 7.2 MiB**；
 - 此前 README 记录的空 Bern XAML Islands 应用空闲内存约 **77.3 MiB Working Set**，
   该数字是旧的原生空壳测量，不是当前功能完整 UI 的数字；
-- 被冻结的 `desktop/` 源码 + `node_modules` + 字体约 **2.3 MiB**，但这不包含
+- 被冻结的预览源码 + `node_modules` + 字体约 **2.3 MiB**，但这不包含
   Node.js 与 Edge/Chromium 的安装和进程内存，因此不能代表实际“包体”；
 - 本轮最后尝试读取 Node 服务内存时端口已不可达，**没有测到** Node+Chromium
   组合的完整 RSS / 包体。恢复工作时必须先测基线，不能引用印象数字。
@@ -36,7 +40,7 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
 | 部分 | 地位 |
 | --- | --- |
 | `lilt/`（Rust workspace、Bern 0.7.1、lilt-protocol / core / ui / domain / audio / lua） | **唯一正式主线**，后续功能在这里实现 |
-| `desktop/`（Node 服务 + 静态 HTML/CSS/JS + Edge/Chrome 壳） | **冻结的旁路试验**，只作 UX、文案、对象模型与匹配算法的参考，不再加功能、不再作为交付 |
+| `legacy-desktop/`（原 `desktop/`：Node 服务 + 静态 HTML/CSS/JS + Edge/Chrome 壳及其脚本、许可、演示数据） | **冻结的旁路试验**，已整体隔离到独立目录；只作 UX、文案、对象模型与匹配算法的参考，不再加功能、不再作为交付 |
 | 浏览器截图与 JS 原型 | 设计/交互参考，不是原生实现的验收证据 |
 | `docs/API.md` 和 JS 里的对象/CLI 形状 | 可参考其对象字段与“引擎命令 + 控件命令”思路；正式接口以 Bern protocol 生成的为准 |
 
@@ -45,7 +49,7 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
 
 ## 4. 回迁 Rust + Bern 的顺序
 
-1. **冻结与声明**：停止 `desktop/` 新功能；README/TODO 已加纠正横幅；工作区规则写入
+1. **冻结与声明**：停止旧桌面壳新功能并迁入 `legacy-desktop/`；README/TODO 已加纠正说明；工作区规则写入
    长期记忆：Sulafat 坚持 Rust+Bern 原生单二进制，禁用 Node/Chromium/WebView 壳。
 2. **先立预算再写代码**：记录 Windows 原生构建的 exe/发布包体、冷启动、空闲 10 分钟、
    扫描 16 首及全库、连续播放/切页后的 Working Set 与 Private Bytes；设明确上限，

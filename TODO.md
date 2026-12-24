@@ -1,189 +1,86 @@
-# Sulafat / 天琴 v0.2 进度 / TODO
+# Sulafat / 天琴 — 原生主线 TODO
 
-> **2026-12-24 复盘：`desktop/` Node + Edge/Chrome 壳被判定为偏离初心的旁路试验，已冻结，仅作 UX/功能参照。**
-> 不要再往它上面加功能，也不要把下面的 `[x]` 当作正式 Rust+Bern 实现的完成度。正式主线回到 `lilt/`：原生、单二进制、不引入 Node/Chromium/WebView，并以实测包体与内存为验收门禁。详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。以下 JS 预览条目保留为历史记录。
->
-> 产品名 **Sulafat / 天琴**（soo-lah-FAHT，7 个字母）；内部 id / 环境变量 / Rust
-> crate / `lilt/` 目录为兼容保留。2026-12-24 阶段 2 预览与当日续作已完成，后续重启上下文时
-> 先读 `README.md` 顶部、本文件、`docs/API.md` 与 `desktop/skills/sulafat/SKILL.md`。
-> 图例：`[x]` 本轮已实测；`[~]` 部分完成或实现但缺验证；`[ ]` 未做。
+> 主线：`lilt/`（Rust + Bern 0.7.1，Windows x64 便携原生应用）。
+> 旧 Node + Edge/Chrome 预览已归档到 `legacy-desktop/`，不再扩展或交付；历史清单见
+> [`legacy-desktop/TODO.md`](legacy-desktop/TODO.md)。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
+> 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 
-## 0. 本轮预览的完成状态（Windows，阶段 2）
+## 0. 2026-12-24 Windows x64 原生测试版 0.2.0-beta.1
 
-- [x] 新桌面壳：`desktop/` Node 本地服务（HTTP + SSE，仅 `127.0.0.1`）+ 原生
-  HTML/CSS/JS；Edge / Chrome `--app` 窗口显示并播放真实 `<audio>`。旧 Bern
-  原型保留在 `lilt/`，未删除。
-- [x] 本地扫描：FLAC / MP3 / M4A / AAC / OGG / Opus / WAV；标签、内嵌封面、
-  同名图片、内嵌歌词、同名 `.lrc`；增量扫描与缓存。
-- [x] 音源补全：NetEase 匹配 + LRCLIB 回退 + iTunes 封面回退；15/16 首策展本地
-  FLAC 得到逐行同步歌词（1 首保守未匹配）；剥离封面/歌词的真实 FLAC《孤勇者》
-  实测重新得到匹配封面（6,822,036 bytes）与 67 行同步歌词（NetEase）。
-- [x] Lua 开关：关闭后中止在途请求、清空在线结果与播放、隐藏匹配媒体、只留本地
-  来源；真实数据验证 `cover:null / lyrics.available:false / enrichment.off /
-  onlineCount:0`；单测断言关闭后 provider 请求数不增。
-- [x] 统一搜索：歌曲（本地 + 在线试听）、专辑、艺术家、来源四类；来源可筛选
-  歌曲结果；统一搜索结果进入同一个播放队列。
-- [x] 曲库页面模型：本地音乐 / 在线试听（Lua 开）/ 我喜欢 / 专辑 / 艺术家；
-  排序（歌曲名 / 歌手名 / 专辑名 / 加入时间 / 收藏时间）。专辑详情（按曲序、
-  发行年份 / 曲目 / 总时长 / 格式 / 加入日期）；艺术家详情（专辑 + 热门曲目）。
-- [x] 首页：精选专辑横幅、推荐歌单（每日推荐 / 私人漫游 / 心动模式 / 反复聆听 /
-  深夜电台）、Lua 在线歌单、最近播放、本地专辑。推荐文案和动态歌单来自本地曲库。
-- [x] 正在播放：大封面、歌曲 / 专辑信息、同步歌词 + 翻译、按时间高亮和居中滚动、
-  点击歌词跳转、播放 / 暂停 / 上下首 / 模式 / 进度 / 喜欢。实测真实本地 FLAC
-  《LOSER》位置 19.245→21.263 s；在线试听《屋頂》界面点击播放成功（19.55 s）。
-- [x] 播放队列：右侧抽屉，当前项、排序（歌曲名 / 歌手名 / 专辑名 / 时长）、
-  上移 / 下移 / 移除；后端操作不打断当前播放；真实 UI 控件与 CLI `queue-sort`
-  都验证过。
-- [x] 歌单：新建、添加 / 移除、改名、说明、曲序上移 / 下移、两段确认删除、
-  播放 / 随机播放。真实 UI 流程验证过创建《夜色收藏 · Night》并调整曲序。
-- [x] 设置页：按用户提供的 Lazer 设置截图做成两列分类卡片（圆角图标块 + 标题 +
-  说明 + 右箭头）+ 返回；六个子页：外观与布局、音频与播放、插件与音源、
-  存储与曲库、AI 控制台、关于 Sulafat / 天琴。真实歌词字号设置落盘为 `large`，
-  音量 / 播放模式可改；缓存与曲库有真实计数。
-- [x] 专辑强调色跟随封面：canvas 取主色 + 对比度校准实色 + 无封面稳定派生；
-  已实测多张专辑切换色板（BOOTLEG 暖红 / 1989(Deluxe) 琥珀 / 曹操 暗红）。
-- [x] 内置 AI CLI：`sulafat.cmd`（`lilt.cmd` 兼容别名），参照 Enji 0.7.4 的
-  引擎命令 + UI 会话层；当前 30+ 条引擎/查询 + 7 条 UI 命令，JSON 输出与退出码
-  0/1/2/3；`ui inspect` 读取真实挂载的语义控件（角色、名称、状态、值），
-  `ui activate/edit/submit/set-bool/set-number/focus` 操作真实控件；`page` 用
-  导航 / 返回 target 切页。真实窗口 `ui inspect` 返回 81 个控件，走通切换分类、
-  打开专辑、艺术家、搜索、队列、设置、编辑歌单；CLI `ui edit/submit` 改关键词、
-  `ui set-number` 改音量 / 进度都走过。
-- [x] 后端对象与稳定接口：Track / Album / Artist / Playlist / Collection / Queue /
-  Source / Settings / Playback / Control；新增 `/api/albums`、`/api/artists`、
-  `/api/queue`、`/api/settings`、`/api/playlists/:id/reorder` 等；旧字段保持；
-  详见 `docs/API.md`。
-- [x] 自动化测试：`desktop` 下 `npm test` 结果 **20 / 20 通过**（LRC 4 +
-  providers 7 + server/objects/CLI 4 + launcher 5）。项目说明：测试 runner 在受限 Windows
-  sandbox 里要避免 `node --test` 的 child spawn EPERM，所以 `npm test` 用
-  `test/run.js` 在进程内导入各测试文件跑 `node:test`。
-- [x] 文档：`README.md` 重写；`docs/API.md`、`desktop/skills/sulafat/SKILL.md`；
-  本 TODO 更新。产品命名改为 **Sulafat / 天琴**；`sulafat.cmd` /
-  `start-sulafat.cmd` 为主入口，旧 `lilt.cmd` / `start-lilt.cmd` 保留兼容。
-- [x] 最终 UI 收口：顶栏不再放搜索框 / AI CLI 按钮 / Lua 开关；只在搜索页保留
-  一个搜索框（Ctrl+K 直达），AI 控制台与 Lua 在线音源均在设置页分类中进入。
-  四张最终截图见 `artifacts/desktop/`。当时最后改动后 `npm test` 为 15/15；2026-12-24
-  续作加入 5 个 launcher 用例后为 20/20。
+### 已完成并实测
 
-### 2026-12-24 续作完成（启动链路与品牌入口）
+- [x] **git 基线**：`main` 分支；`7aa8667` 初始化；`.gitignore` 排除工具链、构建产物、演示数据、发行归档。
+- [x] **旧预览隔离**：`desktop/` 与旧脚本/许可/演示数据 → `legacy-desktop/`；根 README/TODO 重写为原生主线。
+- [x] **Sulafat 设计原生界面**：深墨底 + 动态强调色、V2 天琴座图标、左侧栏（首页/搜索/音乐库/正在播放/歌单/设置）、底部常驻播放栏、右侧可展开/收起队列抽屉；`bern check` 为 18 个组件、1 个窗口。
+- [x] **首页**：推荐主推专辑（选曲目最多的本地专辑）、每日推荐 8 首（按当天日期散列稳定选择）、最近播放 6 首（持久化去重）、本地专辑卡片、重新扫描。
+- [x] **搜索**：搜索框 + 歌曲/专辑/艺术家/来源分类 chips；全部/单类切换；中文/英文/拼音全拼与首字母；分页；来源显示本地曲库与 Lua 开/关状态。
+- [x] **音乐库**：本地音乐 / 我喜欢 / 专辑 / 艺术家 四个 tab；排序选择器：加入时间、歌曲名、歌手名、收藏时间；专辑与艺术家卡片；分页 50。
+- [x] **专辑详情**：大封面、标题、艺术家、年份（有则显示）、曲目数、总时长、格式与位深、按曲序曲目、播放专辑/播放全部、返回。
+- [x] **艺术家详情**：头像式封面、歌曲数/专辑数、该艺术家的专辑卡片、歌曲列表、一键播放。
+- [x] **歌单**：新建（UI 输入）、列表、详情、重命名、删除、播放、添加当前播放（去重）、移除、上移/下移曲序；持久化；真实 UI 流程创建并添加当前播放。
+- [x] **播放队列抽屉**：底部栏右侧按钮展开/收起；当前项高亮、点击队列项播放、按歌曲名/歌手名排序、上移/下移、移除、不打断当前播放。
+- [x] **正在播放**：大封面/占位、标题/艺术家/专辑、格式信息、**动态专辑强调色**、9 行歌词窗口 + 活动行高亮、喜欢/取消喜欢、查看专辑、完整播放控制、进度、音量。
+- [x] **设置**：分类首页（外观/音频/插件/存储/关于）+ 子页与返回；外观显示当前强调色与来源；音频音量/模式；插件 Lua；存储文件夹扫描；关于版本与边界。
+- [x] **动态专辑强调色**：Rust 解码封面（JPEG/PNG）→ 主色提取与 HSL 归一化（饱和度 0.45–0.82、亮度 0.54–0.70）→ `accent`/`on_accent` 语义色板 → `WindowSet(palette:)`；实测 4 张专辑产生不同强调色，无封面回退品牌 `#F0646C`。
+- [x] **收藏与持久化**：`state.json` 保存收藏、收藏时间、加入时间、最近播放、歌单、音量；`lua.enabled` 保存 Lua 开关；`LILT_DATA_DIR` 可重定向。
+- [x] **Lua 测试版（仅加载与展示）**：`lilt-lua` 接入引擎；`plugins/` 目录扫描、`manifest.json` 校验、Luau `describe` 调用、权限摘要、错误行、启用开关；`examples/plugins/sulafat-example` 示例；界面明示不提供音源/搜索/播放。
+- [x] **AI 命令行与语义控件**：`bin/lilt.exe`、`skills/lilt/SKILL.md`；`ui inspect/activate/edit/submit/set-number/set-bool`、`window screenshot` 在真实窗口走通；协议命令以 `lilt` 命名空间调用。
+- [x] **测试**：`cargo test` 14 个用例通过（domain 3、audio 3、lua 5、core 3：LRC 2 + 色板 1）；`bern check` 18 components/1 window；`cargo fmt`。
+- [x] **真实数据验证**：16 首带封面 FLAC 全部缓存；1584 首 / 1038 张专辑全库首扫 14.5 s（冷）/4.4 s（热），封面缓存 1285 文件 / 466 MB；全库首页 Working Set 108.6 MB / Private 85.1 MB。
+- [x] **原生发行脚本**：`scripts/build-windows-beta.ps1`（测试 → check → build → 组装 → 隔离冒烟：扫描/播放进度/暂停继续/Lua 开关与清单/截图 → ZIP + SHA-256）；处理了工作区中文长路径导致 Bern IPC 超长、`powershell` 5.1 stderr 误报、离线 Cargo 解析、安全警告弹窗等问题。
+- [x] **文档**：根 `README.md`、`docs/BETA-RELEASE.md`、本文件、`docs/ARCHITECTURE.md`；发行包含 `使用说明.txt`、`BUILD-INFO.json`、`THIRD-PARTY-NOTICES.md`、`licenses/`、`examples/plugins/`。
 
-- [x] 找到并修复 launcher 真缺陷：`LILT_BROWSER` 显式覆盖返回裸路径，导致 Chrome
-  分支 734 ms 报 `internal_error`；现统一为 `{key,exe}`，普通桌面实测 1.342 s 上线。
-- [x] 全新 Edge profile 的阻塞性“同步用户配置”提示：启动参数加入 `--disable-sync`
-  和首次运行 / 同步推荐禁用特性；隔离新配置冷启动 1.778 s，直接可见且 71 控件。
-- [x] 窗口未连回不再假成功：记录浏览器启动 / 退出（含十六进制大退出码）；全失败抛
-  `ui_not_connected`、CLI exit 1；已在线 210 ms 复用不新开窗。
-- [x] 普通桌面（非 DSH 受限沙箱）实测：Edge、显式 Chrome、CLI 无手势播放、进度推进；
-  受限沙箱仍失败但错误可诊断。完整耗时、位置与边界见 README §3，
-  原始数据汇总在 [`artifacts/desktop/launcher-brand-2026-12-24.md`](artifacts/desktop/launcher-brand-2026-12-24.md)。
-- [x] 品牌资产：SVG 原稿、16–512 PNG、`favicon.ico` 全部入仓，HTML 已引用；
-  开始菜单快捷方式已安装，创建 / 卸载脚本在暂存目录验证，保存的命令行端到端启动成功。
-- [x] 测试：新增 `desktop/test/launcher.test.js` 5 个用例，`npm test` 20/20。
+### 本轮已确认的产品边界
 
-## 1. 预览结束后的待办（建议按此顺序续做）
+- 本轮范围：本地版完整页面 + 动态专辑主题色；**在线歌词/封面补全与在线歌单下一轮**。
+- Lua：只做开关 + 本地插件加载/校验/describe 展示，**不**接入在线搜索、歌词、音频或播放。
+- 固定深色主题 + 动态强调色；无浅色主题；系统字体。
+- 发行形式为免安装便携 ZIP（未签名，无 MSI）。
 
-### A. 先确认桌面启动与打包
-- [x] 在正常 Windows 桌面会话（不经过 DSH 的 PowerShell sandbox）运行
-  `.\sulafat.cmd open --demo`：Edge 全新配置 **1.778 s** 到 UI 心跳，显式 Chrome
-  分支 **1.342 s**，真实窗口 1658×934、71 控件；CLI 无手势播放均成功（见 README §3）。
-  自动回退 Edge→Chrome 由新增单测覆盖；受限沙箱内失败已定因，现返回 `ui_not_connected`。
-- [x] 验证 `open` 首次启动与复用耗时：再次 `open --demo` **210 ms**、`alreadyRunning:true`、
-  不新开窗；新旧命名、品牌 SVG/PNG/ICO、HTML favicon 与开始菜单快捷方式已补齐。
-  `scripts/install-shortcuts.ps1` 可 `-Desktop` / `-Uninstall`，当前用户开始菜单已安装。
-- [~] 快捷方式本体：暂存 `.lnk` 属性回读与保存的命令行端到端启动已通过；自动化会话里
-  直接 ShellExecute 暂存 `.lnk` 挂起，普通资源管理器双击未作为自动化通过项。
-  （已安装的开始菜单快捷方式为普通模式，不传 `--demo`。）
-- [ ] 选一个交付形式（便携包 / 安装器 / 快捷方式）并做一次干净机器测试；当前
-  依赖 Node + 系统 Edge/Chrome；发布前确认 `desktop/node_modules`、字体 OFL
-  许可证、`package-lock.json` 一同交付。
+## 1. 下一优先事项
 
-### B. 真实音源插件的下一步（参考 Lazer Lua 文档）
-- [ ] 已读参考：<https://lazer.naominet.dev/docs>（API v1、manifest schema 1、ZIP
-  结构、独立 Lua 沙箱与指令 / 墙钟预算、`describe/search/lyrics/stream` 契约、LRC /
-  YRC / TTML 歌词、host.http / crypto / storage 权限）。**当前桌面预览的 Lua
-  开关仍是内置适配器，不是真实 Luau 运行时。**
-- [ ] 若要接入真实 Lua 插件：先固定清单与 `call` 契约 / 运行时（Luau 或兼容
-  沙箱）、ZIP 路径与大小校验、单次调用限额、网络出口白名单、storage 命名空间、
-  登录凭据隔离；再以 `describe / search / playlists / playlistSongs / stream /
-  lyrics` 接进现有 Track / Collection / Lyrics / Queue 对象与 `lua.enabled` 开关。
-- [ ] 插件源进入统一搜索 / 曲库 / 队列；关闭 Lua 时同样要中止请求并隐藏结果。
-  不要移除内置 NetEase/LRCLIB/iTunes 适配器；它们可作为 `other` 或独立 provider
-  适配层。
-- [ ] 旧的 Rust `lilt-lua` crate 已有策略纯函数（5 个单测）；实现真实主机时复用
-  其 `Permissions::allows_host`、`is_public_ip`、跨域剥离头清单或把规则移植到
-  新运行时，不要绕过。
+### A. 在线补全与在线音源（下一轮主线）
 
-### C. 曲库规模、缓存与匹配质量
-- [ ] 全量扫描用户约 1584 首个人曲库并实测首扫 / 二次扫描耗时、内存、本地匹配
-  队列；当前只验证 16 首策展 FLAC + 1 首剥离媒体证明。观察 `enrichment` 是否
-  需要限速 / 重试 / 按已扫描分页，避免一次触发过多 NetEase/LRCLIB 请求。
-- [ ] 封面缓存目前保存源图（剥离证明的 NetEase 封面约 6.8 MB），全库会占用较多
-  磁盘；增加压缩 / 缩略图与 LRU 清理策略，确认不丢失原始许可信息。
-- [ ] 匹配兜底：提供手动重新匹配 / 修正（参考 Enji `begin-matching / search-matching /
-  choose-match / unmatch`），并把用户修正持久化；目前只有自动保守评分。
-- [ ] 在线搜索网络失败、限流（429）、超时的退避与可重试 UI 状态；目前有错误
-  提示和本地结果兜底，但没有自动退避队列。
+- [ ] **本地歌曲自动补全封面与歌词**：保守匹配同一首歌（标题/歌手/专辑/时长）、拒绝翻唱/钢琴版等；本地内嵌优先，缺失时才在线补全并写入本机缓存；关闭 Lua 后隐藏匹配得到的封面/歌词，只保留本地媒体。
+- [ ] 在线歌词来源（NetEase/LRCLIB 回退）与封面来源（iTunes 回退）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消；缓存与 LRU。
+- [ ] 在线歌单（如 6 张编辑歌单）与统一搜索中的在线结果（歌曲/专辑/艺术家/来源），进入同一队列与音乐库分类；与本地结果去重/标明来源。
+- [ ] 在线播放（30 秒试听或插件源流媒体）：直链过期只重解析一次、Range/缓存、失败回退本地。
+- [ ] **Lua 真实音源插件**：`search/resolve/stream/lyrics` 接入；host HTTP 仅对白名单开放，DNS 后复核 `is_public_ip`，跨域剥离 `CROSS_ORIGIN_STRIP_HEADERS`，超时/并发/内存限额；ZIP 安装与路径穿越防护；storage 命名空间。
+- [ ] 保持「关掉 Lua = 纯本地播放器」：中止在途请求、阻断后续补全/在线搜索/播放、清空在线列表且不显示匹配媒体。当前测试版无在线请求，需在引入时一并实现并测试断言零请求。
+- [ ] Lua 插件宿主超时/并发：当前 `scan_plugins` 在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`；恶意插件可阻塞。需要 worker + 超时/崩溃隔离。
 
-### D. 在线音源与页面细化
-- [ ] 当前在线是 iTunes Preview 约 30 秒试听，不是完整曲库；如要完整歌曲播放，
-  接入真实插件源与 `stream` 契约，处理直链过期只重解析一次、版权 / 登录边界。
-  没有实现登录、Cookie / QR、下载、云同步。
-- [ ] 在线专辑 / 艺术家目前只作为搜索分组可整组试听；如需独立在线详情页，
-  将 group 对象接入统一 Album / Artist 接口（保持已有字段不变）。
-- [ ] 播放队列可加拖拽排序（当前用上移 / 下移与排序下拉）；歌单拖拽排序同理。
-- [ ] UI 截图矩阵：1600×1000 / 1920×1080 / 125% 缩放、浅色主题（当前只深色）、
-  屏幕阅读器与键盘全流程审计；截图与可复现脚本存 `artifacts/desktop/`。
-- [ ] 多窗口 / 多标签同时打开时的 UI 会话仲裁：当前共享一个控件注册表，最后上报
-  的界面生效；若用户开两个 Sulafat 标签，需要明确单一主会话或带 session id 的
-  路由（CLI 已有 `--session` 占位但未实现多会话）。
+### B. 原生体验收口
 
-### E. 既有 Rust / Bern / Luau 路线（不因桌面预览而宣称完成）
-- [ ] 旧原型仍然只有 Windows 初始原生排布（`artifacts/lilt/windows-0.1.png`）；
-  Android / Linux、Opus、Luau 限额、真实 HTTP 客户端、SQLite 持久化等旧缺口
-  原样保留。继续旧路线时以 `lilt/` 和旧日志为准，不要混用本预览的验证结论。
-- [ ] 旧原型可继续运行历史命令：`cargo test -p lilt-domain -p lilt-audio -p lilt-lua`
-  与 `cargo check -p lilt-core`（环境设置见 README §7）。
+- [ ] 侧栏选中项/英雄区/边缘使用与动态强调色一致的颜色（当前侧栏选中底为固定玫红，只有 accent 角色跟随）。
+- [ ] 歌单补充：从搜索/曲库多选加入、拖拽排序、说明编辑、删除二次确认；当前仅「添加当前播放」与上/下移按钮。
+- [ ] 搜索 `All` 页面只显示部分结果、无独立“查看全部”分页（各分类 tab 可看）；在线来源接入时补全。
+- [ ] 队列虚拟化与“原始顺序/加入顺序”排序恢复；当前仅按歌曲名/歌手名排序，无清零/清空队列按钮。
+- [ ] 歌词页自动居中滚动（当前 9 行窗口）、翻译合并、逐字 YRC/TTML；点击歌词跳转。
+- [ ] 键盘快捷键（空格播放/暂停、Ctrl+K 搜索等）；键盘焦点与 UIA 审计；100%/125%/150% 多尺寸截图矩阵；窗口最小宽度与右侧队列同时打开时的极端布局测试（1360 逻辑宽下当前已调窄栏宽但未逐页截图）。
+- [ ] 我喜欢/最近播放/每日推荐的更多排序与推荐策略（当前每日推荐为日期散列，不含听歌偏好）；加入“最近加入”首页区块可选。
 
-## 2. 本轮验证命令（可复现）
+### C. 引擎、持久化与性能
 
-```powershell
-$root = "C:\Users\houmu\Documents\deepseek-harness\播放器"
-Set-Location "$root\desktop"
-$env:PATH = $env:PATH.Replace('"','')
-$env:npm_config_cache = "$root\.tools\npm-cache"
-npm test
+- [ ] 曲库索引缓存（按 mtime/大小增量）——当前每次启动都重新解析标签；扫描取消与进度百分比。
+- [ ] 封面缩略图/压缩与 LRU 清理——当前 1584 首缓存 466 MB 原图；解码封面主色只在加载当前曲目时进行（大图解码耗时/内存需测）。
+- [ ] 设置持久化补全：当前保存 `state.json`（收藏、加入/收藏时间、最近播放、歌单、音量）与 `lua.enabled`；播放模式、当前页/分页、外观偏好在重启后不保留（按需增加）。
+- [ ] 启动/空闲 10 分钟/连续播放切页后的 Working Set 与 Private 曲线；当前仅单点读数（101.7–111.1 MB WS）。设定明确内存/包体门禁（当前 exe ≈ 11.4 MB）并记录超预算复盘。
+- [ ] 持久化回归单测（重启后收藏/歌单/最近播放/音量保留）；当前仅手工重启验证（见 BETA-RELEASE §3）。
+- [ ] 播放格式矩阵（M4A/AAC/OGG/Opus 实听）、音频设备切换/独占/错误恢复；`seek` 边界与循环模式在结尾处的行为。
+- [ ] 全库扫描时同时重建多份 `album_entries` 的性能优化（发现、搜索、首页各调用一次）；艺术家分组每页重建；缓存派生列表。
 
-# 服务（手工 / 无自动浏览器）
-Set-Location $root
-node -e "import('./desktop/src/launcher.js').then(m=>m.openApp({demo:true,noBrowser:true})).then(r=>console.log(r.apiUrl))"
-# 然后在 Edge / Chrome 打开 http://127.0.0.1:43110/
+### D. 发行工程
 
-.\sulafat.cmd sessions
-.\sulafat.cmd ui inspect
-.\sulafat.cmd state lilt.current lilt.playing lilt.queue_at
-.\sulafat.cmd search search --text "周杰伦"
-.\sulafat.cmd page --name library
-.\sulafat.cmd set-lua --on false
-.\sulafat.cmd set-lua --on true
+- [ ] MSI 安装器：`bern package` 在当前中文路径工作区因 makecab DDF 编码失败，绕过编码后 `msi_pack` 报 `MsiOpenDatabaseW` 1631；需要在 ASCII 构建目录/干净环境复查后才能提供 MSI。
+- [ ] 在另一台干净 Windows 机器解压运行（当前仅在开发机隔离数据目录+夹具库冒烟）；Win10 2004+ 单独验证。
+- [ ] 代码签名与 SmartScreen；版本号策略与更新器。
+- [ ] 将页面/冒烟测试进一步自动化（当前脚本覆盖扫描、播放进度、暂停/继续、Lua 开关+清单、截图；侧栏切页、收藏、歌单、队列、动态色板与重启持久化目前手工或 CLI 验证）。
+- [ ] 若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
 
-# 启动器测试已包含在 npm test 中；桌面冷启动需在普通 Windows 终端运行，不要用 DSH 受限工具
-# 品牌资产重建（需在带 Pillow + NumPy 的开发 Python 环境运行）
-python scripts\build-brand-assets.py
-# 快捷方式：默认仅开始菜单；可选 -Desktop / -Demo / -Uninstall
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-shortcuts.ps1
-```
+## 2. 上下文重启后的第一件事
 
-演示数据在 `.lilt-demo/`；剥离媒体真实补全证明在 `.tools/enrich-proof/`；Enji 0.7.4
-参考材料在 `.tools/enji-ref/`。`.tools/` 与 `.lilt-demo/` 不是发布内容。
-
-## 3. 上下文重启后的第一件事
-
-1. 读 `README.md` 顶部「已验证 / 未验证」与 `docs/API.md`；产品名是 Sulafat / 天琴。
-2. 若要继续演示：`.lilt-demo/data` 已保存 16 首本地曲库、1 张用户歌单
-   《夜色收藏 · Night》和匹配缓存；本地服务可能已随会话停止，按上面命令重启。
-3. 若要继续开发：launcher 实测与品牌入口已完成；下一步优先做 §1.A 最后一个打包 /
-   干净机器交付验证，再做 §1.B（真实 Lua 插件契约）或 §1.C（全量曲库）；不要重新
-   引入截屏 / 坐标式自动化，也不要把内置适配器 Lua 开关说成真实 Luau 插件已接入。
-4. 2026-12-24 续作留下的边界：ShellExecute 直接点暂存 `.lnk` 在自动化会话里挂起，
-   快捷方式只验证了属性与同一命令行；受限 DSH 工具内 `open` 仍不能起浏览器，
-   这是沙箱限制，普通桌面已通过。
+1. 读根 [`README.md`](README.md) 与 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
+2. 重新打包：`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta.ps1`（拒绝覆盖已有同名产物；先清理 `artifacts/release/Sulafat-0.2.0-beta.1-windows-x64*`、`.build-*`、`smoke-*.png` 或改 `-Version`）。
+3. 开发调试：按根 README 设置 `.tools` 工具链环境变量（`CARGO_NET_OFFLINE=true` 避免 schannel 问题）；在 `lilt/` 用 `bern check/build`；运行产物 `lilt/target/bern/windows/Lilt/lilt.exe`，CLI `.../bin/lilt.exe`。启动应用时 **TEMP/TMP 不要指向工作区内很长的中文路径**（IPC 100 字节限制）。
+4. 不要把 `legacy-desktop/` 重新接回构建或交付；不要删除 `.tools/` 工具链（未入库但本工作区构建依赖它）。
+5. 下一轮先做在线歌词/封面补全与在线歌单（用户已确认顺序），继续保持 Rust + Bern 原生单二进制、无 WebView/Chromium/Node。
