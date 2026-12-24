@@ -1,8 +1,11 @@
 # Toolchains, local caches and restored dependencies (never source)
 /.tools/
 /.lilt-demo/
+/legacy-desktop/.lilt-demo/
+/legacy-desktop/desktop/node_modules/
 /desktop/node_modules/
 /desktop/.tools/
+/legacy-desktop/desktop/.tools/
 /lilt/target/
 /lilt/target-*/
 
@@ -10,6 +13,7 @@
 /artifacts/release/
 /.build-*/
 /.smoke-*/
+/legacy-desktop/artifacts/release/
 
 # Local diagnostics and audit logs
 *.log

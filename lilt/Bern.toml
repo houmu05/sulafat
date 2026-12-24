@@ -4,10 +4,17 @@
 [app]
 id = "lilt"
 bundle_id = "dev.lilt.player"
-version = "0.1.0"
-name = { "zh-Hans" = "Lilt", "en" = "Lilt" }
+version = "0.2.0"
+name = { "zh-Hans" = "Sulafat", "en" = "Sulafat" }
 cleartext_http = false
 background_audio = true
+
+[app.icon]
+default = "assets/sulafat.png"
+
+[theme]
+mode = "dark"
+brand_seed = "#F0646C"
 
 [languages]
 supported = ["zh-Hans", "en"]
@@ -31,6 +38,7 @@ root = "app"
 [targets.windows]
 platform = "windows"
 frontends = ["xaml-islands"]
+channels = ["ipc"]
 
 [targets.linux]
 platform = "linux"
