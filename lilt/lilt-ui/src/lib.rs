@@ -776,7 +776,6 @@ pub fn home_page(app: lilt::Client) -> impl View {
                         Spacer
                         Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: caption, emphasis: secondary)
                     }
-                    Text(content: tr! { "zh-Hans" => "单二进制 Rust 引擎 + Bern 原生界面。本地曲库、专辑封面、逐行歌词、歌单与队列已接入；Lua 插件可加载本机安装的 Lazer 风格网关，当前适配网易云音乐搜索与缓存播放（插件需自行从 Lazer 安装）。", "en" => "A single Rust engine with a native Bern interface. Local library, album artwork, synced lyrics, playlists and the queue are included. Lua can load locally installed Lazer-style gateways; NetEase search and cached playback are supported when you install its plugin from Lazer yourself." }, style: caption, emphasis: secondary)
                 }
             }
         }
