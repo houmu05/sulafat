@@ -2,9 +2,11 @@
 
 日期：2026-12-24 · 状态：**已接受（用户明确纠正）**
 
-> 当日续作：旧 Node + Edge/Chrome 预览已整体移入 `legacy-desktop/`；正式主线
-> `lilt/` 已交付 Windows x64 原生测试版 0.2.0-beta.1（Sulafat 深色界面、本地曲库/
-> 封面/歌词/播放、Lua 插件加载与清单展示）。实测记录见 `docs/BETA-RELEASE.md`。
+> 当日续作：旧 Node + Edge/Chrome 预览已整体移入 `legacy-desktop/`；正式主线 `lilt/`
+> 交付 Windows x64 原生测试版 0.3.0-beta.3（Sulafat 深色界面、本地曲库/封面/歌词/播放、
+> 共享 Rust 后端、Lazer 风格 Lua 核心 + 受限 HTTPS、网易云网关的搜索/缓存播放/歌词/Cookie 登录入口、
+> 圆角按钮与真实状态播放图标）。当前实测记录见 `docs/BETA-RELEASE.md`，界面规划见
+> `docs/UI-UX-PLAN.md`，插件边界见 `docs/PLUGINS-NETEASE.md`；历史记录归档在 `docs/BETA-RELEASE-0.3.0-beta.1.md` 等。
 
 ## 1. 原始约束与这次偏离
 
@@ -77,3 +79,57 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
 - 对 Enji 0.7.4 CLI 与 Lazer Lua 文档的核对结果。
 
 这些只作参考；最终以 Rust + Bern 原生实现的数据与实测结果为准。
+
+## 6. 2026-12-24 续作：共享 Backend 与 Snapshot / Event
+
+本节记录本轮实际改动；`lilt/` 仍是唯一主线，没有重新引入 Node、Chromium 或 WebView。
+Lazer 的取证与支持边界见 [`LAZER-LUA-REFERENCE.md`](LAZER-LUA-REFERENCE.md)。
+
+### 6.1 分层与调用方向
+
+```text
+原生 GUI (lilt-ui / Bern XAML Islands)       生成的 CLI (bin/lilt.exe + IPC)
+                    \                                   /
+                     Bern protocol commands / snapshots
+                                  |
+                        lilt-core::LiltEngine
+                  （薄适配层：缓存 Snapshot、记录事件）
+                                  |
+                         lilt-backend::Backend
+                  （唯一权威状态：曲库、队列、播放、歌单、Lua）
+```
+
+- **共享库**：`lilt-backend` 是普通 Rust library，持有扫描索引、队列、播放进度、收藏/歌单持久化、插件运行时等全部可变状态；前端不直接改这些字段。
+- **命令入口**：GUI 控件和 CLI 都发 Bern protocol 命令。`lilt-core` 不再实现业务逻辑，只把命令转发给 `lilt_backend::Backend`，它自己只持有一份只读视图缓存。
+- **GUI 看到的是快照**：协议的状态类型改名为 `Snapshot`（`#[state]`），包含 `backend_revision: i64`。`lilt::Engine::state()` 返回适配层缓存的不可变快照；原生视图只渲染它，不接触 backend 内部可变引用。
+- **变化通知**：后端每次发布新快照会自增修订号；适配层在每条命令后以及 `wake` 排空后台扫描/音频结果后拉取新快照，并发出 `BackendEvent::SnapshotPublished { revision }`。进程内调用方可以 `drain_events()`；原生 GUI 仍由 Bern 的 waker → 最新快照发布链路刷新。事件只带修订号，不携带可变状态或凭据。
+- **两个 revision 不要混淆**：CLI `state` 外层 `revision` 是 Bern 自身的快照发布计数；`values.backend_revision` 是 `lilt-backend` 的权威修订号。事件里的 `revision` 与后者同源。首次 `wake` 会初始化持久化、音频 worker 与扫描计划，因此初始 `backend_revision` 可比 Bern 外层高一位。
+
+### 6.2 为什么没有直接共享 `&mut State`
+
+把 UI 结构直接塞给渲染层会让 GUI 与业务字段双向耦合；把所有状态塞进协议消息也不等于后端权威。
+当前取舍是让 backend 拥有数据、协议快照只负责显示；CLI 与 GUI 复用同一后端实现，同时保留
+Bern 的原生控件与现有 IPC 能力。没有为了“分离”另起 HTTP 服务或浏览器壳。
+
+### 6.3 已做 / 未做（避免过度表述）
+
+| 项 | 状态 |
+| --- | --- |
+| `lilt-backend` 持有权威状态，`lilt-core` 只适配 | **已做**：`cargo test` 中 adapter 的初始快照/`BackendEvent` 修订测试 + backend 快照修订测试通过；原生 app 经 CLI 实测 revision 递增 |
+| GUI 仅读 `Snapshot` | **已做**：协议状态为 `#[state] Snapshot`；XAML 原生界面绑定该快照并通过 `bern check/build` 实测启动 |
+| Event 接收变化 | **已做（进程内）**：适配层维护有界事件日志并暴露 `events/drain_events`；原生 GUI 的刷新由 Bern waker 触发，尚未把 `BackendEvent` 单独做成可订阅的网络事件流 |
+| 前后端物理分离 | **未做**：GUI/后端仍是同一原生进程；CLI 通过 Bern IPC 驱动同一后端。不是独立 HTTP/WebSocket 服务 |
+| 所有派生视图从 backend 拉取 | **部分**：权威状态已迁入 `lilt-backend`，但 Bern 的 `state()` 需要稳定引用，所以适配层缓存最近一次完整 `Snapshot`，不是在每次字段读取时临时拼装 |
+| Lua 运行时在 backend | **已做**：`lilt-backend` 持有 `PluginRuntime` 列表，开关/重载/关闭清空；项目目录校验、预算、VM 重建、storage 已接入 |
+| Lua 搜索/歌词/流接入 UI 与队列 | **未做**：`lilt-lua` 的 provider call 契约和 helper 已实现并单测，但 GUI 当前只显示加载与 `describe`；在线源与队列接入仍是后续任务 |
+
+### 6.4 Lua 边界
+
+参考实现是 **Lazer Lua API v1 的本地离线核心子集**，不是完整兼容实现：
+
+- 运行时是 `mlua` 的 Luau，而 Lazer 当前用 `lua_dardo_plus`（Lua 5.3）；语言语义可能不同，不能宣称可直接运行市场的完整 Lazer 插件。
+- 已做：清单 schema 1 风格校验、目录包校验/限额、`call` 契约、沙箱移除危险全局、包内 `require`、默认 250,000 指令（按 1,000/中断近似计费）与 40s 墙钟、超时后重建 VM、JSON/Lua 数据边界、离线 host 与 per-plugin storage。
+- 未做：ZIP 安装器、真实 HTTP/socket/WebSocket、文件沙箱、timer/player/UI/data 授权、AES/RSA/KRC、写入类 provider 操作、GUI/CLI 的 provider 调用入口。
+- `host.http` 是明确报错的占位，运行时任何路径都不会发起网络请求；`permissions.network`、`allows_host` 与 `is_public_ip` 暂只是为未来网络传输准备并测试过的策略函数。
+
+验证证据：`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` 共 **53 通过**；`bern check --target windows` 与 `bern build --target windows --release` 通过；短 ASCII `TEMP` 下原生 app + CLI 实测插件开关、示例网关加载、临时 storage 插件写入 `plugin_data/<id>/storage.json` 与关闭清空。

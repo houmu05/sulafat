@@ -4,6 +4,7 @@ description = "Decode, resample and play local audio for Lilt without UI or data
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

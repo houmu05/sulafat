@@ -4,7 +4,7 @@
 [app]
 id = "lilt"
 bundle_id = "dev.lilt.player"
-version = "0.2.0"
+version = "0.3.0"
 name = { "zh-Hans" = "Sulafat", "en" = "Sulafat" }
 cleartext_http = false
 background_audio = true
@@ -16,7 +16,9 @@ default = "assets/sulafat.png"
 paths = ["assets/sulafat.png"]
 
 [theme]
-mode = "dark"
+# The persisted Appearance preference starts on Follow System; WindowSet
+# overrides this default at runtime when the user pins light or dark.
+mode = "system"
 brand_seed = "#F0646C"
 
 [languages]

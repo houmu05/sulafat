@@ -1,0 +1,643 @@
+//! Permission-checked HTTPS transport for `host.http`.
+//!
+//! The policy layer is platform independent: only `https://` URLs are
+//! accepted, the host/port must match the manifest's `permissions.network`
+//! allow-list, and DNS preflight rejects targets that resolve to non-public
+//! addresses. The Windows implementation uses WinHTTP for TLS and system
+//! proxy support; automatic redirects are disabled. Other platforms report the
+//! transport as unavailable.
+
+use crate::manifest::{AccessKind, Permissions, is_public_ip};
+use std::collections::BTreeMap;
+use std::net::ToSocketAddrs;
+
+pub(crate) const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HEADER_COUNT: usize = 128;
+const MAX_URL_BYTES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpsTarget {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) path: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HttpRequest {
+    pub(crate) url: String,
+    pub(crate) method: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Vec<u8>,
+}
+
+/// Parse an HTTPS URL, rejecting credentials, fragments, non-HTTPS schemes
+/// and syntactically unsafe authorities.
+pub(crate) fn parse_https_target(url: &str) -> Result<HttpsTarget, String> {
+    if url.len() > MAX_URL_BYTES {
+        return Err("URL is too long".into());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("only https URLs are allowed".into());
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let remainder = &rest[authority_end..];
+    if authority.is_empty() {
+        return Err("URL is missing a host".into());
+    }
+    if authority.contains('@') {
+        return Err("URL must not contain a username or password".into());
+    }
+    if authority
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("URL authority contains whitespace or control characters".into());
+    }
+    let (host_part, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') || host.starts_with('[') {
+                return Err("IPv6 literals are not supported in host.http URLs".into());
+            }
+            let port: u16 = port
+                .parse()
+                .map_err(|_| "URL port is not a valid number".to_string())?;
+            if port == 0 {
+                return Err("URL port must be between 1 and 65535".into());
+            }
+            (host, port)
+        }
+        None => (authority, 443),
+    };
+    let host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || host.contains('*')
+        || host.contains('\\')
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+    {
+        return Err("URL host is invalid".into());
+    }
+    let path = if remainder.is_empty() {
+        "/".to_string()
+    } else if remainder.starts_with('?') {
+        format!("/{remainder}")
+    } else {
+        remainder.to_string()
+    };
+    if path
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("URL path contains whitespace, control characters or backslash".into());
+    }
+    Ok(HttpsTarget { host, port, path })
+}
+
+/// Enforce manifest network permission and the non-public-IP guard.
+pub(crate) fn authorize_target(
+    permissions: &Permissions,
+    target: &HttpsTarget,
+) -> Result<(), String> {
+    if permissions.network.is_empty() {
+        return Err("Network permission required".into());
+    }
+    let authority = format!("{}:{}", target.host, target.port);
+    if !permissions.allows_host(&authority, AccessKind::Network) {
+        return Err("Network permission denied".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn target_resolves_to_public_addresses(target: &HttpsTarget) -> Result<(), String> {
+    let addresses = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|error| format!("DNS resolution for {} failed: {error}", target.host))?;
+    let mut resolved = false;
+    for address in addresses {
+        resolved = true;
+        if !is_public_ip(address.ip()) {
+            return Err(
+                "Network permission denied: target resolves to a non-public address".into(),
+            );
+        }
+    }
+    if !resolved {
+        return Err("DNS resolution returned no addresses".into());
+    }
+    Ok(())
+}
+
+fn header_name_dropped(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "expect"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+    )
+}
+
+fn header_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn prepare_headers(headers: &BTreeMap<String, String>) -> Result<String, String> {
+    if headers.len() > MAX_HEADER_COUNT {
+        return Err("too many request headers".into());
+    }
+    let mut bytes = 0usize;
+    let mut lines = Vec::new();
+    for (name, value) in headers {
+        if header_name_dropped(name) {
+            // Lazer drops hop-by-hop and framing headers rather than letting a
+            // plugin override them or inject extra header lines.
+            continue;
+        }
+        if !header_name_valid(name) {
+            return Err(format!("request header name `{name}` is invalid"));
+        }
+        if value.contains(['\r', '\n', '\0']) || value.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return Err(format!(
+                "request header `{name}` contains a control character"
+            ));
+        }
+        bytes = bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len())
+            .saturating_add(4);
+        if bytes > MAX_HEADER_BYTES {
+            return Err("request headers exceed 64 KiB".into());
+        }
+        lines.push(format!("{name}: {value}"));
+    }
+    Ok(lines.join("\r\n"))
+}
+
+fn parse_response_headers(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for line in raw.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        count += 1;
+        bytes = bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len())
+            .saturating_add(4);
+        if count > MAX_HEADER_COUNT || bytes > MAX_HEADER_BYTES {
+            return Err("response headers exceed the 64 KiB / 128-entry limit".into());
+        }
+        headers
+            .entry(name)
+            .and_modify(|existing| {
+                existing.push('\n');
+                existing.push_str(value);
+            })
+            .or_insert_with(|| value.to_string());
+    }
+    Ok(headers)
+}
+
+/// Send one permission-checked request.
+pub(crate) fn request(
+    permissions: &Permissions,
+    request: HttpRequest,
+) -> Result<HttpResponse, String> {
+    request_limited(permissions, request, MAX_RESPONSE_BODY)
+}
+
+/// Send one permission-checked request with a caller-supplied response cap.
+/// Used by the backend's media cache path; Lua can only use the 8 MiB limit
+/// through `host.http`.
+pub(crate) fn request_limited(
+    permissions: &Permissions,
+    request: HttpRequest,
+    max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    let target = parse_https_target(&request.url)?;
+    authorize_target(permissions, &target)?;
+    let method = request.method.to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD"
+    ) {
+        return Err(format!("unsupported HTTP method `{method}`"));
+    }
+    if request.body.len() > MAX_REQUEST_BODY {
+        return Err("request body exceeds 2 MiB".into());
+    }
+    let header_text = prepare_headers(&request.headers)?;
+    target_resolves_to_public_addresses(&target)?;
+    send(
+        &target,
+        &method,
+        &header_text,
+        &request.body,
+        max_response_body,
+    )
+}
+
+#[cfg(windows)]
+fn send(
+    target: &HttpsTarget,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts,
+    };
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: this handle was returned by WinHttpOpen/Connect/OpenRequest
+                // and is closed exactly once by its owner.
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_error(stage: &str) -> String {
+        // SAFETY: GetLastError has no preconditions.
+        let code = unsafe { GetLastError() };
+        format!("HTTP transport failed at {stage}: WinHTTP error {code}")
+    }
+
+    let agent = wide("Sulafat/0.3");
+    // SAFETY: valid null-terminated strings and documented WinHTTP arguments.
+    let session = unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err(last_error("open"));
+    }
+    let session = Handle(session);
+    // SAFETY: session is a live WinHTTP handle.
+    if unsafe { WinHttpSetTimeouts(session.0, 5_000, 10_000, 15_000, 30_000) } == 0 {
+        return Err(last_error("timeouts"));
+    }
+    let host = wide(&target.host);
+    // SAFETY: session is live; host is a valid NUL-terminated UTF-16 string.
+    let connection = unsafe { WinHttpConnect(session.0, host.as_ptr(), target.port, 0) };
+    if connection.is_null() {
+        return Err(last_error("connect"));
+    }
+    let connection = Handle(connection);
+    let method = wide(method);
+    let path = wide(&target.path);
+    // SAFETY: connection is live; method/path are valid NUL-terminated UTF-16 strings.
+    let request = unsafe {
+        WinHttpOpenRequest(
+            connection.0,
+            method.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if request.is_null() {
+        return Err(last_error("open request"));
+    }
+    let request = Handle(request);
+    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    // SAFETY: request is live and redirect_policy is a valid DWORD option buffer.
+    if unsafe {
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_error("disable redirects"));
+    }
+
+    let headers = wide(header_text);
+    let header_length = header_text.encode_utf16().count() as u32;
+    let body_length =
+        u32::try_from(body.len()).map_err(|_| "request body is too large".to_string())?;
+    let body_pointer = if body.is_empty() {
+        null()
+    } else {
+        body.as_ptr().cast::<c_void>()
+    };
+    // SAFETY: all buffers are valid for their declared lengths; the request
+    // handle is live. WinHTTP adds Host and Content-Length itself.
+    if unsafe {
+        WinHttpSendRequest(
+            request.0,
+            if header_text.is_empty() {
+                null()
+            } else {
+                headers.as_ptr()
+            },
+            header_length,
+            body_pointer,
+            body_length,
+            body_length,
+            0,
+        )
+    } == 0
+    {
+        return Err(last_error("send"));
+    }
+    // SAFETY: request is a live request handle and the final parameter is reserved.
+    if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
+        return Err(last_error("receive"));
+    }
+
+    let mut status: u32 = 0;
+    let mut status_length = size_of::<u32>() as u32;
+    // SAFETY: status points to a writable u32; the descriptor is live.
+    if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast::<c_void>(),
+            &mut status_length,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error("query status"));
+    }
+    let status = u16::try_from(status).map_err(|_| "HTTP status out of range".to_string())?;
+
+    let mut header_bytes: u32 = 0;
+    // SAFETY: a sizing call with a null buffer is the documented way to get
+    // the required length of the raw response headers.
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            null(),
+            null_mut(),
+            &mut header_bytes,
+            null_mut(),
+        );
+    }
+    // SAFETY: GetLastError has no preconditions.
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return Err(last_error("size response headers"));
+    }
+    if header_bytes as usize > MAX_HEADER_BYTES * 2 {
+        return Err("response headers exceed 64 KiB".into());
+    }
+    let mut raw_headers = vec![0u16; (header_bytes as usize).div_ceil(2) + 1];
+    let mut raw_header_bytes = (raw_headers.len() * size_of::<u16>()) as u32;
+    // SAFETY: raw_headers is writable for raw_header_bytes bytes.
+    if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            null(),
+            raw_headers.as_mut_ptr().cast::<c_void>(),
+            &mut raw_header_bytes,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error("read response headers"));
+    }
+    let units = (raw_header_bytes as usize / size_of::<u16>()).min(raw_headers.len());
+    let header_text = String::from_utf16_lossy(&raw_headers[..units]);
+    let headers = parse_response_headers(&header_text)?;
+
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let mut available: u32 = 0;
+        // SAFETY: request is live and available is writable.
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
+            return Err(last_error("query response size"));
+        }
+        if available == 0 {
+            break;
+        }
+        let to_read = available.min(chunk.len() as u32);
+        let mut read: u32 = 0;
+        // SAFETY: chunk is writable for to_read bytes.
+        if unsafe {
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast::<c_void>(),
+                to_read,
+                &mut read,
+            )
+        } == 0
+        {
+            return Err(last_error("read response body"));
+        }
+        if read == 0 {
+            break;
+        }
+        if body.len().saturating_add(read as usize) > max_response_body {
+            return Err(format!(
+                "HTTP response body exceeds the {max_response_body}-byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+#[cfg(not(windows))]
+fn send(
+    _target: &HttpsTarget,
+    _method: &str,
+    _header_text: &str,
+    _body: &[u8],
+    _max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    Err("host.http is unavailable on this platform: no HTTPS transport".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_parser_requires_https_and_normalizes_default_port() {
+        let target =
+            parse_https_target("https://MUSIC.163.com:443/eapi//api/cloudsearch/pc?x=1").unwrap();
+        assert_eq!(target.host, "music.163.com");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path, "/eapi//api/cloudsearch/pc?x=1");
+        assert_eq!(parse_https_target("https://example.com").unwrap().path, "/");
+        for bad in [
+            "http://music.163.com/",
+            "https://user@music.163.com/",
+            "https://music.163.com\\@evil.com/",
+            "https://evil.com\\@music.163.com/",
+            "https://music.163.com:0/",
+            "https://music.163.com:99999/",
+            "https:///missing",
+        ] {
+            assert!(parse_https_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn network_policy_matches_manifest_hosts_ports_and_public_suffix_rules() {
+        let mut permissions = Permissions::default();
+        assert_eq!(
+            authorize_target(
+                &permissions,
+                &HttpsTarget {
+                    host: "music.163.com".into(),
+                    port: 443,
+                    path: "/".into()
+                }
+            ),
+            Err("Network permission required".into())
+        );
+        permissions.network = vec!["music.163.com".into(), "*.music.126.net".into()];
+        let allowed = HttpsTarget {
+            host: "music.163.com".into(),
+            port: 443,
+            path: "/".into(),
+        };
+        assert!(authorize_target(&permissions, &allowed).is_ok());
+        let wrong_port = HttpsTarget {
+            port: 8443,
+            ..allowed.clone()
+        };
+        assert_eq!(
+            authorize_target(&permissions, &wrong_port),
+            Err("Network permission denied".into())
+        );
+        let apex = HttpsTarget {
+            host: "music.126.net".into(),
+            ..allowed.clone()
+        };
+        assert!(authorize_target(&permissions, &apex).is_ok());
+        let subdomain = HttpsTarget {
+            host: "p2.music.126.net".into(),
+            ..allowed
+        };
+        assert!(authorize_target(&permissions, &subdomain).is_ok());
+    }
+
+    #[test]
+    fn headers_are_filtered_and_response_duplicates_are_joined() {
+        let mut request = BTreeMap::new();
+        request.insert("Host".into(), "evil.example".into());
+        request.insert("Content-Length".into(), "999".into());
+        request.insert("Connection".into(), "close".into());
+        request.insert("Cookie".into(), "MUSIC_U=secret".into());
+        request.insert(
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        );
+        let prepared = prepare_headers(&request).unwrap();
+        assert!(!prepared.contains("Host"));
+        assert!(!prepared.contains("Content-Length"));
+        assert!(!prepared.contains("Connection"));
+        assert!(prepared.contains("Cookie: MUSIC_U=secret"));
+        assert!(prepared.contains("Content-Type: application/x-www-form-urlencoded"));
+        let mut bad = BTreeMap::new();
+        bad.insert("X-Test".into(), "ok\r\nInjected: yes".into());
+        assert!(prepare_headers(&bad).is_err());
+
+        let parsed = parse_response_headers(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: MUSIC_U=a; Path=/; HttpOnly\r\nSet-Cookie: NMTID=b; Path=/\r\nX-Trace: one\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["set-cookie"],
+            "MUSIC_U=a; Path=/; HttpOnly\nNMTID=b; Path=/"
+        );
+        assert_eq!(parsed["x-trace"], "one");
+    }
+
+    #[test]
+    #[ignore = "requires outbound network access to music.163.com"]
+    fn live_https_permission_smoke() {
+        let mut permissions = Permissions::default();
+        permissions.network = vec!["music.163.com".into()];
+        let response = request(
+            &permissions,
+            HttpRequest {
+                url: "https://music.163.com/".into(),
+                method: "GET".into(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            },
+        )
+        .expect("HTTPS request should succeed");
+        println!("status={} bytes={}", response.status, response.body.len());
+        assert!(response.status == 200 || response.status == 302 || response.status == 301);
+    }
+}

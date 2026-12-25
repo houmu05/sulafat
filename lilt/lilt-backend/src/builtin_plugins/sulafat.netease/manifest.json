@@ -1,0 +1,20 @@
+{
+  "id": "sulafat.netease",
+  "name": "网易云音乐 · Sulafat 内置",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "type": "gateway",
+  "provider": "netease",
+  "entry": "entry.lua",
+  "description": "Sulafat 自有网易云音乐 Lua 网关：公开搜索、128 kbps 试听流与歌词；不包含 Lazer 的闭源插件代码。",
+  "author": "Sulafat",
+  "capabilities": ["search", "lyrics", "stream"],
+  "auth": ["cookie"],
+  "permissions": {
+    "network": ["music.163.com", "*.music.126.net"],
+    "media": [],
+    "storage": true,
+    "filesystem": false,
+    "data": []
+  }
+}

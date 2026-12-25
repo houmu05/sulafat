@@ -53,6 +53,8 @@ pub mod lilt {
         Artists,
         #[label(tr! { "zh-Hans" => "来源", "en" => "Sources" })]
         Sources,
+        #[label(tr! { "zh-Hans" => "在线", "en" => "Online" })]
+        Online,
     }
 
     /// Sorting of the local library, favorites and the queue.
@@ -68,6 +70,19 @@ pub mod lilt {
         FavoriteTime,
     }
 
+    /// Current playback order, rendered with a matching icon in the shell.
+    #[value]
+    pub enum PlaybackMode {
+        #[label(tr! { "zh-Hans" => "顺序播放", "en" => "Play in order" })]
+        Sequence,
+        #[label(tr! { "zh-Hans" => "列表循环", "en" => "Repeat all" })]
+        RepeatAll,
+        #[label(tr! { "zh-Hans" => "单曲循环", "en" => "Repeat one" })]
+        RepeatOne,
+        #[label(tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" })]
+        Shuffle,
+    }
+
     /// Sections of Settings.
     #[value]
     pub enum SettingsSection {
@@ -79,10 +94,23 @@ pub mod lilt {
         Audio,
         #[label(tr! { "zh-Hans" => "插件", "en" => "Plugins" })]
         Plugins,
+        #[label(tr! { "zh-Hans" => "账户", "en" => "Account" })]
+        Account,
         #[label(tr! { "zh-Hans" => "存储", "en" => "Storage" })]
         Storage,
         #[label(tr! { "zh-Hans" => "关于", "en" => "About" })]
         About,
+    }
+
+    /// Appearance preference: follow Windows, or keep one mode explicitly.
+    #[value]
+    pub enum Appearance {
+        #[label(tr! { "zh-Hans" => "跟随系统", "en" => "Follow system" })]
+        System,
+        #[label(tr! { "zh-Hans" => "浅色", "en" => "Light" })]
+        Light,
+        #[label(tr! { "zh-Hans" => "深色", "en" => "Dark" })]
+        Dark,
     }
 
     /// One row of the local library.
@@ -100,6 +128,25 @@ pub mod lilt {
         #[content]
         pub duration: String,
         pub favorite: bool,
+    }
+
+    /// One online result returned by the backend's Lua gateway. Playback URLs
+    /// and stream headers are deliberately absent from this snapshot.
+    #[value]
+    pub struct OnlineTrackRow {
+        pub id: String,
+        #[content]
+        pub index: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub album: String,
+        #[content]
+        pub duration: String,
+        #[content]
+        pub source: String,
     }
 
     /// One album card.
@@ -196,8 +243,12 @@ pub mod lilt {
         pub ok: bool,
     }
 
+    /// A complete, immutable view of backend state at one revision.
+    ///
+    /// The native GUI renders this snapshot. Commands go to the backend, and
+    /// the runtime publishes a newer snapshot after a wake-up or command.
     #[state]
-    pub struct State {
+    pub struct Snapshot {
         #[keyed(id)]
         pub tracks: Vec<TrackRow>,
         #[keyed(id)]
@@ -218,6 +269,8 @@ pub mod lilt {
         pub lyrics: Vec<LyricLine>,
         #[keyed(id)]
         pub plugins: Vec<PluginRow>,
+        #[keyed(id)]
+        pub online_tracks: Vec<OnlineTrackRow>,
         #[content]
         pub status: String,
         #[content]
@@ -244,6 +297,7 @@ pub mod lilt {
         pub has_hero_cover: bool,
         pub has_lyrics: bool,
         pub has_plugins: bool,
+        pub has_online_tracks: bool,
         pub current_favorite: bool,
         /// The album at the head of the home page.
         pub hero_album: String,
@@ -298,6 +352,10 @@ pub mod lilt {
         pub duration_label: String,
         #[content]
         pub mode_label: String,
+        /// Which playback-order icon and label the player controls should show.
+        pub play_mode: PlaybackMode,
+        /// Light/dark preference; System follows the Windows setting.
+        pub appearance: Appearance,
         #[content]
         pub library_count: String,
         #[content]
@@ -322,6 +380,17 @@ pub mod lilt {
         pub lua_status: String,
         #[content]
         pub plugin_dir: String,
+        #[content]
+        pub online_status: String,
+        /// Whether the enabled NetEase gateway reports a signed-in account.
+        pub online_logged_in: bool,
+        #[content]
+        pub online_account: String,
+        /// Monotonic backend revision this snapshot was built from.
+        ///
+        /// The CLI's outer `revision` is Bern's own publication counter; this
+        /// field is the authority revision of the shared backend library.
+        pub backend_revision: i64,
     }
 
     #[commands]
@@ -334,6 +403,8 @@ pub mod lilt {
         fn set_search_tab(&mut self, tab: SearchTab) -> Result<(), CommandError>;
         fn set_sort(&mut self, key: SortKey) -> Result<(), CommandError>;
         fn set_settings_section(&mut self, section: SettingsSection) -> Result<(), CommandError>;
+        /// Choose a light/dark appearance or follow the system setting.
+        fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError>;
         /// Start scanning a folder in the background. An empty folder means the default music folder.
         fn scan(&mut self, folder: String) -> Result<(), CommandError>;
         /// Scan the folder the engine already holds.
@@ -391,5 +462,19 @@ pub mod lilt {
         fn set_lua(&mut self, enabled: bool) -> Result<(), CommandError>;
         /// Scan the local plugin folder again while the Lua switch is on.
         fn reload_plugins(&mut self) -> Result<(), CommandError>;
+        /// Search the enabled NetEase gateway (requires the Lua switch and the
+        /// locally installed lazer.netease plugin).
+        fn search_online(&mut self, query: String) -> Result<(), CommandError>;
+        /// Resolve one online result through its plugin, cache its 128 kbps
+        /// stream locally, and play it through the backend audio worker.
+        fn play_online_track(&mut self, id: String) -> Result<(), CommandError>;
+        /// Sign in to the enabled NetEase gateway by pasting a web Cookie.
+        /// The value is forwarded to the plugin's own storage and never enters
+        /// a snapshot or event.
+        fn online_login(&mut self, cookie: String) -> Result<(), CommandError>;
+        /// Log out of the NetEase gateway and clear the visible account mark.
+        fn online_logout(&mut self) -> Result<(), CommandError>;
+        /// Ask the gateway for its current account session (read-only).
+        fn refresh_online_session(&mut self) -> Result<(), CommandError>;
     }
 }

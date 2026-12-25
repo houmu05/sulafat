@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "lilt-protocol",
+    "lilt-backend",
     "lilt-core",
     "lilt-ui",
     "crates/lilt-domain",
@@ -13,10 +14,12 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 bern = { version = "0.7.1" }
 lilt-protocol = { path = "lilt-protocol" }
+lilt-backend = { path = "lilt-backend" }
 lilt-domain = { path = "crates/lilt-domain" }
 lilt-audio = { path = "crates/lilt-audio" }
 lilt-lua = { path = "crates/lilt-lua" }

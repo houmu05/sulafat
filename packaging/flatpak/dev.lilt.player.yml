@@ -1,0 +1,31 @@
+app-id: dev.lilt.player
+runtime: org.gnome.Platform
+runtime-version: '48'
+sdk: org.gnome.Sdk
+command: lilt
+separate-locales: false
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --socket=pulseaudio
+  - --filesystem=xdg-music
+  - --talk-name=org.freedesktop.Notifications
+
+modules:
+  - name: sulafat
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/opt /app/bin /app/share/applications /app/share/icons
+      - cp -a opt/dev.lilt.player /app/opt/
+      - chmod 755 /app/opt/dev.lilt.player/bin/lilt
+      - ln -s ../opt/dev.lilt.player/bin/lilt /app/bin/lilt
+      - cp usr/share/applications/dev.lilt.player.desktop /app/share/applications/
+      - sed -i 's|^Exec=.*|Exec=lilt|' /app/share/applications/dev.lilt.player.desktop
+      - if [ -d usr/share/icons ]; then cp -a usr/share/icons/. /app/share/icons/; fi
+    sources:
+      - type: dir
+        path: deb-root

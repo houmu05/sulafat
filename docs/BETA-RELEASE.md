@@ -1,122 +1,70 @@
-# Sulafat / 天琴 Windows x64 原生测试版 — 验证记录
+# Sulafat / 天琴 0.3.0-beta.3 — Windows x64 原生测试版验证记录
 
-- 发行标签：`0.2.0-beta.1`
-- 应用版本：`0.2.0`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
-- 平台：Windows 11 x64（NT 10.0.26300），窗口逻辑尺寸 1480×920、最小 1360×740；实测截图 1850×1150 物理像素（125% 缩放）
-- 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.1；Windows 目标 `winui3-windows`（XAML Islands）
-- 品牌资产：Sulafat V2 天琴座图标（`sulafat-icons-png-svg/sulafat-dark-v2.png` → `lilt/assets/sulafat.png`）
-- 测试日期：2026-12-24
+> **2026-12-25 工作树状态**：本文件仍是 `0.3.0-beta.3` 的已发行验收记录，未改写为 beta.4，也没有重建发行包。之后的工作树新增浅色/深色主题、Lazer 风格设置页与圆角修复，并按用户接受的 ADR-001 完成 Phase 1 Backend 所有权核对（当前无 SQLite，该项移除）。见 [`ADR-001-DAEMON.md`](ADR-001-DAEMON.md)、[`TODO.md`](../TODO.md) 顶部；主题原生截图在 `artifacts/native-ui-theme-20261225/`。工作树还完成了正在播放页重构与底栏封面入口（模糊封面整页氛围、无卡片歌词、亮/暗与空状态、点击底栏封面进入），设计和验收见 [`UI-UX-PLAN.md`](UI-UX-PLAN.md) §8 与 `artifacts/native-now-playing-20261225/`，未重建发行包。工作树现已将项目原创代码与文档的许可证明确为 **GPL-3.0-only**（根 `LICENSE`、Cargo workspace 的 7 个自有包及 README 已同步；第三方许可不变）；本次没有重建 ZIP，因此以下 beta.3 记录和既有发行包仍是许可声明更新前的产物。以下 beta.3 的“无浅色主题 / 固定深色”、旧正在播放页截图等表述仅属于该版本历史。
 
-## 1. 本轮范围（用户确认）
+- 发行标签：`0.3.0-beta.3`
+- 应用版本：`0.3.0`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
+- 平台：Windows x64（开发机 Windows 11 x64）；原生 Bern/WinUI 3（XAML Islands）
+- 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.1
+- 测试/打包日期：2026-12-24（Asia/Shanghai）
+- 历史记录：[`0.3.0-beta.2`](BETA-RELEASE-0.3.0-beta.2.md)、[`0.3.0-beta.1`](BETA-RELEASE-0.3.0-beta.1.md)、[`0.2.0-beta.1`](BETA-RELEASE-0.2.0-beta.1.md)
 
-用户提供的页面规范覆盖：首页（推荐、最近播放、每日推荐）、搜索（歌曲/专辑/艺术家/来源）、音乐库（本地音乐/我喜欢/专辑/艺术家 + 自定义排序）、专辑详情、播放队列、正在播放、歌单、设置（外观/音频/插件/存储）；左侧导航、底部常驻播放栏、右侧可展开队列；AI 直接操作真实控件；主题强调色跟随专辑。
+> 本版在 beta.2（圆角按钮、播放模式图标）基础上，完成 Lazer 风格离线核心的**受限网络子集**与
+> 第一个真实插件**网易云音乐（本机已安装的 Lazer 1.3.8 闭源插件）**的搜索、缓存播放、歌词与
+> Cookie 登录入口；并追加 Lazer 参考的极简侧栏、分组设置行与竖向音量弹出条。
+> 插件不在包内分发（授权为 Private）；需用 `tools/install-lazer-netease.ps1` 从本机 Lazer 导入。
 
-用户确认本轮节奏：**先补齐本地版完整页面 + 动态专辑主题色；在线歌词/封面补全与在线歌单下一轮**。Lua 方面用户确认本轮**只做开关 + 本地插件加载与清单展示**，不提供音源。
+## 1. 本版新增
 
-## 2. 已实现并实测的功能
-
-| 区域 | 实现 | 实测方式与结果 |
+| 区域 | 实现 | 边界/验证 |
 | --- | --- | --- |
-| 首页 | 推荐主推专辑（选曲目数最多的本地专辑）、每日推荐 8 首（按日期散列稳定选择）、最近播放 6 首（持久化、去重）、本地专辑卡片、扫描状态、重新扫描 | 真实窗口截图 `home.png`；播放后 `recent` 更新；每日推荐 8 首、专辑卡片 12 个 |
-| 搜索 | 搜索框 + 歌曲/专辑/艺术家/来源分类 chips；全部/单类切换；中文、英文与拼音搜索；分页 | UI 输入“周杰伦”→ 1 首歌曲、1 张专辑、1 位艺术家；`linkin` → 2 首歌曲、2 张专辑、1 位艺术家；来源页列出本地曲库与 Lua 状态（开/关） |
-| 音乐库 | 本地音乐 / 我喜欢 / 专辑 / 艺术家 四个 tab；排序选择器：加入时间、歌曲名、歌手名、收藏时间 | 真实 UI 点击 tab 与排序；`Title` 排序前三为 Believer / 曹操 / 刀马旦；`Artist` 排序按拼音；收藏 LOSER 后“我喜欢”1 首；专辑 16 张、艺术家 13 位 |
-| 专辑详情 | 封面、标题、艺术家、年份（有则显示）、曲目数、总时长、格式与位深、按曲序的曲目表、播放专辑/播放全部、返回 | `open_album("BOOTLEG")` → `detail_meta="1 首 · 4:03 · FLAC · 44.1 kHz · 24 bit"`；打开详情、播放专辑均成功 |
-| 艺术家详情 | 头像式封面、名称、歌曲数/专辑数、专辑卡片、歌曲列表、一键播放 | 从艺术家 tab 打开“陈奕迅”→ “1 首歌曲 · 1 张专辑”，专辑卡片与歌曲均可播放 |
-| 歌单 | 新建、列表、详情、重命名、删除、播放、添加当前播放（去重）、移除、上移/下移、分页 | 真实 UI 输入名称并点击创建 → `p1 / 夜色收藏 · Night`；UI 点击歌单进入详情、点击「添加当前播放」→ LOSER 入单；CLI 验证改名、上移下移、播放；旧数据中 2 首歌单移动后顺序正确、播放队列=2 |
-| 播放队列抽屉 | 底部栏右侧按钮展开/收起；当前项高亮、点击播放队列项；按歌曲名/歌手名排序；上移/下移；移除；不打断当前播放 | UI 点击 `player_bar.queue_toggle` 打开；16 首队列截图 `queue.png`；排序后当前曲目仍为 Believer（activeIndex 0）；0→1 交换生效；移除其他位置当前仍在播放；移除当前项会接续下一首（代码路径，未单独截图） |
-| 正在播放 | 大封面与占位、标题/艺术家/专辑、格式信息、**动态强调色**、9 行歌词窗口与活动行高亮、喜欢/取消喜欢、查看专辑、播放控制、进度、音量 | UI 点击喜欢 → `current_favorite=true` 且切换为“已喜欢 · 取消收藏”；1:05 时活动行=第 12 行，9 行窗口居中；播放进度继续推进 |
-| 设置 | 分类首页卡片 + 外观/音频/插件/存储/关于子页；返回设置 | UI 逐个进入 5 个子页并截图；外观显示当前强调色块与当前专辑；音频音量/模式可改；插件开关可切换；存储可扫描/重新扫描；关于显示 0.2.0 |
-| 动态强调色 | 解码当前封面主色 → HSL 归一化（饱和度 ≥0.45、亮度 0.54–0.70）→ `accent`/`on_accent` 语义色板 JSON → `WindowSet(palette:)` | 同一会话切换专辑实测：`1989 (Deluxe)` → `#D5B98F` + `on_accent=#16090C`；`BOOTLEG` → `#EA352A` + `#FFFFFF`；`アイドル` → `#EA2AE9` + `#FFFFFF`；`孤勇者` → 黄绿。截图里主按钮、暂停圆钮、进度条、当前队列项、强调色色块随之变化 |
-| 我喜欢 | 本地收藏持久化（收藏时间），正在播放页切换，列表爱心标记，音乐库“我喜欢” | UI 切换成功；CLI 收藏后 Favorites tab 计数 1；`current_favorite` 同步 |
-| Lua 测试版 | 设置 → 插件：开关、插件目录、重新加载、清单（名称/版本/id/权限/describe 结果/错误）、`lua.enabled` 持久化；示例插件 `examples/plugins/sulafat-example` | 真实 UI 开关加载示例插件：`Sulafat 示例插件 v0.1.0` / `已加载 · API v1` / `未声明额外权限` / describe 描述与“提供方 1 个”；状态：`已加载 1 个本地插件 · 仅加载与展示，不提供音源`；关闭后列表清空 |
-| 持久化 | `state.json`：收藏、收藏时间、加入时间、最近播放、歌单、下一个歌单 id、音量；`lua.enabled`：Lua 开关 | 写入 `<数据目录>/state.json`；重启复核见 §3 |
-| AI CLI / 控件 | `bin/lilt.exe` + 生成的 `skills/lilt/SKILL.md`；`ui inspect/activate/edit/submit/set-number/set-bool`、`window screenshot` | 上述所有 UI 交互均通过真实挂载控件的语义 target 完成，未使用截图或坐标 |
+| `host.http` | Windows WinHTTP HTTPS 传输；仅 `https://`；按 manifest `network` 匹配 host+port；DNS 预检拒绝非公网 IP；关闭自动重定向；请求体 2 MiB / 响应体 8 MiB；头过滤与 CRLF 检查；单次 40s 预算 + 30s 接收超时 | WinHTTP 在受限 DSH 沙箱中可能因 Schannel 无凭证失败，正常桌面/网络权限下通过；跨主机多方案 DNS 缓存/固定解析器未做 |
+| `host.crypto` | 新增 AES-128/192/256 CBC/ECB（PKCS7、hex/base64 密文编码）与 `rsa_modpow`（输入反转、定宽十六进制）；保留 MD5/SHA1/SHA256/HMAC/base64/xor/zlib | AES-CBC 的 RustCrypto 向量、NIST AES-ECB 向量、RSA 小向量测试通过 |
+| 预算校准 | Luau interrupt 改为每回调计 1 单位（此前每回调 1000 过于严格，误伤真实插件）；仍为 250,000 单位 / 40s / 64 MiB，超时重建 VM | 真实网易云插件 `search` 不再误报 408；无限循环/墙钟/内存测试仍通过 |
+| 网易云搜索 | 搜索页新增“网易云搜索”按钮和“网易云”结果 tab；后端经 `lazer.netease` 插件调用 `search`，只把歌曲标题/歌手/专辑/时长/来源写入 Snapshot | 实测插件返回 6 首《周杰伦》相关歌曲（首条《屋顶》）；快照不包含流 URL/请求头/Cookie |
+| 网易云播放 | 点击在线结果 → `stream(low)` → 后端用同一 HTTPS 策略下载并缓存到 `<data>/streams/netease/` → 既有 Rust 音频引擎播放；封面缓存到 `<data>/covers/online_*.jpg` 并生成调色板 | 插件运行时真实取流 `audio/mpeg`/`mp3`（`m801.music.126.net`，白名单内）通过；完整界面点击链路见 §5 的待复核说明 |
+| 网易云歌词 | 调用 `lyrics` 取候选 `lrc`，交给既有 `parse_lrc` 进入 9 行歌词窗口，来源标为“网易云音乐 · Lua 插件” | 真实歌词返回 1 个候选；通过 |
+| 账户入口 | 设置新增“账户”页：显示登录状态；`TextInput(kind: secure)` 粘贴 Cookie；Cookie 登录、刷新状态、退出登录；`online_login` 只把 Cookie 传给插件自己的 storage，不进入快照/事件/日志 | 编译与 `bern check` 通过；没有输入真实账号 Cookie 实测（避免碰用户凭据）。QR/短信/密码/导出 Cookie 未接入 |
+| 搜索状态与安全 | 关闭 Lua / 本地搜索 / 重新加载插件会清空在线结果；失败只显示“需要登录 / 限流 / 不可用 / 上游失败”摘要 | 在线曲目元数据进入 Snapshot；流 URL 不进入 Snapshot/事件/队列 |
+| UI 参考落地 | 侧栏品牌只剩 `Sulafat` 字标（移除顶部图标与“天琴 · 本地音乐”副标题）；设置→音频改为分组设置行；底栏音量改为默认关闭的 `PopoverButton`：在页面同色的 240 DIP flyout 中只显示 64×144 的圆角音量卡（竖向滑条 + 百分比），点一下不再出现大灰色方块 | 原生截图 `artifacts/native-beta-icon-20261224/bar-volume-open.png`、`bar-volume-closed.png`；`bern check` 通过 |
 
-### 2.1 自动化与静态检查
+## 2. 自动化与构建
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --locked -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-core -p lilt-protocol` | 通过：domain 3 + audio 3 + lua 5 + core 3（LRC 多时间戳/逐字标签 1、三位毫秒 1、色板 JSON 与对比度 1）= **14**；protocol 0 |
-| `bern check --target windows` | 通过：`Checked lilt for winui3-windows (18 components, 1 windows)` |
-| `bern build --target windows --release` | 通过：生成原生 `lilt.exe`、CLI `bin/lilt.exe`、`skills/lilt/SKILL.md` |
+| `cargo test --locked -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` | **60 通过**：lilt-lua 48（含新增 AES/RSA、HTTP 策略/运行时加密测试）、lilt-backend 4、lilt-core 2、lilt-audio 3、lilt-domain 3；另有 2 个需显式开启的 live 测试被忽略（HTTPS 权限 smoke 与网易云插件 test） |
+| `lilt-lua` live 测试（`--ignored`，`LILT_NETEASE_PLUGIN` 指向本机插件副本） | 通过：`describe`、公开搜索“周杰伦”6 首（首条《屋顶》）、歌词 1 候选、`stream(low)` 返回 `audio/mpeg` / `mp3`，音频主机 `m801.music.126.net` 在白名单内；未打印 Cookie/完整 URL/请求头 |
+| `bern check --target windows` | 通过：`Checked lilt for winui3-windows (19 components, 1 windows)` |
 | `cargo fmt --all` | 通过 |
+| 打包脚本 | 见 §4；Release 构建由脚本执行（`bern build --target windows --release`） |
 
-### 2.2 全量真实曲库
+## 3. 界面参考与截图
 
-| 项目 | 实测 |
-| --- | --- |
-| 曲库 | `C:\Users\houmu\Music`：**1584 首 / 1038 张专辑** |
-| 扫描耗时 | 首次（冷）**14.5 s**；在文件缓存已热的另一数据目录 **4.4 s** |
-| 封面缓存 | 1285 个文件、**466.0 MB**（原图，未压缩） |
-| 首页 | 主推 `X4:Foundations Original Soundtrack / Alexei Zakharov`，每日推荐 8 首，专辑卡片 12 张；音乐库 32 页 × 50 首 |
-| 内存（扫描后首页） | Working Set ≈ **108.6 MB**，Private ≈ **85.1 MB** |
-| 演示 16 首播放时内存 | Working Set ≈ **101.7 MB**，Private ≈ **76.6 MB** |
+- Lazer 风格分组设置行与竖向音量 Popover 的改动见 [`UI-UX-PLAN.md`](UI-UX-PLAN.md) §7；插件安装与登录说明见 [`PLUGINS-NETEASE.md`](PLUGINS-NETEASE.md)。
+- 本版真实原生截图（1850×1150，短 ASCII 路径实例，经生成 CLI 操作，随后杀掉了测试实例）：
+  - `artifacts/native-beta-netease-20261224/search-netease.png`：网易云结果列表（q=周杰伦，21 行，含来源与时长）
+  - `artifacts/native-beta-netease-20261224/now-playing-netease.png`：《屋顶》在线播放中、动态封面与插件歌词已显示
+  - `artifacts/native-beta-netease-20261224/account-netease.png`：设置→账户（未登录时的遮罩 Cookie 输入框 + 登录/检查状态）
+  - `artifacts/native-beta-netease-20261224/settings-audio-beta3.png`：分组设置行（音量 80%、播放模式、音频输出）
+  - `artifacts/native-beta-icon-20261224/bar-volume-closed.png` / `bar-volume-open.png`：底栏音量默认关闭 / 点开后的 64×144 小卡
+- 账号页不记录 Cookie 输入；不要用截图或日志检查剪贴板/输入框的凭据内容。
 
-> 内存为 `Get-Process` 的单点读数，不是 10 分钟空闲/连续切页曲线；没有做长期泄漏测试。
+## 4. 打包与隔离冒烟
 
-### 2.3 持久化重启复核
+- 入口：`scripts/build-windows-beta.ps1`，默认版本 `0.3.0-beta.3`；包内含 `tools/install-lazer-netease.ps1` 与 [`docs/PLUGINS-NETEASE.md`](PLUGINS-NETEASE.md)，**不含闭源插件源码**。
+- 实跑结果：**通过**。`cargo test`、`bern check`、`bern build --release`、打包组装、隔离冒烟、ZIP 与 `.sha256` 均成功。输出为 `artifacts/release/Sulafat-0.3.0-beta.3-windows-x64.zip`（解压目录 `Sulafat-0.3.0-beta.3-windows-x64/`）及同名 `.sha256`；最终 ZIP 的哈希以该 `.sha256` 文件与交付说明为准（文档在 ZIP 内，无法自包含最终 ZIP 哈希）。
+- 隔离冒烟：`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:02; paused=True; resumed=True; lua=已加载 · API v1; screenshot=129492 bytes`；覆盖 3 首 WAV 夹具扫描、`backend_revision>0`、播放进度、通过原生控件暂停/继续、切到随机模式（`Shuffle`/随机播放）再继续、Lua 启停与示例插件、截图。**不触网，不需要网易云账号**。
+- 冒烟脚本从 stage 复制到短 ASCII 临时目录（如 `%TEMP%\Sulafat-smoke-…`）再启动，并用该副本的 `bin\lilt.exe`；这是对长路径 10013/CLI 找不到实例的修复，不改最终 ZIP 内容。
+- 当前 `lilt.exe`：**12,635,136 字节**；SHA-256 `43bc6da3c51fd0b2724a25a270606bd507682589df1fe058c2cedcc8c269a9d1`（同 `BUILD-INFO.json`）。`builtAt` 为 2026-12-24T16:01:33Z；生成 CLI 未改动（1,235,968 字节）。
+- 最终包冒烟截图：`artifacts/release/smoke-0.3.0-beta.3.png`（非网络夹具状态）。
 
-- 用数据目录 `.tools/tmp/ui-docs`（16 首演示 FLAC）完成：播放 2 首、创建歌单 `p1 夜色收藏 · Night` 并加入当前曲目、开启 Lua 并加载示例插件、关闭进程。
-- 同一 `LILT_DATA_DIR` / 曲库重启后：`lua_enabled=true`、`plugins=1`、`recent=2`（LOSER、孤勇者）、每日推荐 8 首、`state.json` 存在（2861 字节）；`open_playlist p1` 仍为 1 首《LOSER》。收藏与音量的持久化使用同一 `state.json` 字段并已在会话内通过 UI 验证。
+## 5. 已知限制 / 未验证
 
-## 3. 发行包与冒烟测试
-
-- 便携 ZIP：`artifacts/release/Sulafat-0.2.0-beta.1-windows-x64.zip`
-- 校验和：`artifacts/release/Sulafat-0.2.0-beta.1-windows-x64.zip.sha256`
-- 构建入口：[`scripts/build-windows-beta.ps1`](../scripts/build-windows-beta.ps1)
-- 包内：`lilt.exe` + `msvcp140.dll` / `vcruntime140.dll` / `vcruntime140_1.dll` + `bin/lilt.exe`（CLI，附 vcruntime）+ `resources/assets/sulafat.png` + `skills/lilt/SKILL.md` + `examples/plugins/` + `docs/BETA-RELEASE.md` + `README.md` + `licenses/` + `使用说明.txt` + `BUILD-INFO.json` + `THIRD-PARTY-NOTICES.md`。
-- 冒烟测试在暂存后的包目录上运行，使用隔离 `LILT_DATA_DIR` 与复制的 3 首 WAV 夹具；系统临时目录用于 IPC（避免中文长路径触发 Bern 的 100 字节套接字路径限制）；用 `UseShellExecute=false` 直接启动 exe 避免安全警告弹窗。
-- 自动断言：扫描 3 首 → `play-first` 启动并确认进度推进 → 通过 `ui activate` 原生控件暂停/继续 → `lilt set-lua --enabled true` 列出示例插件且 `ok=true`、名称正确 → 关闭后列表清空 → 截取窗口 PNG。
-- 最终实测（2026-12-24）：`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:01; paused=True; resumed=True; lua=已加载 · API v1; screenshot=128040 bytes`，脚本退出码 0。
-- ZIP：**5,800,662 字节**（22 个条目，含 `lilt.exe` 11,912,192 字节 ≈ 11.4 MiB）。
-- SHA-256：`82f2434f6cc695953b51b4f05fbf7b6b35472fa2ae56b2b18d335760461accbb`（已与 `.sha256` 文件双向核对）。
-- 包内 `BUILD-INFO.json`：product `Sulafat / 天琴`，version `0.2.0-beta.1`，appVersion `0.2.0`，rustc 1.100.1，bern 0.7.1，builtAt `2026-12-24T10:12:50Z`，`executableSha256=6e6ad65670ca8f094c73282dfaea1ac6b599005a5dbf22d32d0824e8e2543fdc`，记录的 `sourceCommit=5bf50d6`（打包时本轮改动尚未提交；随后提交见 git 历史）。
-- 冒烟截图：`artifacts/release/smoke-0.2.0-beta.1.png`。
-
-## 4. 截图（原生最终构建，1850×1150 物理像素）
-
-- [首页：推荐 / 每日推荐 / 最近播放 / 本地专辑](../artifacts/native-beta/home.png)
-- [音乐库：本地音乐 + 分类 chips + 排序选择器](../artifacts/native-beta/library.png)
-- [搜索：歌曲 / 专辑 / 艺术家 / 来源分类](../artifacts/native-beta/search.png)
-- [专辑详情：BOOTLEG（动态强调色 #EA352A）](../artifacts/native-beta/album.png)
-- [艺术家详情：陈奕迅](../artifacts/native-beta/artist.png)
-- [播放队列：16 首，右侧抽屉展开](../artifacts/native-beta/queue.png)
-- [歌单详情：新建歌单 + 添加当前播放](../artifacts/native-beta/playlist.png)
-- [正在播放：封面 + 主题跟随专辑（红线）](../artifacts/native-beta/now-playing.png)
-- [正在播放：同名 .lrc 同步歌词，活动行=第 12 行](../artifacts/native-beta/now-lyrics.png)
-- [设置：分类首页](../artifacts/native-beta/settings.png)
-- [设置 → 插件：Lua 开关与示例插件清单](../artifacts/native-beta/settings-plugins.png)
-
-## 5. 复现步骤
-
-```powershell
-cd "C:\Users\houmu\Documents\deepseek-harness\播放器"
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta.ps1
-```
-
-测试用隔离曲库：
-
-```powershell
-$env:LILT_DATA_DIR  = "C:\...\播放器\.tools\tmp\dev-data"
-$env:LILT_LIBRARY_DIR = "C:\...\播放器\legacy-desktop\.lilt-demo\library"   # 16 首带封面 FLAC
-Start-Process .\lilt\target\bern\windows\Lilt\lilt.exe
-```
-
-> 运行应用前不要把 `TEMP` 指向很长的中文路径（例如工作区 `.tools\tmp`）：Bern IPC 套接字路径上限 100 字节。打包脚本已处理这一点；手工运行请使用系统 `%TEMP%`。
-
-## 6. 未验证 / 已知限制
-
-- **没有做第二台“干净机器”安装验证**：只在同一开发机上用独立数据目录与复制的夹具曲库验证便携包；未在无开发工具链的另一台 Windows 上解压运行。
-- 未在 Windows 10 上单独运行（最低版本来自 Bern 目标要求 Windows 10 2004+）；仅在 Windows 11 build 26300 实测。
-- 未签名；没有证书签名流程；没有 MSI 安装器（`bern package` 在当前中文路径工作区失败：makecab DDF 编码 + msi_pack 的 MsiOpenDatabase 1631；本轮交付便携 ZIP）。
-- 只在 125% 缩放的 1850×1150 物理像素窗口实测；未做 100%/150% 缩放、最小宽度 1360 的逐页截图矩阵、浅色主题或键盘焦点审计。
-- **在线能力全部未接入**：在线歌词/封面自动补全、在线歌单、在线搜索与在线播放会在下一轮实现；当前应用不发起在线请求。
-- 封面为原图缓存（全库 466 MB）；没有缩略图或 LRU。
-- 没有曲库索引缓存：每次启动都重新解析标签；扫描没有取消或百分比进度。
-- 列表未虚拟化：音乐库/歌单/搜索分页 50；专辑与艺术家各最多显示 60；首页专辑 12。更大的列表性能未测。
-- 音频格式矩阵未逐个实听：已实放 WAV 与 24-bit FLAC；M4A/AAC/OGG/Opus 仅走扫描路径。未验证音频设备切换/独占/错误恢复。
-- 歌词只读本地内嵌与同名 `.lrc`；未做翻译合并、逐字标签渲染、自动居中滚动（当前为 9 行窗口跟随）。
-- 动态强调色只影响原生 `accent`/`on_accent` 语义角色（主按钮、播放按钮、进度条、开关、活动歌词、强调色文字/色块、当前队列项），侧栏选中项的暗玫红底是固定品牌样式，不随专辑变化。
-- 歌单只能通过「添加当前播放」加入歌曲，UI 没有搜索多选/拖拽排序；删除歌单无二次确认（按钮为 destructive 样式）。
-- Lua 只完成启用开关、插件目录扫描、清单校验、`describe` 展示与错误展示；不提供 `search`/`resolve` 到 UI/引擎的接入，无 ZIP 安装、host HTTP、存储权限或运行时限额兑现。
-- 未做人工听感确认；仅验证引擎状态、进度推进、窗口截图与原生控件操作结果。
+- **没有把闭源插件打进包**：`lazer.netease` 在 Lazer 市场标记为 `closed-source` / `license: Private`。用户需运行安装脚本从本机 Lazer 副本导入；插件登录 Cookie 不会从 Lazer 迁移，需在 Sulafat 的“设置→账户”重新输入 Cookie。未登录仍可尝试公开搜索/播放，受版权/风控影响的歌曲会失败。
+- **登录只接了 Cookie**：扫码、短信、密码登录、退出登录后的远端注销细节、导出 Cookie、账号头像/详情没有 UI。`host.add_setting` 未实现，所以插件的“同步播放活动”设置保持默认关闭，不会上报活动。
+- **其它插件能力未接**：歌单增删/收藏写入/评论/排行榜/首页推荐/一起听/电台/播放统计仍未接界面；仅公开搜索、128 kbps 流缓存播放、歌词、Cookie 会话。
+- **完整 GUI 联网链路已验证（短路径条件）**：把应用和生成 CLI 都复制到短 ASCII 临时路径后，实际完成 启用 Lua→加载 `lazer.netease 1.3.8`→`search-online 周杰伦`（21 首）→点第一首《屋顶》→下载 `5257138.mp3`（5,105,833 字节）→播放进度前进（1→6）、歌词与封面均为 true→截图。关键前提是**应用和 CLI 的路径都短**：工作区中文长路径下 CLI 会找不到控制 socket（10013/无实例）；只在用户机器桌面短路径运行时正常。打包脚本的 smoke 现在会先把 stage 复制到短路径再运行，规避此测试环境问题。
+- 在线播放从头开始、只缓存 128 kbps 到数据目录、不校验缓存大小上限/LRU、不跨重启续播在线曲目；队列中在线曲目为本地缓存文件副本，不持久化。
+- 真实网络测试只执行了公开搜索/歌词/取流；未做登录态真实账号回归、未覆盖所有网络失败/429/风控分支。
+- 竖向音量 Popover 的首版实测确实被 Bern 0.7.1 WinUI flyout 的 240 DIP 最小宽度撑成大灰方块；已改为页面同色 presenter + 64×144 圆角小卡并实测。后续若升级 Bern 或改页面背景色，需要重新验证该适配。
+- 10013/控制通道问题与路径长度有关：长中文路径/过长 TEMP 下 Bern UDS 可能创建失败或 CLI 无法发现。建议将便携包放在短 ASCII 路径（如 `C:\Users\<you>\Downloads\Sulafat-...`），并保持 `TEMP` 短。

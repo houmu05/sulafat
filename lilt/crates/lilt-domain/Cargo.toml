@@ -4,6 +4,7 @@ description = "UI-independent models, queue rules and Chinese search normalisati
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

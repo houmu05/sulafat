@@ -23,7 +23,7 @@ still run.
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = '0.2.0-beta.1',
+  [string]$Version = '0.3.0-beta.4',
   [string]$OutputDirectory,
   [switch]$SkipTests
 )
@@ -38,6 +38,9 @@ $packageName = "Sulafat-$Version-windows-x64"
 $stage = Join-Path $OutputDirectory $packageName
 $zip = Join-Path $OutputDirectory "$packageName.zip"
 $checksum = "$zip.sha256"
+$bernToml = Get-Content -LiteralPath (Join-Path $lilt 'Bern.toml') -Raw
+$appVersion = [regex]::Match($bernToml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $appVersion) { throw 'Could not read the application version from lilt/Bern.toml' }
 
 foreach ($target in @($stage, $zip, $checksum)) {
   if (Test-Path -LiteralPath $target) { throw "Refusing to overwrite existing release: $target" }
@@ -46,6 +49,7 @@ foreach ($required in @(
   (Join-Path $root 'README.md'),
   (Join-Path $root 'docs\BETA-RELEASE.md'),
   (Join-Path $root 'licenses\Bern-LICENSE.txt'),
+  (Join-Path $root 'LICENSE'),
   (Join-Path $lilt 'Bern.toml')
 )) {
   if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing build input: $required" }
@@ -109,8 +113,8 @@ Write-Host '==> Native toolchain'
 Push-Location $lilt
 try {
   if (-not $SkipTests) {
-    Write-Host '==> Rust tests (domain, audio, lua, core, protocol)'
-    Invoke-Native 'Rust tests' { & $cargo test --locked -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-core -p lilt-protocol 2>&1 | Out-Host }
+    Write-Host '==> Rust tests (domain, audio, lua, backend, core, protocol)'
+    Invoke-Native 'Rust tests' { & $cargo test --locked -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol 2>&1 | Out-Host }
   }
   Write-Host '==> Bern check (windows)'
   Invoke-Native 'bern check' { & $bern check --target windows 2>&1 | Out-Host }
@@ -127,6 +131,7 @@ try {
   New-Item -ItemType Directory -Path (Join-Path $stage 'skills\lilt') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $stage 'licenses') -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $stage 'tools') -Force | Out-Null
 
   $appExe = Join-Path $buildDir 'Lilt\lilt.exe'
   if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) { throw "Native app was not built: $appExe" }
@@ -145,7 +150,16 @@ try {
   Copy-Item -LiteralPath (Join-Path $buildDir 'skills\lilt\SKILL.md') -Destination (Join-Path $stage 'skills\lilt\SKILL.md')
 
   Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $stage 'README.md')
+  Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE')
   Copy-Item -LiteralPath (Join-Path $root 'docs\BETA-RELEASE.md') -Destination (Join-Path $stage 'docs\BETA-RELEASE.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\ARCHITECTURE.md') -Destination (Join-Path $stage 'docs\ARCHITECTURE.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\LAZER-LUA-REFERENCE.md') -Destination (Join-Path $stage 'docs\LAZER-LUA-REFERENCE.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\BETA-RELEASE-0.2.0-beta.1.md') -Destination (Join-Path $stage 'docs\BETA-RELEASE-0.2.0-beta.1.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\BETA-RELEASE-0.3.0-beta.1.md') -Destination (Join-Path $stage 'docs\BETA-RELEASE-0.3.0-beta.1.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\BETA-RELEASE-0.3.0-beta.2.md') -Destination (Join-Path $stage 'docs\BETA-RELEASE-0.3.0-beta.2.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\UI-UX-PLAN.md') -Destination (Join-Path $stage 'docs\UI-UX-PLAN.md')
+  Copy-Item -LiteralPath (Join-Path $root 'docs\PLUGINS-NETEASE.md') -Destination (Join-Path $stage 'docs\PLUGINS-NETEASE.md')
+  Copy-Item -LiteralPath (Join-Path $root 'scripts\install-lazer-netease.ps1') -Destination (Join-Path $stage 'tools\install-lazer-netease.ps1')
   Copy-Item -LiteralPath (Join-Path $root 'examples') -Destination (Join-Path $stage 'examples') -Recurse
   foreach ($license in Get-ChildItem -LiteralPath (Join-Path $root 'licenses') -File) {
     Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $stage 'licenses')
@@ -164,9 +178,11 @@ try {
   $notice = New-Object System.Text.StringBuilder
   [void]$notice.AppendLine('# Third-party notices — Sulafat / 天琴')
   [void]$notice.AppendLine('')
-  [void]$notice.AppendLine('Sulafat statically links the Rust crates below (resolved from `Cargo.lock`).')
-  [void]$notice.AppendLine('Their full license texts are published with each crate; `licenses/` holds the')
-  [void]$notice.AppendLine('Bern runtime license and the Fluent icon font license.')
+  [void]$notice.AppendLine('Sulafat statically links the packages below (resolved from `Cargo.lock`).')
+  [void]$notice.AppendLine('Sulafat''s own workspace packages are licensed under GPL-3.0-only; see `LICENSE`.')
+  [void]$notice.AppendLine('Third-party packages retain the licenses reported by Cargo; their full license')
+  [void]$notice.AppendLine('texts are published with each crate. `licenses/` holds the Bern runtime license')
+  [void]$notice.AppendLine('and the Fluent icon font license.')
   [void]$notice.AppendLine('The bundled `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll`')
   [void]$notice.AppendLine('come from the Microsoft Visual C++ Redistributable and remain under Microsoft''s terms.')
   [void]$notice.AppendLine('')
@@ -191,16 +207,18 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
 能做什么
 - 本地曲库：扫描 FLAC / MP3 / M4A / AAC / OGG / Opus / WAV，按拼音首字母与全拼搜索，分页浏览。
 - 首页：推荐主推专辑、每日推荐（按日期从本地曲库挑选 8 首）、最近播放、本地专辑卡片。
-- 搜索：歌曲 / 专辑 / 艺术家 / 来源 分类；音乐库：本地音乐 / 我喜欢 / 专辑 / 艺术家，可排序（加入时间/歌曲名/歌手名/收藏时间）。
+- 搜索：一个搜索入口同时查本地曲库与所有声明 search 能力的在线 Lua 网关（不联网时只显示本地结果）；歌曲 / 专辑 / 艺术家 / 来源 / 在线 分类；本地支持拼音首字母与全拼。音乐库：本地音乐 / 我喜欢 / 专辑 / 艺术家，可排序。
 - 专辑详情与艺术家详情：封面、曲目排序、格式/时长等信息、该艺术家的专辑与歌曲。
 - 专辑与封面：从音频标签读取内嵌封面并缓存；封面原图存在数据目录 covers。
 - 正在播放：大封面、歌曲/专辑信息、逐行同步歌词（内嵌歌词或同名 .lrc）、进度与音量；**强调色跟随当前专辑封面动态变化**。
 - 歌单：新建、重命名、删除、播放、添加当前播放、移除、上移/下移曲序。
 - 播放队列：底部栏右侧按钮展开/收起；排序、上移/下移、移除、点击播放。
 - 播放：列表循环 / 单曲循环 / 随机播放 / 顺序播放；自动接续下一首。
-- 界面：Sulafat 深色设计（左侧导航 + 内容区 + 底部常驻播放栏 + 右侧队列抽屉），Sulafat V2 天琴座图标。
-- Lua 插件：设置页有启用开关、插件目录与重新加载；启用后列出本地插件（名称、版本、权限、describe 结果）。
-  测试版只做加载与展示，不提供在线搜索、歌词或音频。示例插件在 examples\plugins。
+- 界面：Sulafat 深墨与暖白浅色双外观（默认跟随系统，可在设置中手动选择并记住）；左侧导航、内容区、底部常驻播放栏与右侧队列抽屉；侧栏只保留 Sulafat 字标，主界面不再有本地优先徽标；按钮、分类、排序、外观 Picker 均为圆角胶囊；底栏音量是填满 Bern flyout 可用宽度的横向弹出卡。设置总览采用两列图标卡片与当前专辑色区。
+- Lua 插件：设置页有启用开关、插件目录与重新加载；启用后校验 Lazer 风格清单并在独立 Luau 沙箱中调用 describe，列出本地插件（名称、版本、权限、describe 结果）。
+  运行时实现了 Lazer 风格核心（call 契约、包内 require、只读资源、隔离存储、执行预算与 VM 重建、离线 host 与受限 HTTPS，以及 AES/RSA 签名子集）；不实现 ZIP 安装。示例插件在 examples\plugins。
+  共享 Rust 后端由 GUI 与生成的 CLI 共同调用；Snapshot 带 backend_revision，后端每次变更发布会发送修订号事件。
+- 网易云音乐：包含 Sulafat 自有的 sulafat.netease Lua 网关（公开搜索、歌词、128 kbps 缓存播放）；启用 Lua 后，单一搜索会自动查询它和任何其它声明 search 能力的 Lua 网关。Lua 关闭时不会联网。设置→账户提供 Cookie 登录（输入遮罩、提交清空；本轮未用真实账号回归）。闭源 Lazer 插件不随包附带，也不再需要手动导入。Windows 上 host.http 可用；Android/Linux 的 HTTP 传输尚未实现，在线搜索会报不可用。
 
 常用命令行（在包根目录）
   bin\lilt.exe state                         查看引擎状态（JSON）
@@ -217,14 +235,20 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
 
 数据与隐私
 设置、收藏、歌单、最近播放与音量（state.json）、Lua 开关、封面缓存与插件保存在 %LOCALAPPDATA%\Lilt（可用 LILT_DATA_DIR 重定向）。
-不做账号登录、不上传曲库、没有遥测；应用不启动本地网络服务。
+应用不启动本地网络服务、不上传曲库、没有遥测。启用 Lua 并使用网易云插件时会按插件清单的白名单 HTTPS 主机联网；账号 Cookie 只交给插件自己的隔离 storage，不写入快照/日志，也不会从 Lazer 自动迁移。
 
 测试版边界
-- 只接入本地曲库、本地封面与本地歌词；在线音源、在线歌单与在线歌词/封面补全将在下一轮实现。
-- Lua 插件在测试版中仅支持加载与清单展示（不提供音源、搜索或播放）。
-- 固定深色主题 + 动态专辑强调色，使用系统字体；未提供浅色主题、手动封面/歌词匹配。
+- 本地曲库/封面/歌词 + 通过用户自行安装的 Lazer 闭源插件获取的网易云搜索结果、128 kbps 缓存播放、歌词与 Cookie 登录入口；扫码/密码登录、歌单写入、在线补全与在线歌单尚未接入。
+- Lua 是 Lazer 风格核心子集（使用 Luau，非 Lazer 的 Lua 5.3 实现），不支持 ZIP 安装、文件沙箱、socket/WebSocket/timer/player/UI；不能称为完整 Lazer 兼容。
+- 网易云插件源码不随包分发（Lazer 市场标记闭源/Private）；包内仅包含从本机 Lazer 导入的安装脚本与说明。
+- 浅色/深色 + 跟随系统（默认），动态专辑强调色对两种外观分别校正对比度；系统字体；未提供手动封面/歌词匹配。
+- 搜索框仍是 Bern 0.7.1 TextInput 的原生默认小圆角（该版本没有圆角属性），其它 Picker/按钮圆角已补齐。
 - 不使用 Windows 安装器（MSI）；删除整个文件夹即可卸载，用户数据需要时手动删除 %LOCALAPPDATA%\Lilt。
 - 这是测试版，不是正式稳定版。
+
+许可证
+Sulafat / 天琴原创代码与文档采用 GPL-3.0-only（GNU 通用公共许可证第 3 版，仅该版本）发布；完整条款见包根目录 LICENSE。
+Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三方组件保持各自许可，详见 THIRD-PARTY-NOTICES.md 与 licenses/。
 '@
   Write-Utf8 (Join-Path $stage '使用说明.txt') ($usage -replace "`r?`n", "`r`n")
 
@@ -234,10 +258,11 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
   $info = [ordered]@{
     product = 'Sulafat / 天琴'
     version = $Version
-    appVersion = '0.2.0'
+    appVersion = $appVersion
     platform = 'windows'
     architecture = 'x64'
     kind = 'portable-beta'
+    license = 'GPL-3.0-only'
     ui = 'Rust + Bern 0.7.1 (WinUI 3 / XAML Islands)'
     builtAt = [DateTime]::UtcNow.ToString('o')
     rustc = ((& (Join-Path (Split-Path -Parent $cargo) 'rustc.exe') --version) | Out-String).Trim()
@@ -261,6 +286,7 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
   }
   $proc = $null
+  $smokeRun = $null
   try {
     $env:LILT_DATA_DIR = Join-Path $smoke 'data'
     $env:LILT_LIBRARY_DIR = Join-Path $smoke 'library'
@@ -272,10 +298,18 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
     [Environment]::SetEnvironmentVariable('BERN_IPC_DIR', $null, 'Process')
     [Environment]::SetEnvironmentVariable('LILT_NO_AUTOSCAN', $null, 'Process')
 
-    $cli = Join-Path $stage 'bin\lilt.exe'
+    # WinUI / Bern long-path issue: the workspace path contains Chinese text
+    # and the staged tree is deep. Run the smoke instance from a short ASCII
+    # path so both the executable and bin\lilt.exe stay well under the
+    # Windows Unix-socket path limit (otherwise startup can fail with 10013
+    # or the CLI cannot discover the running engine).
+    $smokeRun = Join-Path $env:TEMP ('Sulafat-smoke-' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
+    Copy-Item -LiteralPath $stage -Destination $smokeRun -Recurse
+    $smokeExe = Join-Path $smokeRun 'lilt.exe'
+    $cli = Join-Path $smokeRun 'bin\lilt.exe'
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = Join-Path $stage 'lilt.exe'
-    $startInfo.WorkingDirectory = $stage
+    $startInfo.FileName = $smokeExe
+    $startInfo.WorkingDirectory = $smokeRun
     # UseShellExecute=false starts the freshly built executable directly and
     # avoids an "Open File - Security Warning" prompt blocking automation.
     $startInfo.UseShellExecute = $false
@@ -287,6 +321,7 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
       if ($state -and ($state.library_count -like '3 *') -and (-not $state.scanning)) { break }
     }
     if (-not $state -or ($state.library_count -notlike '3 *')) { throw "Packaged app did not scan its isolated fixture library (last state: $state)" }
+    if ([int]$state.backend_revision -le 0) { throw 'Packaged app did not publish a backend snapshot revision' }
 
     Invoke-Native 'packaged play-first' { & $cli lilt play-first 2>&1 | Out-Null }
     Start-Sleep -Milliseconds 1200
@@ -305,6 +340,13 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
     Start-Sleep -Milliseconds 800
     $resumed = Read-State $cli
     if (-not $resumed.playing) { throw 'Packaged app did not resume through the native control' }
+
+    Invoke-Native 'packaged mode cycle to shuffle' { & $cli lilt cycle-mode 2>&1 | Out-Null; & $cli lilt cycle-mode 2>&1 | Out-Null }
+    Start-Sleep -Milliseconds 300
+    $shuffle = Read-State $cli
+    if ($shuffle.play_mode -ne 'Shuffle' -or $shuffle.mode_label -ne '随机播放') {
+      throw "Packaged app did not expose shuffle mode after two cycles: mode=$($shuffle.play_mode) label=$($shuffle.mode_label)"
+    }
 
     Invoke-Native 'packaged lua enable' { & $cli lilt set-lua --enabled true 2>&1 | Out-Null }
     Start-Sleep -Milliseconds 500
@@ -328,6 +370,7 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
   } finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 300
+    if ($smokeRun -and (Test-Path -LiteralPath $smokeRun)) { Remove-Item -LiteralPath $smokeRun -Recurse -Force -ErrorAction SilentlyContinue }
     foreach ($name in $saved.Keys) {
       [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
     }
@@ -348,7 +391,7 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
     sha256 = $hash
     zipBytes = (Get-Item -LiteralPath $zip).Length
     tests = if ($SkipTests) { 'skipped' } else { 'passed' }
-    smokeTest = 'passed; isolated scan, playback progress, native pause/resume, Lua plugin list on/off, screenshot'
+    smokeTest = 'passed; isolated scan, playback progress, native pause/resume, shuffle mode state, Lua plugin list on/off, screenshot'
   } | ConvertTo-Json
 } finally {
   if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }

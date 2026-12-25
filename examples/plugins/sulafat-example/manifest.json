@@ -3,10 +3,18 @@
   "name": "Sulafat 示例插件",
   "version": "0.1.0",
   "apiVersion": 1,
+  "type": "gateway",
+  "provider": "sulafat_example",
   "entry": "entry.lua",
+  "description": "Sulafat 本地示例网关：展示 Lazer v1 清单与 call 契约，不联网。",
+  "author": "Sulafat",
+  "capabilities": ["search", "lyrics"],
+  "auth": [],
   "permissions": {
     "network": [],
     "media": [],
-    "storage": false
+    "storage": false,
+    "filesystem": false,
+    "data": []
   }
 }
