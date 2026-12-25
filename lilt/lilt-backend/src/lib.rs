@@ -530,6 +530,9 @@ impl Default for Backend {
                 queue_count: "0 首".into(),
                 lyric_source: String::new(),
                 lyric_note: "本地文件中没有找到逐行歌词。".into(),
+                current_lyric_id: String::new(),
+                lyric_scroll_tick: 0,
+                playlist_add_tick: 0,
                 palette: make_palette(BRAND_ACCENT),
                 progress: 0,
                 volume: 80,
@@ -540,7 +543,7 @@ impl Default for Backend {
                 plugin_count: "0 个插件已安装".into(),
                 lua_status: "Lua 插件已关闭；打开开关后列出本地插件。".into(),
                 lua_console_output:
-                    "在第一个已启用插件的 Luau 沙箱中执行 Lua；print 输出会显示在这里。".into(),
+                    "在第一个已启用插件的 Lua 环境中执行代码，print 输出会显示在这里。".into(),
                 plugin_consent_pending: false,
                 plugin_consent_id: String::new(),
                 plugin_consent_name: String::new(),
@@ -976,6 +979,7 @@ impl Backend {
             Page::PlaylistDetail => self.build_playlist_detail(),
             Page::NowPlaying | Page::Settings => {}
         }
+        self.refresh_playlist_rows();
         self.refresh_queue_rows();
     }
 
@@ -1188,9 +1192,9 @@ impl Backend {
             if searchable_gateways.is_empty() {
                 sources.push(SourceRow {
                     id: "lua".into(),
-                    name: "Lua 来源".into(),
+                    name: "在线来源".into(),
                     detail: format!(
-                        "已启用 · {} 个插件已加载 · 没有声明 search 能力的网关",
+                        "已启用 · {} 个插件已加载 · 没有可用的在线搜索插件",
                         self.state.plugins.len()
                     ),
                     active: false,
@@ -1200,7 +1204,7 @@ impl Backend {
                     sources.push(SourceRow {
                         id: format!("lua:{id}"),
                         name: name.clone(),
-                        detail: "已启用的 Lua 搜索网关 · 与本地结果一起查询".into(),
+                        detail: "已启用的在线搜索插件 · 与本地结果一起查询".into(),
                         active: false,
                     });
                 }
@@ -1208,7 +1212,7 @@ impl Backend {
         } else {
             sources.push(SourceRow {
                 id: "lua".into(),
-                name: "Lua 音源".into(),
+                name: "在线音源".into(),
                 detail: "已关闭 · 纯本地模式：不会请求任何在线来源".into(),
                 active: false,
             });
@@ -1317,9 +1321,7 @@ impl Backend {
         self.state.status = format!("艺术家 · {}", self.state.artist_name);
     }
 
-    fn build_playlists(&mut self) {
-        self.clear_list_state();
-        self.filtered.clear();
+    fn refresh_playlist_rows(&mut self) {
         let rows: Vec<PlaylistRow> = self
             .persist
             .playlists
@@ -1333,6 +1335,12 @@ impl Backend {
             .collect();
         self.state.has_playlists = !rows.is_empty();
         self.state.playlists = rows;
+    }
+
+    fn build_playlists(&mut self) {
+        self.clear_list_state();
+        self.filtered.clear();
+        self.refresh_playlist_rows();
         self.state.status = format!("歌单 · {} 个", self.persist.playlists.len());
     }
 
@@ -1369,17 +1377,27 @@ impl Backend {
     fn refresh_queue_rows(&mut self) {
         let items = self.queue.items().to_vec();
         let current = self.queue.current_index();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         let rows: Vec<QueueRow> = items
             .iter()
             .enumerate()
-            .map(|(index, track)| QueueRow {
-                id: format!("q-{index}"),
-                index_label: format!("{:02}", index + 1),
-                title: track.title.clone(),
-                artist: track.display_artist().into(),
-                duration: format_duration(track.duration_ms),
-                position: index as i64,
-                active: Some(index) == current,
+            .map(|(index, track)| {
+                let occurrence = seen.entry(track.id.clone()).or_insert(0);
+                let id = if *occurrence == 0 {
+                    format!("q-{}", track.id)
+                } else {
+                    format!("q-{}#{}", track.id, occurrence)
+                };
+                *occurrence += 1;
+                QueueRow {
+                    id,
+                    index_label: format!("{:02}", index + 1),
+                    title: track.title.clone(),
+                    artist: track.display_artist().into(),
+                    duration: format_duration(track.duration_ms),
+                    position: index as i64,
+                    active: Some(index) == current,
+                }
             })
             .collect();
         self.state.has_queue = !rows.is_empty();
@@ -1440,6 +1458,7 @@ impl Backend {
         self.state.lyric_source.clear();
         self.state.has_lyrics = false;
         self.state.lyrics.clear();
+        self.state.current_lyric_id.clear();
         self.state.current_favorite = self.favorites.contains(&track.id);
         let mut cover_path: Option<PathBuf> = None;
         // Recently played: newest first, distinct, persisted.
@@ -1493,6 +1512,7 @@ impl Backend {
 
     fn sync_lyrics(&mut self, position_ms: u64) {
         if self.current_lyrics.is_empty() {
+            self.state.current_lyric_id.clear();
             return;
         }
         let mut active: Option<usize> = None;
@@ -1508,25 +1528,18 @@ impl Backend {
             return;
         }
         self.lyric_cursor = cursor;
-        // Keep a nine-line window around the active line so the stage follows
-        // the song without an inner scroll view or a wall of text.
-        let total = self.current_lyrics.len();
-        let center = active.unwrap_or(0);
-        let mut start = center.saturating_sub(4);
-        if start + 9 > total {
-            start = total.saturating_sub(9);
-        }
-        let end = (start + 9).min(total);
+        self.state.lyric_scroll_tick = self.state.lyric_scroll_tick.saturating_add(1);
+        self.state.current_lyric_id = active.map(|i| format!("line-{i}")).unwrap_or_default();
+        let duration = self.current_duration_ms;
         self.state.lyrics = self
             .current_lyrics
             .iter()
             .enumerate()
-            .skip(start)
-            .take(end.saturating_sub(start))
             .map(|(i, line)| LyricLine {
                 id: format!("line-{i}"),
                 text: line.text.clone(),
                 active: Some(i) == active,
+                progress: lyric_permille(line.time_ms, duration),
             })
             .collect();
     }
@@ -1648,7 +1661,7 @@ impl Backend {
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
-                "先在设置中启用 Lua 插件并安装网易云网关",
+                "先在设置中启用 Lua 插件并安装网易云插件",
             ));
         }
         if cookie.trim().is_empty() {
@@ -1801,7 +1814,7 @@ impl Backend {
         self.online_songs = songs;
         self.online_query = keyword.to_string();
         self.state.online_status = if providers == 0 {
-            "未找到声明 search 能力的 Lua 网关。".into()
+            "未找到可用的在线搜索插件。".into()
         } else if count == 0 && !problems.is_empty() {
             format!("在线搜索失败：{}", problems.join("；"))
         } else if !problems.is_empty() {
@@ -1812,7 +1825,7 @@ impl Backend {
         } else if count == 0 {
             format!("{providers} 个在线来源没有返回结果。")
         } else {
-            format!("{providers} 个在线来源返回 {count} 首 · 点击播放（128 kbps 缓存）")
+            format!("{providers} 个在线来源返回 {count} 首 · 点击播放（在线缓存）")
         };
         count
     }
@@ -1908,8 +1921,8 @@ impl Backend {
         self.current_lyrics = lines;
         self.lyric_cursor = -2;
         self.state.has_lyrics = true;
-        self.state.lyric_source = "网易云音乐 · Lua 插件".into();
-        self.state.lyric_note = "歌词由已启用的网易云 Lua 插件提供。".into();
+        self.state.lyric_source = "网易云音乐 · 在线来源".into();
+        self.state.lyric_note = "歌词由已启用的网易云插件提供。".into();
         self.sync_lyrics(self.base_position_ms);
     }
 
@@ -1921,7 +1934,7 @@ impl Backend {
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
-                "先在设置中启用 Lua 插件并安装网易云网关，再播放在线歌曲",
+                "先在设置中启用 Lua 插件并安装网易云插件，再播放在线歌曲",
             ));
         }
         let Some(song) = self.online_songs.iter().find(|song| song.id == id).cloned() else {
@@ -2008,7 +2021,7 @@ impl Backend {
         };
         self.queue.replace(vec![track], 0);
         self.load_current()?;
-        self.state.current_meta = format!("网易云音乐 · Lua 插件 · {quality_label} 本地缓存");
+        self.state.current_meta = format!("网易云音乐 · 在线播放 · {quality_label} 本地缓存");
         self.load_online_cover(&song);
         self.load_online_lyrics(&song);
         self.sync_lyrics(self.base_position_ms);
@@ -2509,7 +2522,7 @@ impl lilt::Commands for Backend {
         let keyword = self.query.clone();
         if keyword.trim().is_empty() {
             self.clear_online_results();
-            self.state.online_status = "输入关键词后同时搜索本地曲库与在线 Lua 网关。".into();
+            self.state.online_status = "输入关键词后同时搜索本地曲库与在线来源。".into();
         } else if self.lua_enabled {
             self.search_online_providers(&keyword);
         } else {
@@ -2587,6 +2600,23 @@ impl lilt::Commands for Backend {
         };
         self.queue.replace(tracks, start);
         self.load_current()
+    }
+
+    fn add_to_queue(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let Some(&index) = self.by_id.get(&id) else {
+            return Err(CommandError::new("unknown_track", "没有找到这首歌"));
+        };
+        let track = self.library[index].track.clone();
+        if self.queue.is_empty() {
+            self.queue.replace(vec![track], 0);
+            self.load_current()?;
+        } else {
+            self.queue.append(track);
+            self.refresh_queue_rows();
+            self.state.feedback = "已加入播放队列".into();
+        }
+        Ok(())
     }
 
     fn play_album(&mut self, album: String) -> Result<(), CommandError> {
@@ -2823,11 +2853,41 @@ impl lilt::Commands for Backend {
         };
         if record.tracks.contains(&track_id) {
             self.state.feedback = "这首歌已经在歌单里了".into();
+            self.state.playlist_add_tick = self.state.playlist_add_tick.saturating_add(1);
             return Ok(());
         }
         record.tracks.push(track_id);
         self.save_persist();
         self.state.feedback = "已把当前歌曲加入歌单".into();
+        self.state.playlist_add_tick = self.state.playlist_add_tick.saturating_add(1);
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn add_track_to_playlist(&mut self, id: String, track_id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.by_id.contains_key(&track_id) {
+            return Err(CommandError::new("unknown_track", "没有找到这首歌"));
+        }
+        let message = {
+            let Some(record) = self
+                .persist
+                .playlists
+                .iter_mut()
+                .find(|record| record.id == id)
+            else {
+                return Err(CommandError::new("unknown_playlist", "没有找到这个歌单"));
+            };
+            if record.tracks.contains(&track_id) {
+                "这首歌已经在歌单里了"
+            } else {
+                record.tracks.push(track_id);
+                "已加入歌单"
+            }
+        };
+        self.save_persist();
+        self.state.feedback = message.into();
+        self.state.playlist_add_tick = self.state.playlist_add_tick.saturating_add(1);
         self.rebuild_view();
         Ok(())
     }
@@ -2967,6 +3027,48 @@ impl lilt::Commands for Backend {
             .unwrap_or(0);
         self.queue.replace(items, start);
         self.refresh_queue_rows();
+        Ok(())
+    }
+
+    fn reorder_queue(&mut self, from: i64, to: i64) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let len = self.queue.len();
+        if from < 0 || to < 0 || from as usize >= len || to as usize >= len || from == to {
+            return Ok(());
+        }
+        let current_id = self.queue.current().map(|track| track.id.clone());
+        let mut items = self.queue.items().to_vec();
+        let item = items.remove(from as usize);
+        items.insert(to as usize, item);
+        let start = current_id.and_then(|id| items.iter().position(|track| track.id == id));
+        self.queue.replace(items, start.unwrap_or(0));
+        if start.is_none() {
+            self.queue.stop();
+        }
+        self.refresh_queue_rows();
+        Ok(())
+    }
+
+    fn reorder_playlist(&mut self, id: String, from: i64, to: i64) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        {
+            let Some(record) = self
+                .persist
+                .playlists
+                .iter_mut()
+                .find(|record| record.id == id)
+            else {
+                return Err(CommandError::new("unknown_playlist", "没有找到这个歌单"));
+            };
+            let len = record.tracks.len();
+            if from < 0 || to < 0 || from as usize >= len || to as usize >= len || from == to {
+                return Ok(());
+            }
+            let item = record.tracks.remove(from as usize);
+            record.tracks.insert(to as usize, item);
+        }
+        self.save_persist();
+        self.rebuild_view();
         Ok(())
     }
 
@@ -3407,6 +3509,14 @@ fn decode_text(bytes: &[u8]) -> String {
         .to_string()
 }
 
+fn lyric_permille(time_ms: u64, duration_ms: u64) -> i64 {
+    if duration_ms == 0 {
+        0
+    } else {
+        ((time_ms.min(duration_ms) as i128 * 1000) / duration_ms as i128) as i64
+    }
+}
+
 /// Parse LRC lines: any number of leading `[mm:ss.xx]` stamps, then the text.
 fn parse_lrc(text: &str) -> Vec<LyricEntry> {
     let mut out = Vec::new();
@@ -3711,6 +3821,14 @@ mod tests {
         assert_eq!(lines[1].time_ms, 2250);
         assert_eq!(lines[2].time_ms, 10_000);
         assert_eq!(lines[2].text, "Hello world");
+    }
+
+    #[test]
+    fn lyric_progress_maps_timestamps_to_permille() {
+        assert_eq!(lyric_permille(0, 200_000), 0);
+        assert_eq!(lyric_permille(100_000, 200_000), 500);
+        assert_eq!(lyric_permille(500_000, 200_000), 1000);
+        assert_eq!(lyric_permille(1000, 0), 0);
     }
 
     #[test]

@@ -6,6 +6,22 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-25 响应式布局、曲目交互、歌词跟随与文案清理（工作树；未打新包）
+
+- [x] **窗口与断点**：`lilt/Bern.toml` `[layouts]` 为 `compact_below = 900`、`medium_below = 1360`；主窗口 `min_width: 900`、`min_height: 640`（150% 缩放的 1920×1080=1280 逻辑宽落在 medium 而非被迫溢出）。`root_shell` 新增 `Layout(size: medium)` → `medium_shell`（80 px `nav_rail` 图标导航 + 页面区 + `player_bar`；队列在 medium 仍用 `queue_sheet`），expanded ≥1360 沿用侧栏 + 队列侧栏。
+- [x] **窄屏布局修复**：`library_page`/`album_detail_page` 表头与 `track_row`/`online_track_row`/`playlist_track_row` 改为按 `window.expanded` 显示固定列，compact/medium 用弹性两行并去掉 300 宽硬编码；`mini_bar` 去掉 `mini_prev`、封面+标题合成 `width: fill` 按钮；设置总览 `Grid(min_width: 280)`；账户行、Cookie 输入、共享存储权限、插件目录、插件总开关、关于更新行新增 compact 堆叠；`plugin_consent_modal` 宽度 540→420，允许联网行改纵向（**真机仍需确认**）。
+- [x] **正在播放布局**：expanded 改为左侧 280 宽可滚动封面/信息/控制列 + 右侧弹性歌词列（不再 400+56+600 硬拼，1360+队列打开仍可容纳）；新增 medium 单列布局；为 compact/medium 歌词区提供固定高度滚动区。
+- [x] **底栏视觉**：`player_bar` 左右两列各 200 宽（右侧 `Spacer` 贴右），中间控制列弹性；进度条随窗口变长，大窗口不再固定 360。
+- [x] **曲目行交互**：当前曲目在曲目行/每日推荐/最近播放/歌单/在线行显示 `speaker.wave.2` + accent 标题；`track_row` 新增收藏按钮与 `ellipsis` 菜单（`track_add_queue` 调 `add_to_queue(id)`、`track_add_playlist` 打开根级 `add_to_playlist_modal`，选歌单调 `add_track_to_playlist(playlist_id, track_id)`，由 `Snapshot.playlist_add_tick` + 根 `Watch` 自动关闭）；后端补 `add_to_queue`、`add_track_to_playlist`；`Snapshot.playlists` 由 rebuild_view 始终刷新以便菜单/弹窗可用。
+- [x] **歌单删除确认**：`playlist_delete` 改写入 `draft.delete_playlist_id`，`playlist_detail_page` 用 `Alert` 弹出 `delete_playlist_cancel` / `delete_playlist_confirm`，删除后页面切走即卸载弹窗。
+- [x] **输入保留**：`search_input`、`folder_input`（expanded/compact）与 `lua_console_input` 去掉 `submit: clear`，回车提交后保留内容；Cookie 输入仍保留 `submit: clear`。
+- [x] **图标**：顺序播放模式图标改 `line.3.horizontal`（now_controls / player_bar / settings 双端），队列按钮保持 `list.bullet`。
+- [x] **歌词跟随与点击跳转**：后端 `sync_lyrics` 返回全部歌词并写 `LyricLine.progress`（千分比）、`Snapshot.current_lyric_id`、`lyric_scroll_tick`（活动行变化即递增）；`now_page` 三种尺寸歌词区用 `ScrollView(scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5)` 跟随，每行 `Button(lyric_line)` 调 `seek(line.progress)`。
+- [x] **拖拽排序**：队列抽屉/队列底板/歌单曲目改用 `Reorderable`（`move_buttons: false`），移除 `queue_up`/`queue_down`/`playlist_up`/`playlist_down`；后端新增 `reorder_queue(from,to)`（保持当前曲目身份与播放不重启）与 `reorder_playlist(id,from,to)`；`QueueRow.id` 改为基于曲目 id 的稳定键。
+- [x] **视觉与文案**：歌单列表图标块改为 `music.note.list`；移除首页底部空“原生测试版”卡片；眉题改为中文（本地曲库/查找音乐/我的歌单/偏好设置/专辑色调/接下来播放等）；搜索、账户、存储、插件页与后端状态文案移除“Lua 网关”“LILT_DATA_DIR”“128 kbps”等开发者用语，账户/插件/控制台提示改写为普通用户语言。
+- [x] **验证**：`cargo fmt --all --check`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **72 passed / 2 ignored**（backend 13、lua 50、domain 4、core 2、audio 3）；`bern check --target windows` / `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过（EXIT=0，产物 `lilt/target/bern/windows/Lilt/lilt.exe`）。
+- [~] **未验证/边界**：未做 Windows/Android 原生点击、实拍或真机竖屏复核；隔离 GUI 冒烟本轮在当前会话未启动成功（CLI 未读到状态），新队列/歌单/拖拽/歌词/窄屏布局与 420 授权弹窗、Reorderable 拖拽手感均待实机确认；未重建发行包/APK；旧 TODO 项的“9 行歌词窗口”已被全量歌词 + 跟随滚动取代。
+
 ## 2026-12-25 发布 v0.3.2-beta.1 测试版（已完成）
 
 - [x] **版本与提交**：`lilt/Bern.toml` 应用版本 `0.3.1` → `0.3.2`；提交 `b391f75`（`chore(release): prepare v0.3.2-beta.1 plugin manager and consent`），main 合并远程 `e4b4998` 后为 `387f718`（树与 tag 一致）。
@@ -247,7 +263,7 @@
 - [ ] 歌单补充：从搜索/曲库多选加入、拖拽排序、说明编辑、删除二次确认；当前仅「添加当前播放」与上/下移按钮。
 - [ ] 搜索 `All` 页面只显示部分结果、无独立“查看全部”分页（各分类 tab 可看）；在线来源接入时补全。
 - [ ] 队列虚拟化与“原始顺序/加入顺序”排序恢复；当前仅按歌曲名/歌手名排序，无清零/清空队列按钮。
-- [ ] 歌词页自动居中滚动（当前 9 行窗口）、翻译合并、逐字 YRC/TTML；点击歌词跳转。
+- [~] 歌词页自动居中滚动与点击跳转（2026-12-25 工作树已改为全量歌词 + `ScrollView(scroll_to:)` + 点击 `seek`；无实机验收）；翻译合并、逐字 YRC/TTML 未做。
 - [ ] 键盘快捷键（空格播放/暂停、Ctrl+K 搜索等）；键盘焦点与 UIA 审计；100%/125%/150% 多尺寸截图矩阵；窗口最小宽度与右侧队列同时打开时的极端布局测试（1360 逻辑宽下当前已调窄栏宽但未逐页截图）。
 - [ ] 我喜欢/最近播放/每日推荐的更多排序与推荐策略（当前每日推荐为日期散列，不含听歌偏好）；加入“最近加入”首页区块可选。
 

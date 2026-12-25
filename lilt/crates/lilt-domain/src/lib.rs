@@ -142,6 +142,11 @@ impl Queue {
         self.reset_shuffle();
     }
 
+    pub fn append(&mut self, track: Track) {
+        self.items.push(track);
+        self.reset_shuffle();
+    }
+
     pub fn play_index(&mut self, index: usize) -> Option<&Track> {
         if index >= self.items.len() {
             return None;
@@ -394,6 +399,16 @@ mod tests {
             seen.insert(q.next_index(true).unwrap());
         }
         assert_eq!(seen, [1, 2, 3].into_iter().collect());
+    }
+
+    #[test]
+    fn append_adds_to_the_queue_without_replacing_items() {
+        let mut q = Queue::default();
+        q.replace(vec![track("a")], 0);
+        q.append(track("b"));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.items()[1].id, "b");
+        assert_eq!(q.current_index(), Some(0));
     }
 
     #[test]

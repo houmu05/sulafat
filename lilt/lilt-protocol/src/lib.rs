@@ -232,13 +232,16 @@ pub mod lilt {
         pub active: bool,
     }
 
-    /// One lyric line, with the time the engine keeps for highlighting.
+    /// One lyric line, with the time and position the engine keeps for
+    /// highlighting and click-to-seek.
     #[value]
     pub struct LyricLine {
         pub id: String,
         #[content]
         pub text: String,
         pub active: bool,
+        /// Position of this line in thousandths of the track duration.
+        pub progress: i64,
     }
 
     /// One locally installed Luau plugin, listed in Settings.
@@ -390,6 +393,14 @@ pub mod lilt {
         pub lyric_source: String,
         #[content]
         pub lyric_note: String,
+        /// Id of the active lyric line, used to scroll the lyrics view.
+        #[content]
+        pub current_lyric_id: String,
+        /// Increments whenever the active lyric line changes.
+        pub lyric_scroll_tick: i64,
+        /// Increments whenever a track is added to a playlist so an open
+        /// picker can close.
+        pub playlist_add_tick: i64,
         /// JSON semantic palette derived from the current album artwork.
         #[content]
         pub palette: String,
@@ -482,6 +493,8 @@ pub mod lilt {
         fn play(&mut self, ids: Vec<String>) -> Result<(), CommandError>;
         /// Play one row of the current list, queuing the whole visible list.
         fn play_track(&mut self, id: String) -> Result<(), CommandError>;
+        /// Append one local track to the playback queue without replacing it.
+        fn add_to_queue(&mut self, id: String) -> Result<(), CommandError>;
         /// Play every track of one album, in track order.
         fn play_album(&mut self, album: String) -> Result<(), CommandError>;
         /// Play all currently filtered tracks from the first one.
@@ -499,6 +512,12 @@ pub mod lilt {
         fn delete_playlist(&mut self, id: String) -> Result<(), CommandError>;
         fn play_playlist(&mut self, id: String) -> Result<(), CommandError>;
         fn add_current_to_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        /// Add one specific local track to a playlist.
+        fn add_track_to_playlist(
+            &mut self,
+            id: String,
+            track_id: String,
+        ) -> Result<(), CommandError>;
         fn remove_from_playlist(
             &mut self,
             id: String,
@@ -516,6 +535,10 @@ pub mod lilt {
         fn play_queue_at(&mut self, position: i64) -> Result<(), CommandError>;
         fn remove_queue_at(&mut self, position: i64) -> Result<(), CommandError>;
         fn move_queue_at(&mut self, position: i64, delta: i64) -> Result<(), CommandError>;
+        /// Move a queue item from one zero-based index to another.
+        fn reorder_queue(&mut self, from: i64, to: i64) -> Result<(), CommandError>;
+        /// Move a playlist item from one zero-based index to another.
+        fn reorder_playlist(&mut self, id: String, from: i64, to: i64) -> Result<(), CommandError>;
         fn toggle_pause(&mut self) -> Result<(), CommandError>;
         fn next_track(&mut self) -> Result<(), CommandError>;
         fn previous_track(&mut self) -> Result<(), CommandError>;

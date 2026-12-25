@@ -25,11 +25,12 @@ brand_seed = "#F0646C"
 supported = ["zh-Hans", "en"]
 default = "zh-Hans"
 
-# Phone portrait and landscape (and portrait tablets) fall below 900 dp and
-# render the touch layouts; the desktop window never gets narrower than its
-# 1360 min_width, so Windows/Linux stay on the existing layout.
+# Phone portrait and landscape (and narrow windows) fall below 900 dp and
+# render the touch layouts; 900-1359 dp gets the icon-rail medium shell; the
+# full sidebar layout starts at 1360 dp.
 [layouts]
 compact_below = 900
+medium_below = 1360
 
 [protocol]
 package = "lilt-protocol"

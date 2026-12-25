@@ -124,6 +124,7 @@ delegate_commands! {
     fn previous_page();
     fn play(ids: Vec<String>);
     fn play_track(id: String);
+    fn add_to_queue(id: String);
     fn play_album(album: String);
     fn play_first();
     fn play_recent(id: String);
@@ -137,12 +138,15 @@ delegate_commands! {
     fn delete_playlist(id: String);
     fn play_playlist(id: String);
     fn add_current_to_playlist(id: String);
+    fn add_track_to_playlist(id: String, track_id: String);
     fn remove_from_playlist(id: String, track_id: String);
     fn move_playlist_track(id: String, track_id: String, delta: i64);
     fn sort_queue(key: SortKey);
     fn play_queue_at(position: i64);
     fn remove_queue_at(position: i64);
     fn move_queue_at(position: i64, delta: i64);
+    fn reorder_queue(from: i64, to: i64);
+    fn reorder_playlist(id: String, from: i64, to: i64);
     fn toggle_pause();
     fn next_track();
     fn previous_track();
