@@ -132,6 +132,38 @@ jobs:
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/bern" --version
 
+      - name: Pin Bern glue crates to CLI version 0.7.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          REAL_CARGO="$(command -v cargo)"
+          PIN_DIR="$RUNNER_TEMP/bern-pin-bin"
+          mkdir -p "$PIN_DIR"
+          printf '%s\n' "$REAL_CARGO" > "$PIN_DIR/real-cargo-path"
+          cat > "$PIN_DIR/cargo" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          REAL="$(cat "$HERE/real-cargo-path")"
+          M=""
+          prev=""
+          for a in "$@"; do
+            if [ "$prev" = "--manifest-path" ]; then M="$a"; fi
+            prev="$a"
+          done
+          if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
+          case "$M" in
+            */target/bern/*)
+              if [ -f "$M" ]; then
+                sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$M"
+              fi
+              ;;
+          esac
+          exec "$REAL" "$@"
+          EOF
+          chmod +x "$PIN_DIR/cargo"
+          echo "$PIN_DIR" >> "$GITHUB_PATH"
+
       - name: Bern check and package Linux (tar.gz + deb)
         shell: bash
         run: |
@@ -210,10 +242,10 @@ jobs:
           ls -la "$ANDROID_HOME/platforms"
           find "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" -name "aarch64-linux-android28*" -exec ls -la {} +
 
-      - name: Set up Gradle 9.4.0
-        uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.4.0'
+          gradle-version: '9.5.0'
 
       - name: Export Gradle and cargo target settings
         shell: bash
@@ -233,6 +265,38 @@ jobs:
           BIN_DIR=$(dirname "$(find "$RUNNER_TEMP/bern-cli" -type f -name bern | head -n 1)")
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/bern" --version
+
+      - name: Pin Bern glue crates to CLI version 0.7.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          REAL_CARGO="$(command -v cargo)"
+          PIN_DIR="$RUNNER_TEMP/bern-pin-bin"
+          mkdir -p "$PIN_DIR"
+          printf '%s\n' "$REAL_CARGO" > "$PIN_DIR/real-cargo-path"
+          cat > "$PIN_DIR/cargo" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          REAL="$(cat "$HERE/real-cargo-path")"
+          M=""
+          prev=""
+          for a in "$@"; do
+            if [ "$prev" = "--manifest-path" ]; then M="$a"; fi
+            prev="$a"
+          done
+          if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
+          case "$M" in
+            */target/bern/*)
+              if [ -f "$M" ]; then
+                sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$M"
+              fi
+              ;;
+          esac
+          exec "$REAL" "$@"
+          EOF
+          chmod +x "$PIN_DIR/cargo"
+          echo "$PIN_DIR" >> "$GITHUB_PATH"
 
       - name: Bern check and package Android APK
         shell: bash
