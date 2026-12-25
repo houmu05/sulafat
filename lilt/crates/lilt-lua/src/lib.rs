@@ -37,6 +37,7 @@ mod runtime_tests;
 mod test_support;
 
 pub use host::LogEntry;
+pub use http::app_https_get;
 pub use manifest::{
     AccessKind, CROSS_ORIGIN_STRIP_HEADERS, Manifest, Permissions, PluginKind, is_public_ip,
     normalize_capability_name, validate_manifest,

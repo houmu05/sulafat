@@ -246,6 +246,31 @@ pub(crate) fn request(
     request_limited(permissions, request, MAX_RESPONSE_BODY)
 }
 
+/// One-shot HTTPS GET for the application itself (currently the About-page
+/// update check). It runs through the same policy layer as `host.http`
+/// (HTTPS-only, allow-list, DNS public preflight, no redirects, header
+/// filtering, body cap), but the allow-list comes from the caller instead of
+/// a plugin manifest. Returns status and body.
+pub fn app_https_get(
+    url: &str,
+    network_allow: &[String],
+    headers: BTreeMap<String, String>,
+    max_response_body: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let permissions = Permissions {
+        network: network_allow.to_vec(),
+        ..Permissions::default()
+    };
+    let request = HttpRequest {
+        url: url.to_string(),
+        method: "GET".into(),
+        headers,
+        body: Vec::new(),
+    };
+    let response = request_limited(&permissions, request, max_response_body)?;
+    Ok((response.status, response.body))
+}
+
 /// Send one permission-checked request with a caller-supplied response cap.
 /// Used by the backend's media cache path; Lua can only use the 8 MiB limit
 /// through `host.http`.

@@ -2282,8 +2282,10 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Spacer
                             Text(content: tr! { "zh-Hans" => "{platform} · 原生测试版", "en" => "{platform} · native beta"; platform: app.platform_label }, style: caption, color: accent)
                         }
-                        Text(content: tr! { "zh-Hans" => "Sulafat（天琴）是本地优先的音乐播放器：Rust 引擎负责曲库、音频与歌词，Bern 生成原生界面。没有 Node.js、Chromium 或 WebView。", "en" => "Sulafat is a local-first music player: a Rust engine owns the library, audio and lyrics while Bern generates the native interface. No Node.js, Chromium or WebView." }, style: body, emphasis: secondary)
-                        Text(content: tr! { "zh-Hans" => "测试版边界：外观支持跟随系统、浅色与深色；网易云结果来自用户本机安装的 Lazer 闭源 Lua 插件，需启用 Lua 并联网；在线歌词/封面自动补全、歌单编辑、登录流程与手动封面匹配尚未接入。", "en" => "Beta limits: appearance can follow the system or be light or dark. NetEase results come from the user's locally installed closed-source Lazer Lua plugin, so Lua must be enabled and online. Online lyric/artwork completion, playlist editing, sign-in flows and manual artwork matching are not included yet." }, style: caption, emphasis: secondary)
+                        Row(gap: 10, align: center) {
+                            Button(id: about_check_update, label: tr! { "zh-Hans" => "检查更新", "en" => "Check for updates" }, icon: "arrow.clockwise") => app.check_update(window.app_version)
+                            Text(content: app.update_note, style: caption, emphasis: secondary)
+                        }
                     }
                 }
             }

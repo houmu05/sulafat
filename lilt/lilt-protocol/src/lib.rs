@@ -398,6 +398,10 @@ pub mod lilt {
         /// Whether the OS currently lets the engine read arbitrary paths.
         /// Always true off Android.
         pub storage_allowed: bool,
+        /// Result line for the About page update check (idle, checking,
+        /// newest release comparison or a failure summary).
+        #[content]
+        pub update_note: String,
         /// Monotonic backend revision this snapshot was built from.
         ///
         /// The CLI's outer `revision` is Bern's own publication counter; this
@@ -492,5 +496,9 @@ pub mod lilt {
         fn online_logout(&mut self) -> Result<(), CommandError>;
         /// Ask the gateway for its current account session (read-only).
         fn refresh_online_session(&mut self) -> Result<(), CommandError>;
+        /// Fetch the newest published GitHub release in the background and
+        /// compare it with `current` (the running app version). The outcome
+        /// lands in `update_note`; no installer or auto-update is performed.
+        fn check_update(&mut self, current: String) -> Result<(), CommandError>;
     }
 }

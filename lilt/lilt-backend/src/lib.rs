@@ -145,6 +145,9 @@ pub struct Backend {
     audio_events: Receiver<AudioEvent>,
     scan_tx: Sender<Result<Vec<ScannedTrack>, String>>,
     scan_rx: Receiver<Result<Vec<ScannedTrack>, String>>,
+    update_tx: Sender<Result<(String, String), String>>,
+    update_rx: Receiver<Result<(String, String), String>>,
+    update_pending: bool,
     wake: Option<Waker>,
     base_position_ms: u64,
     current_duration_ms: u64,
@@ -248,6 +251,105 @@ fn platform_label() -> String {
     }
 }
 
+/// GitHub releases list for this repository, used by the About-page update
+/// check. The list endpoint is used instead of `/releases/latest` because
+/// every published build so far is marked as a prerelease, which that
+/// endpoint excludes (and 404s on).
+const UPDATE_RELEASES_URL: &str =
+    "https://api.github.com/repos/houmu05/sulafat/releases?per_page=15";
+const UPDATE_HOST_ALLOW: &[&str] = &["api.github.com"];
+
+/// Split `0.3.1-beta.2` into its numeric core and pre-release suffix
+/// (None for stable). Returns None when the dotted core is not numeric.
+fn parse_release_version(text: &str) -> Option<(Vec<u64>, Option<String>)> {
+    let text = text.trim().trim_start_matches('v');
+    let (core, pre) = match text.find(['-', '+']) {
+        Some(index) => (&text[..index], Some(text[index + 1..].to_string())),
+        None => (text, None),
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in core.split('.') {
+        parts.push(segment.parse::<u64>().ok()?);
+    }
+    Some((parts, pre))
+}
+
+/// Order two release version strings (with or without a leading `v`).
+/// A stable release ranks above its pre-releases; same-core pre-releases
+/// compare by suffix text. None when either side fails to parse.
+fn compare_release_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (pa, pre_a) = parse_release_version(a)?;
+    let (pb, pre_b) = parse_release_version(b)?;
+    for i in 0..pa.len().max(pb.len()) {
+        let x = pa.get(i).copied().unwrap_or(0);
+        let y = pb.get(i).copied().unwrap_or(0);
+        if x != y {
+            return Some(x.cmp(&y));
+        }
+    }
+    Some(match (&pre_a, &pre_b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(y),
+    })
+}
+
+/// Newest non-draft release tag from the GitHub releases JSON array. The API
+/// sorts by creation time, so the tags are ordered by version instead.
+fn pick_latest_release(value: &serde_json::Value) -> Option<String> {
+    let items = value.as_array()?;
+    let mut best: Option<String> = None;
+    for item in items {
+        if item.get("draft").and_then(serde_json::Value::as_bool) != Some(false) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if parse_release_version(tag).is_none() {
+            continue;
+        }
+        let newer = match &best {
+            None => true,
+            Some(current) => {
+                compare_release_versions(tag, current) == Some(std::cmp::Ordering::Greater)
+            }
+        };
+        if newer {
+            best = Some(tag.to_string());
+        }
+    }
+    best
+}
+
+/// Fetch the release list and return the newest tag. Runs on a worker
+/// thread; the policy layer rejects non-public DNS targets automatically.
+fn fetch_latest_release() -> Result<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("user-agent".to_string(), "Sulafat-update-check".to_string());
+    headers.insert(
+        "accept".to_string(),
+        "application/vnd.github+json".to_string(),
+    );
+    let allow: Vec<String> = UPDATE_HOST_ALLOW
+        .iter()
+        .map(|host| host.to_string())
+        .collect();
+    let (status, body) =
+        lilt_lua::app_https_get(UPDATE_RELEASES_URL, &allow, headers, 2 * 1024 * 1024)?;
+    if status != 200 {
+        return Err(format!("GitHub 返回状态 {status}"));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| "更新响应不是有效 JSON".to_string())?;
+    pick_latest_release(&value).ok_or_else(|| "没有找到已发布的版本".to_string())
+}
+
 fn persist_path() -> PathBuf {
     data_dir().join("state.json")
 }
@@ -315,6 +417,7 @@ impl Default for Backend {
     fn default() -> Self {
         let (_audio_tx, audio_events) = mpsc::channel();
         let (scan_tx, scan_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         Self {
             state: Snapshot {
                 tracks: Vec::new(),
@@ -402,6 +505,7 @@ impl Default for Backend {
                 platform_label: platform_label(),
                 storage_android: cfg!(target_os = "android"),
                 storage_allowed: true,
+                update_note: String::new(),
                 backend_revision: 0,
             },
             library: Vec::new(),
@@ -414,6 +518,9 @@ impl Default for Backend {
             audio_events,
             scan_tx,
             scan_rx,
+            update_tx,
+            update_rx,
+            update_pending: false,
             wake: None,
             base_position_ms: 0,
             current_duration_ms: 0,
@@ -2061,6 +2168,27 @@ impl lilt::Engine for Backend {
                 }
             }
         }
+        while let Ok(result) = self.update_rx.try_recv() {
+            self.update_pending = false;
+            self.state.update_note = match result {
+                Ok((current, tag)) => {
+                    let latest = tag.trim().trim_start_matches('v');
+                    match compare_release_versions(latest, &current) {
+                        Some(std::cmp::Ordering::Greater) => {
+                            format!("发现新版本 {latest}（当前 {current}），请到 GitHub 下载。")
+                        }
+                        Some(std::cmp::Ordering::Equal) => format!("已是最新版本 {current}"),
+                        Some(std::cmp::Ordering::Less) => {
+                            format!("当前版本 {current} 比最新发行版 {latest} 更新")
+                        }
+                        None => {
+                            format!("最新发行版为 {latest}（无法与当前版本 {current} 比较）")
+                        }
+                    }
+                }
+                Err(error) => format!("检查更新失败：{error}"),
+            };
+        }
         while let Ok(event) = self.audio_events.try_recv() {
             match event {
                 AudioEvent::Ended => {
@@ -2194,6 +2322,39 @@ impl lilt::Commands for Backend {
             "请在系统页面开启「所有文件访问」，返回应用后会自动刷新。".into()
         };
         Ok(())
+    }
+
+    fn check_update(&mut self, current: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let current = current.trim().to_string();
+        if current.is_empty() {
+            return Err(CommandError::new("update_failed", "缺少当前版本号。"));
+        }
+        if self.update_pending {
+            self.state.update_note = format!("上一次更新检查仍在进行（当前 {current}）…");
+            return Ok(());
+        }
+        self.state.update_note = format!("正在检查更新（当前 {current}）…");
+        self.update_pending = true;
+        let tx = self.update_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-update".into())
+            .spawn(move || {
+                let result = fetch_latest_release().map(|tag| (current, tag));
+                let _ = tx.send(result);
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.update_pending = false;
+                self.state.update_note = format!("检查更新失败：无法启动后台任务（{error}）");
+                Err(CommandError::new("update_failed", error.to_string()))
+            }
+        }
     }
 
     fn search(&mut self, query: String) -> Result<(), CommandError> {
@@ -3362,6 +3523,48 @@ mod tests {
             "unexpected platform label {label}"
         );
         assert!(label.ends_with("x64") || label.ends_with("arm64"));
+    }
+
+    #[test]
+    fn update_version_comparison_orders_release_tags() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_release_versions("0.3.1", "0.3.0"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_release_versions("0.10.0", "0.9.9"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_release_versions("v0.3.1", "0.3.1"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_release_versions("0.3.0-beta.6", "0.3.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_release_versions("0.3.1-beta.1", "0.3.1-beta.2"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_release_versions("garbage", "0.3.1"), None);
+    }
+
+    #[test]
+    fn update_picker_skips_drafts_and_orders_by_version() {
+        let releases = serde_json::json!([
+            { "tag_name": "v0.3.0-beta.6", "draft": false, "prerelease": true },
+            { "tag_name": "v0.2.9", "draft": true },
+            { "tag_name": "v0.3.1", "draft": false },
+            { "no_tag": true }
+        ]);
+        assert_eq!(pick_latest_release(&releases).as_deref(), Some("v0.3.1"));
+        assert_eq!(pick_latest_release(&serde_json::json!([])), None);
+        assert_eq!(
+            pick_latest_release(&serde_json::json!([{ "tag_name": "nightly", "draft": false }])),
+            None
+        );
     }
 
     #[test]

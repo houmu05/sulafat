@@ -154,6 +154,7 @@ delegate_commands! {
     fn online_login(cookie: String);
     fn online_logout();
     fn refresh_online_session();
+    fn check_update(current: String);
 }
 
 #[cfg(test)]
