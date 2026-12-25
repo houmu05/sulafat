@@ -123,6 +123,13 @@ impl PluginRuntime {
         &self.source.manifest
     }
 
+    /// The validated package this runtime was built from, including any
+    /// host-stripped network permissions. Used to start an isolated lookup
+    /// worker without sharing the live VM.
+    pub fn source(&self) -> PluginSource {
+        self.source.clone()
+    }
+
     fn data_limits(&self) -> DataLimits {
         DataLimits::new(self.limits.max_depth, self.limits.max_table_entries)
     }

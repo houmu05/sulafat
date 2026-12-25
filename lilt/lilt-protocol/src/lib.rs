@@ -102,6 +102,15 @@ pub mod lilt {
         About,
     }
 
+    /// Views inside the Lua developer console.
+    #[value]
+    pub enum ConsoleTab {
+        #[label(tr! { "zh-Hans" => "控制台", "en" => "Console" })]
+        Output,
+        #[label(tr! { "zh-Hans" => "插件日志", "en" => "Plugin logs" })]
+        Logs,
+    }
+
     /// Appearance preference: follow the system, or keep one mode explicitly.
     #[value]
     pub enum Appearance {
@@ -113,8 +122,8 @@ pub mod lilt {
         Dark,
     }
 
-    /// Preferred quality tier for online (NetEase) playback. The gateway clamps
-    /// the request to the signed-in account's membership and falls back.
+    /// Preferred quality tier for online playback. Each source clamps the
+    /// request by its own account tier and falls back when unsupported.
     #[value]
     pub enum OnlineQuality {
         #[label(tr! { "zh-Hans" => "标准", "en" => "Standard" })]
@@ -268,6 +277,25 @@ pub mod lilt {
         pub network_allowed: bool,
     }
 
+    /// One plugin offered by the official Lua plugin store.
+    #[value]
+    pub struct StorePluginRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub version: String,
+        #[content]
+        pub description: String,
+        #[content]
+        pub permissions: String,
+        /// "未安装" / "已安装" / "已安装 vX，可更新到 vY".
+        #[content]
+        pub status: String,
+        pub installed: bool,
+    }
+
     /// A complete, immutable view of backend state at one revision.
     ///
     /// The native GUI renders this snapshot. Commands go to the backend, and
@@ -295,6 +323,8 @@ pub mod lilt {
         #[keyed(id)]
         pub plugins: Vec<PluginRow>,
         #[keyed(id)]
+        pub plugin_store: Vec<StorePluginRow>,
+        #[keyed(id)]
         pub online_tracks: Vec<OnlineTrackRow>,
         #[content]
         pub status: String,
@@ -306,6 +336,9 @@ pub mod lilt {
         pub query: String,
         pub scanning: bool,
         pub page: Page,
+        /// Whether `back()` has somewhere to return to (a previous page, or a
+        /// settings sub-page going back to the settings overview).
+        pub can_go_back: bool,
         pub library_tab: LibraryTab,
         pub search_tab: SearchTab,
         pub sort_key: SortKey,
@@ -322,6 +355,7 @@ pub mod lilt {
         pub has_hero_cover: bool,
         pub has_lyrics: bool,
         pub has_plugins: bool,
+        pub has_plugin_store: bool,
         pub has_online_tracks: bool,
         pub current_favorite: bool,
         /// The album at the head of the home page.
@@ -419,6 +453,14 @@ pub mod lilt {
         /// Output of the most recent Lua console evaluation.
         #[content]
         pub lua_console_output: String,
+        /// Active tab of the Lua console (console output or plugin logs).
+        pub lua_console_tab: ConsoleTab,
+        /// Captured `host.log` entries from enabled plugins.
+        #[content]
+        pub lua_console_logs: String,
+        /// Short feedback line for console actions (copy/clear/errors).
+        #[content]
+        pub lua_console_note: String,
         /// First-run network access consent prompt for the next plugin.
         pub plugin_consent_pending: bool,
         #[content]
@@ -434,12 +476,20 @@ pub mod lilt {
         pub plugin_consent_allow: bool,
         #[content]
         pub plugin_dir: String,
+        /// Status line for the plugin store (idle hint, refreshing, result or error).
+        #[content]
+        pub plugin_store_status: String,
+        pub plugin_store_busy: bool,
         #[content]
         pub online_status: String,
-        /// Whether the enabled NetEase gateway reports a signed-in account.
+        /// Whether the enabled online gateway reports a signed-in account.
         pub online_logged_in: bool,
         #[content]
         pub online_account: String,
+        /// Display name of the active online source, taken from its plugin's
+        /// `describe` response (empty when no source is available).
+        #[content]
+        pub online_provider: String,
         /// The resolved application data directory shown on 设置 → 存储.
         #[content]
         pub data_dir: String,
@@ -561,9 +611,24 @@ pub mod lilt {
         /// Re-open the network consent prompt for an already installed plugin
         /// (for example after the user previously denied network access).
         fn open_plugin_consent(&mut self, id: String) -> Result<(), CommandError>;
-        /// Evaluate a Lua snippet in the first enabled plugin's sandbox and
-        /// store the printed/returned output in `lua_console_output`.
+        /// Fetch the plugin index from the official plugin repository in the
+        /// background; rows and status land in the snapshot.
+        fn refresh_plugin_store(&mut self) -> Result<(), CommandError>;
+        /// Download, validate and install one plugin from the fetched store
+        /// index in the background, then rescan installed plugins.
+        fn install_store_plugin(&mut self, id: String) -> Result<(), CommandError>;
+        /// Evaluate a Lua snippet (or a `/` console command) in the first
+        /// enabled plugin's sandbox and store the printed/returned output in
+        /// `lua_console_output`.
         fn run_lua_console(&mut self, code: String) -> Result<(), CommandError>;
+        /// Switch the console between the output and plugin-log views.
+        fn set_lua_console_tab(&mut self, tab: ConsoleTab) -> Result<(), CommandError>;
+        /// Drain newly captured `host.log` entries into `lua_console_logs`.
+        fn refresh_lua_logs(&mut self) -> Result<(), CommandError>;
+        /// Copy the active console view to the system clipboard.
+        fn copy_lua_console(&mut self) -> Result<(), CommandError>;
+        /// Clear the active console view.
+        fn clear_lua_console(&mut self) -> Result<(), CommandError>;
         /// Search the enabled NetEase gateway (requires the Lua switch and an
         /// enabled NetEase gateway plugin).
         fn search_online(&mut self, query: String) -> Result<(), CommandError>;

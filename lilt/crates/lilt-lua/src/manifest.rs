@@ -470,8 +470,8 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), PluginError> {
 
 /// True only for globally-routable unicast addresses.
 ///
-/// This remains a pure policy helper for a future network transport: this
-/// crate (and the current `host.http` stub) never opens a socket.
+/// The HTTP transport calls this during its DNS preflight; proxy fake-IP
+/// ranges are handled separately in `http`.
 pub fn is_public_ip(addr: std::net::IpAddr) -> bool {
     match addr {
         std::net::IpAddr::V4(v4) => is_public_v4(v4),

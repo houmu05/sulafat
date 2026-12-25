@@ -4,9 +4,10 @@
 //! exposes the real `call(operation, args)` contract plus a controlled `host`
 //! table. It is intentionally **not** a full Lazer implementation:
 //!
-//! * `host.http` is limited to Windows HTTPS through WinHTTP with manifest
-//!   host allow-listing, public-IP DNS checks, no automatic redirects and
-//!   request/response size limits; other targets report unavailable,
+//! * `host.http` is limited to HTTPS with manifest host allow-listing,
+//!   public-IP DNS checks, no automatic redirects and request/response size
+//!   limits (Windows WinHTTP, Android `HttpURLConnection` over JNI); other
+//!   targets report unavailable,
 //! * no socket, websocket, timer, player, UI, filesystem or native-data APIs,
 //! * `host.crypto` supports AES-128/192/256 CBC+ECB and rsa_modpow in addition
 //!   to md5/sha1/sha256/hmac/base64/xor/zlib; KRC is not implemented,

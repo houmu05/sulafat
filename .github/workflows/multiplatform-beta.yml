@@ -6,7 +6,7 @@ on:
       version:
         description: Release version label (for example 0.3.0-beta.4)
         required: true
-        default: 0.3.2-beta.2
+        default: 0.3.3
         type: string
   push:
     tags:
@@ -441,12 +441,12 @@ jobs:
           echo
           echo "### 本版本要点"
           echo
-          echo "- **响应式布局**：桌面窗口最小宽度降到 900（150% 缩放的 1080p 可完整显示）；900–1359 宽度新增图标导航栏 medium 布局并可用底部队列抽屉。曲目表头/行、设置总览卡片、账户/存储/插件目录行适配窄屏；迷你播放条去掉“上一首”并改为弹性标题；授权弹窗收窄到 420。"
-          echo "- **正在播放与底栏**：正在播放页改为一侧 280 宽可滚动信息列 + 弹性歌词列，打开队列后不再挤爆；底栏左右等宽，进度条随窗口变长。"
-          echo "- **曲目交互**：曲目行新增正在播放高亮、收藏按钮与“加入播放队列 / 加入歌单…”菜单；歌单删除增加二次确认；搜索/文件夹/Lua 控制台回车后保留输入。"
-          echo "- **拖拽排序与歌词跟随**：队列和歌单改用原生 Reorderable 拖拽排序，移除行内上移/下移按钮；全量歌词随当前行滚动，点击歌词行可跳转。"
-          echo "- **图标与文案**：顺序播放/队列图标区分；歌单图标块补齐、移除首页底部空卡片；中文眉题改为中文，清理“Lua 网关”“LILT_DATA_DIR”等开发者用语。"
-          echo "- **延续上一版**：Lua 插件管理/网络授权/在线音质选择/关于页检查更新/插件独立仓库与 GPL-3.0-or-later 均保留。"
+          echo "- **插件商店与 Lua 控制台**：设置→Lua 插件支持从官方仓库刷新并安装/重装插件；Lua 开发者控制台改版（控制台/插件日志标签、帮助、刷新、复制、清空与发送按钮），首次联网授权与重新授权保留。"
+          echo "- **在线来源更通用**：在线来源名称、音质标签与缓存目录改为读取当前插件描述，不再写死单一平台；在线搜索、播放下载、登录与会话查询全部移到后台线程，界面不再被网络操作卡住；在线曲目重播保留封面与歌词。"
+          echo "- **Android 与窄屏**：补齐 Android HTTPS 传输、系统返回上一页、共享存储授权入口、竖屏 compact 布局与在线音乐音质选择；修复窄屏开关与按钮挤压。"
+          echo "- **响应式与播放体验**：保留 medium 图标导航栏布局、正在播放页双栏/单栏布局、曲目行收藏与歌单菜单、歌单删除确认、拖拽排序与歌词跟随点击跳转；正在播放页隐藏重复的底栏进度条。"
+          echo "- **稳定性修复**：`state.json` 改为临时文件原子写入并在损坏时先备份；修复队列重复歌曲当前项跳位、暂停时删除当前曲目会自动播放、删除末尾曲目跳回上一首、seek 失败进度错位、同名专辑混合、在线歌曲加入歌单后被丢弃，以及无变化时快照仍递增 revision。"
+          echo "- **延续上一版**：Lua 插件管理/网络授权/关于页检查更新/插件独立仓库与 GPL-3.0-or-later 均保留。"
           echo
           echo "### 包内容与选择建议"
           echo
@@ -471,7 +471,7 @@ jobs:
           echo
           echo "### 跨平台已知边界（重要）"
           echo
-          echo "- **在线网易云/HTTPS 仅限 Windows**：Lua \`host.http\` 当前只实现了 Windows WinHTTP；Linux（含 Flatpak）与 Android 构建可扫描播放本地音乐，但在线网易云搜索/取流在非 Windows 上尚不可用。"
+          echo "- **在线联网与 HTTPS**：Windows 使用 WinHTTP，Android 使用 JNI \`HttpURLConnection\`（未做真机完整联网验证）；Linux（含 Flatpak）构建的 Lua \`host.http\` 与内置 HTTPS 仍未启用。"
           echo "- **Android 本地曲库与后台**：当前默认扫描环境 \`HOME/Music\` 或设置中指定的文件夹；Android 11+ 外置共享存储权限、SAF 曲库选择和后台媒体控制仍受系统沙箱限制，本版未在真机上做完整曲库回归。"
           echo "- **Linux 音频**：依赖 ALSA / PulseAudio 兼容层（Flatpak 通过 pulseaudio socket 连接系统音频）。"
           echo "- **Lua 插件不随包分发**：包内仅含示例插件；网易云网关 \`sulafat.netease\` 需从 \`https://github.com/houmu05/sulafat-plugins\` 获取并复制到插件目录。本包不含 Lazer 的闭源 \`lazer.netease\` 插件。"

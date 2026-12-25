@@ -6,7 +6,7 @@
 //! a native Bern control; there is no web view.
 use bern::prelude::*;
 use lilt_protocol::lilt::{
-    self, LibraryTab, Page, PlaybackMode, SearchTab, SettingsSection, SortKey,
+    self, ConsoleTab, LibraryTab, Page, PlaybackMode, SearchTab, SettingsSection, SortKey,
 };
 
 style! {
@@ -289,6 +289,18 @@ pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) 
                     }
                     if app.plugin_consent_pending { plugin_consent_modal(app: app) }
                     if draft.playlist_target != "" { add_to_playlist_modal(app: app) }
+                    if app.can_go_back {
+                        Shortcut(key: "escape") => app.back()
+                    }
+                    if draft.queue_open {
+                        Shortcut(key: "escape") => draft.queue_open.set(false)
+                    }
+                    if draft.playlist_target != "" {
+                        Shortcut(key: "escape") => draft.playlist_target.set("")
+                    }
+                    if app.plugin_consent_pending {
+                        Shortcut(key: "escape") => app.confirm_plugin_consent()
+                    }
                 }
             }
         }
@@ -333,7 +345,7 @@ pub fn plugin_consent_modal(app: lilt::Client) -> impl View {
                     Row(gap: 12, align: center) {
                         Text(content: tr! { "zh-Hans" => "此插件允许联网", "en" => "Let this plugin go online" }, style: caption, emphasis: secondary)
                         Spacer
-                        Switch(id: plugin_consent_allow, label: tr! { "zh-Hans" => "允许网络访问", "en" => "Allow network access" }, checked: app.plugin_consent_allow) => app.set_plugin_consent_allow(app.plugin_consent_allow)
+                        Switch(id: plugin_consent_allow, label: tr! { "zh-Hans" => "允许网络访问", "en" => "Allow network access" }, label_hidden: true, checked: app.plugin_consent_allow) => app.set_plugin_consent_allow(app.plugin_consent_allow)
                     }
                 }
                 Divider
@@ -997,7 +1009,7 @@ pub fn album_card(app: lilt::Client, album: lilt::AlbumCard) -> impl View {
                         }
                     }
                 }
-            } => app.open_album(album.title)
+            } => app.open_album(album.id)
             Text(content: album.title, style: body, bold: true, lines: 1)
             Row(gap: 8, align: center) {
                 Text(content: album.artist, style: caption, emphasis: secondary, lines: 1)
@@ -1834,7 +1846,7 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                                     Column(gap: 10, padding_y: 18) {
                                         Text(content: tr! { "zh-Hans" => "这里会显示逐行同步歌词", "en" => "Synced lyrics appear here" }, style: title3, bold: true)
                                         Text(content: app.lyric_note, style: body, emphasis: secondary)
-                                        Text(content: tr! { "zh-Hans" => "本地歌曲读取内嵌歌词或同名 .lrc；在线曲目由已启用的在线插件补全。", "en" => "Local songs read embedded lyrics or a matching .lrc; online tracks are completed by the enabled online plugin." }, style: caption, emphasis: secondary)
+                                        Text(content: tr! { "zh-Hans" => "本地歌曲先读取内嵌歌词或同名 .lrc；没有时由已启用的 Lua 插件在线查找歌词。", "en" => "Local songs read embedded lyrics or a matching .lrc first, then look up online lyrics through an enabled Lua plugin." }, style: caption, emphasis: secondary)
                                     }
                                 }
                             }
@@ -1865,7 +1877,7 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                                     Column(gap: 10, padding_y: 18) {
                                         Text(content: tr! { "zh-Hans" => "这里会显示逐行同步歌词", "en" => "Synced lyrics appear here" }, style: title3, bold: true)
                                         Text(content: app.lyric_note, style: body, emphasis: secondary)
-                                        Text(content: tr! { "zh-Hans" => "本地歌曲读取内嵌歌词或同名 .lrc；在线曲目由已启用的在线插件补全。", "en" => "Local songs read embedded lyrics or a matching .lrc; online tracks are completed by the enabled online plugin." }, style: caption, emphasis: secondary)
+                                        Text(content: tr! { "zh-Hans" => "本地歌曲先读取内嵌歌词或同名 .lrc；没有时由已启用的 Lua 插件在线查找歌词。", "en" => "Local songs read embedded lyrics or a matching .lrc first, then look up online lyrics through an enabled Lua plugin." }, style: caption, emphasis: secondary)
                                     }
                                 }
                             }
@@ -1896,7 +1908,7 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                                     Column(gap: 8) {
                                         Text(content: tr! { "zh-Hans" => "这里会显示逐行同步歌词", "en" => "Synced lyrics appear here" }, style: title3, bold: true)
                                         Text(content: app.lyric_note, style: body, emphasis: secondary)
-                                        Text(content: tr! { "zh-Hans" => "本地歌曲读取内嵌歌词或同名 .lrc；在线曲目由已启用的在线插件补全。", "en" => "Local songs read embedded lyrics or a matching .lrc; online tracks are completed by the enabled online plugin." }, style: caption, emphasis: secondary)
+                                        Text(content: tr! { "zh-Hans" => "本地歌曲先读取内嵌歌词或同名 .lrc；没有时由已启用的 Lua 插件在线查找歌词。", "en" => "Local songs read embedded lyrics or a matching .lrc first, then look up online lyrics through an enabled Lua plugin." }, style: caption, emphasis: secondary)
                                     }
                                 }
                             }
@@ -2376,7 +2388,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
                                         Column(gap: 2) {
                                             Text(content: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, style: body, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "实际音质按网易云账号会员等级封顶：未登录/普通最高极高，VIP 最高无损，SVIP 最高 Hi-Res", "en" => "Clamped by the NetEase account tier: signed out/normal up to Ex high, VIP up to Lossless, SVIP up to Hi-Res" }, style: caption, emphasis: secondary)
+                                            Text(content: tr! { "zh-Hans" => "实际音质取决于音源与账号会员等级，超出限制时会自动回退到可用档位", "en" => "Actual quality depends on the source and account tier; requests above the limit fall back to an available tier" }, style: caption, emphasis: secondary)
                                         }
                                         Spacer
                                         Picker(id: online_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: chips, shape: capsule, label_hidden: true) => app.set_online_quality(app.online_quality)
@@ -2386,7 +2398,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     Column(gap: 10, padding_x: 16, padding_y: 14) {
                                         Column(gap: 2) {
                                             Text(content: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, style: body, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "实际音质按网易云账号会员等级封顶：未登录/普通最高极高，VIP 最高无损，SVIP 最高 Hi-Res", "en" => "Clamped by the NetEase account tier: signed out/normal up to Ex high, VIP up to Lossless, SVIP up to Hi-Res" }, style: caption, emphasis: secondary)
+                                            Text(content: tr! { "zh-Hans" => "实际音质取决于音源与账号会员等级，超出限制时会自动回退到可用档位", "en" => "Actual quality depends on the source and account tier; requests above the limit fall back to an available tier" }, style: caption, emphasis: secondary)
                                         }
                                         Picker(id: online_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: chips, shape: capsule, label_hidden: true) => app.set_online_quality(app.online_quality)
                                     }
@@ -2456,7 +2468,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 }
                                 Spacer
                                 Text(content: tr! { "zh-Hans" => "插件总开关", "en" => "Plugin master switch" }, style: caption, emphasis: secondary)
-                                Switch(id: lua_toggle, label: tr! { "zh-Hans" => "启用 Lua 插件", "en" => "Enable Lua plugins" }, checked: app.lua_enabled) => app.set_lua(app.lua_enabled)
+                                Switch(id: lua_toggle, label: tr! { "zh-Hans" => "启用 Lua 插件", "en" => "Enable Lua plugins" }, label_hidden: true, checked: app.lua_enabled) => app.set_lua(app.lua_enabled)
                             }
                         }
                         Layout(size: compact) {
@@ -2468,7 +2480,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Row(gap: 8, align: center) {
                                     Text(content: tr! { "zh-Hans" => "插件总开关", "en" => "Plugin master switch" }, style: caption, emphasis: secondary)
                                     Spacer
-                                    Switch(id: lua_toggle, label: tr! { "zh-Hans" => "启用 Lua 插件", "en" => "Enable Lua plugins" }, checked: app.lua_enabled) => app.set_lua(app.lua_enabled)
+                                    Switch(id: lua_toggle, label: tr! { "zh-Hans" => "启用 Lua 插件", "en" => "Enable Lua plugins" }, label_hidden: true, checked: app.lua_enabled) => app.set_lua(app.lua_enabled)
                                 }
                             }
                         }
@@ -2480,7 +2492,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     Label(title: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, icon: "puzzlepiece.extension", display: icon, color: on_accent)
                                 }
                             }
-                            Text(content: tr! { "zh-Hans" => "插件在各自的隔离环境中运行，只能访问声明的网络域名、自己的存储和包内资源。关闭总开关会清空在线结果并卸载全部插件；单个插件可单独启用或禁用，禁用后保留文件与自己的数据。把插件文件夹复制到插件目录后重新加载即可。", "en" => "Plugins run in isolated environments and can only reach allow-listed hosts, their own storage and bundled resources. Turning the master switch off clears online results and unloads every plugin; each plugin can be enabled or disabled on its own while keeping its files and data. Copy a plugin folder into the plugin folder and reload to install it." }, style: body, emphasis: secondary)
+                            Text(content: tr! { "zh-Hans" => "插件在各自的隔离环境中运行，只能访问声明的网络域名、自己的存储和包内资源。关闭总开关会清空在线结果并卸载全部插件；单个插件可单独启用或禁用，禁用后保留文件与自己的数据。可以在下方插件商店安装插件，或把插件文件夹复制到插件目录后重新加载。", "en" => "Plugins run in isolated environments and can only reach allow-listed hosts, their own storage and bundled resources. Turning the master switch off clears online results and unloads every plugin; each plugin can be enabled or disabled on its own while keeping its files and data. Install plugins from the store below, or copy a plugin folder into the plugin folder and reload to install it." }, style: body, emphasis: secondary)
                         }
                     }
                     Stack(variant: panel) {
@@ -2546,35 +2558,140 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                             }
                                         }
                                         Spacer
-                                        Switch(id: plugin_toggle, label: plugin.name, checked: plugin.enabled) => app.set_plugin_enabled(plugin.id, plugin.enabled)
+                                        Switch(id: plugin_toggle, label: plugin.name, label_hidden: true, checked: plugin.enabled) => app.set_plugin_enabled(plugin.id, plugin.enabled)
                                     }
                                 }
                             }
                         }
                     }
-                    Text(content: tr! { "zh-Hans" => "把插件整个文件夹复制到插件目录后点“重新加载插件”即可看到。", "en" => "Copy a plugin folder into the plugin folder, then choose Reload plugins to list it." }, style: caption, emphasis: secondary)
                     Divider
-                    Column(gap: 8) {
-                        Row(gap: 8, align: center) {
-                            Label(title: tr! { "zh-Hans" => "Lua 控制台", "en" => "Lua console" }, icon: "keyboard", display: icon, color: accent)
-                            Text(content: tr! { "zh-Hans" => "Lua 控制台", "en" => "Lua console" }, style: headline, bold: true)
+                    Adaptive(id: plugin_store_header) {
+                        Layout(size: expanded) {
+                            Row(gap: 12, align: center) {
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "插件商店", "en" => "Plugin store" }, style: headline, bold: true)
+                                    Text(content: app.plugin_store_status, style: caption, emphasis: secondary)
+                                }
+                                Spacer
+                                Button(id: plugin_store_refresh, label: tr! { "zh-Hans" => "刷新插件商店", "en" => "Refresh store" }, icon: "arrow.clockwise", enabled: !app.plugin_store_busy) => app.refresh_plugin_store()
+                            }
                         }
-                        Text(content: tr! { "zh-Hans" => "在第一个已启用插件的 Lua 环境中执行代码，支持 print，受调用预算与 40 秒时限限制。", "en" => "Runs Lua inside the first enabled plugin's environment with print, bounded by the call budget and the 40-second limit." }, style: caption, emphasis: secondary)
-                        TextInput(
-                            id: lua_console_input,
-                            label: tr! { "zh-Hans" => "Lua 控制台", "en" => "Lua console" },
-                            label_hidden: true,
-                            value: draft.lua_console_code,
-                            prompt: tr! { "zh-Hans" => "输入 Lua 代码，例如 print('hello')", "en" => "Enter Lua, e.g. print('hello')" },
-                            kind: multiline
-                        ) => app.run_lua_console(draft.lua_console_code)
-                        Row(gap: 8, align: center) {
-                            Button(id: lua_console_run, label: tr! { "zh-Hans" => "运行", "en" => "Run" }, icon: "play.fill", prominence: prominent, enabled: app.lua_enabled) => app.run_lua_console(draft.lua_console_code)
-                            Spacer
+                        Layout(size: compact) {
+                            Column(gap: 8) {
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "插件商店", "en" => "Plugin store" }, style: headline, bold: true)
+                                    Text(content: app.plugin_store_status, style: caption, emphasis: secondary)
+                                }
+                                Button(id: plugin_store_refresh, label: tr! { "zh-Hans" => "刷新插件商店", "en" => "Refresh store" }, icon: "arrow.clockwise", width: fill, enabled: !app.plugin_store_busy) => app.refresh_plugin_store()
+                            }
                         }
+                    }
+                    if app.has_plugin_store {
+                        Column(gap: 10) {
+                            ForEach(items: app.plugin_store, key: id) |item| {
+                                Stack(variant: note) {
+                                    Row(gap: 12, padding: 16, align: center) {
+                                        Stack(variant: icon_tile, width: 40, height: 40) {
+                                            Column(width: 40, height: 40, align: center, padding_y: 9) {
+                                                Label(title: item.name, icon: "puzzlepiece.extension", display: icon, color: on_accent)
+                                            }
+                                        }
+                                        Column(gap: 2) {
+                                            Text(content: item.name, style: headline, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "{id} · v{version}", "en" => "{id} · v{version}"; id: item.id, version: item.version }, style: caption, emphasis: secondary)
+                                            if item.description != "" {
+                                                Text(content: item.description, style: caption, emphasis: secondary, lines: 2)
+                                            }
+                                            Text(content: item.permissions, style: caption, emphasis: secondary)
+                                            Text(content: item.status, style: caption, emphasis: secondary)
+                                        }
+                                        Spacer
+                                        if item.installed {
+                                            Button(id: plugin_store_reinstall, label: tr! { "zh-Hans" => "重新安装", "en" => "Reinstall" }, icon: "arrow.down.circle", enabled: !app.plugin_store_busy) => app.install_store_plugin(item.id)
+                                        } else {
+                                            Button(id: plugin_store_install, label: tr! { "zh-Hans" => "安装", "en" => "Install" }, icon: "arrow.down.circle", prominence: prominent, enabled: !app.plugin_store_busy) => app.install_store_plugin(item.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                         Stack(variant: note) {
-                            Column(gap: 4, padding: 12) {
-                                Text(content: app.lua_console_output, style: code)
+                            Column(gap: 4, padding: 14) {
+                                Text(content: tr! { "zh-Hans" => "点“刷新插件商店”从官方插件仓库获取可用插件；安装时会校验清单与文件并自动重新加载。", "en" => "Choose Refresh store to fetch available plugins from the official plugin repository; installing validates the manifest and files and reloads plugins automatically." }, style: caption, emphasis: secondary)
+                            }
+                        }
+                    }
+                    Text(content: tr! { "zh-Hans" => "也可以把插件整个文件夹复制到插件目录后点“重新加载插件”手动安装。", "en" => "You can also copy a plugin folder into the plugin folder and choose Reload plugins to install it manually." }, style: caption, emphasis: secondary)
+                    Divider
+                    Stack(variant: panel) {
+                        Column(gap: 12, padding: 18) {
+                            Row(gap: 12, align: center) {
+                                Label(title: tr! { "zh-Hans" => "Lua 开发者控制台", "en" => "Lua developer console" }, icon: "keyboard", display: icon, color: accent)
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "Lua 开发者控制台", "en" => "Lua developer console" }, style: title, bold: true)
+                                    Text(content: tr! { "zh-Hans" => "输入 Lua 或 /help；在第一个已启用插件的 Lua 环境中执行，支持 print，受调用预算与 40 秒时限限制。", "en" => "Enter Lua or /help; runs in the first enabled plugin's environment with print, bounded by the call budget and the 40-second limit." }, style: caption, emphasis: secondary)
+                                }
+                            }
+                            Adaptive(id: lua_console_toolbar) {
+                                Layout(size: expanded) {
+                                    Row(gap: 8, align: center) {
+                                        Picker(id: lua_console_tabs, label: tr! { "zh-Hans" => "控制台视图", "en" => "Console view" }, selected: app.lua_console_tab, style: chips, shape: capsule, label_hidden: true) => app.set_lua_console_tab(app.lua_console_tab)
+                                        Text(content: app.lua_console_note, style: caption, emphasis: secondary)
+                                        Spacer
+                                        Button(id: lua_console_help, label: tr! { "zh-Hans" => "指令帮助", "en" => "Command help" }, icon: "info.circle", prominence: plain) => app.run_lua_console("/help")
+                                        if app.lua_console_tab == ConsoleTab::Logs {
+                                            Button(id: lua_console_refresh_logs, label: tr! { "zh-Hans" => "刷新日志", "en" => "Refresh logs" }, icon: "arrow.clockwise", prominence: plain) => app.refresh_lua_logs()
+                                        }
+                                        Button(id: lua_console_copy, label: tr! { "zh-Hans" => "复制", "en" => "Copy" }, icon: "doc", prominence: plain) => app.copy_lua_console()
+                                        Button(id: lua_console_clear, label: tr! { "zh-Hans" => "清空", "en" => "Clear" }, icon: "trash", prominence: plain) => app.clear_lua_console()
+                                    }
+                                }
+                                Layout(size: compact) {
+                                    Column(gap: 8) {
+                                        Picker(id: lua_console_tabs, label: tr! { "zh-Hans" => "控制台视图", "en" => "Console view" }, selected: app.lua_console_tab, style: chips, shape: capsule, label_hidden: true) => app.set_lua_console_tab(app.lua_console_tab)
+                                        Flow(gap: 8) {
+                                            Button(id: lua_console_help, label: tr! { "zh-Hans" => "指令帮助", "en" => "Command help" }, icon: "info.circle", prominence: plain) => app.run_lua_console("/help")
+                                            if app.lua_console_tab == ConsoleTab::Logs {
+                                                Button(id: lua_console_refresh_logs, label: tr! { "zh-Hans" => "刷新日志", "en" => "Refresh logs" }, icon: "arrow.clockwise", prominence: plain) => app.refresh_lua_logs()
+                                            }
+                                            Button(id: lua_console_copy, label: tr! { "zh-Hans" => "复制", "en" => "Copy" }, icon: "doc", prominence: plain) => app.copy_lua_console()
+                                            Button(id: lua_console_clear, label: tr! { "zh-Hans" => "清空", "en" => "Clear" }, icon: "trash", prominence: plain) => app.clear_lua_console()
+                                        }
+                                        if app.lua_console_note != "" {
+                                            Text(content: app.lua_console_note, style: caption, emphasis: secondary)
+                                        }
+                                    }
+                                }
+                            }
+                            Stack(variant: note, height: 200) {
+                                ScrollView(axis: vertical) {
+                                    Column(padding: 14) {
+                                        if app.lua_console_tab == ConsoleTab::Logs {
+                                            if app.lua_console_logs != "" {
+                                                Text(content: app.lua_console_logs, style: code, selectable: true)
+                                            } else {
+                                                Text(content: tr! { "zh-Hans" => "暂无插件日志。插件调用 host.log 后日志会显示在这里。", "en" => "No plugin logs yet. Entries written with host.log appear here." }, style: code, emphasis: secondary)
+                                            }
+                                        } else {
+                                            if app.lua_console_output != "" {
+                                                Text(content: app.lua_console_output, style: code, selectable: true)
+                                            } else {
+                                                Text(content: tr! { "zh-Hans" => "输入 /help 查看指令，或输入 Lua 代码后点右侧按钮执行。", "en" => "Enter /help for commands, or type Lua code and press the button on the right to run it." }, style: code, emphasis: secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Row(gap: 10, align: center) {
+                                TextInput(
+                                    id: lua_console_input,
+                                    label: tr! { "zh-Hans" => "Lua 开发者控制台", "en" => "Lua developer console" },
+                                    label_hidden: true,
+                                    value: draft.lua_console_code,
+                                    prompt: tr! { "zh-Hans" => "输入 Lua 或指令，例如 print('hello') 或 /help", "en" => "Enter Lua or a command, e.g. print('hello') or /help" }
+                                ) => app.run_lua_console(draft.lua_console_code)
+                                IconButton(id: lua_console_run, icon: "paperplane", label: tr! { "zh-Hans" => "执行", "en" => "Run" }, variant: playbtn, height: 42, font_size: 17, enabled: app.lua_enabled) => app.run_lua_console(draft.lua_console_code)
                             }
                         }
                     }
@@ -2590,7 +2707,11 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
                                         Column(gap: 2) {
                                             Text(content: tr! { "zh-Hans" => "音乐平台", "en" => "Music platform" }, style: body, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "网易云音乐 · 在线音乐来源", "en" => "NetEase Cloud Music · online music source" }, style: caption, emphasis: secondary)
+                                            if app.online_provider != "" {
+                                                Text(content: tr! { "zh-Hans" => "{provider} · 在线音乐来源", "en" => "{provider} · online music source"; provider: app.online_provider }, style: caption, emphasis: secondary)
+                                            } else {
+                                                Text(content: tr! { "zh-Hans" => "在线音乐来源", "en" => "Online music source" }, style: caption, emphasis: secondary)
+                                            }
                                         }
                                         Spacer
                                         if app.online_logged_in {
@@ -2603,7 +2724,11 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Layout(size: compact) {
                                     Column(gap: 6, padding_x: 16, padding_y: 14) {
                                         Text(content: tr! { "zh-Hans" => "音乐平台", "en" => "Music platform" }, style: body, bold: true)
-                                        Text(content: tr! { "zh-Hans" => "网易云音乐 · 在线音乐来源", "en" => "NetEase Cloud Music · online music source" }, style: caption, emphasis: secondary)
+                                        if app.online_provider != "" {
+                                            Text(content: tr! { "zh-Hans" => "{provider} · 在线音乐来源", "en" => "{provider} · online music source"; provider: app.online_provider }, style: caption, emphasis: secondary)
+                                        } else {
+                                            Text(content: tr! { "zh-Hans" => "在线音乐来源", "en" => "Online music source" }, style: caption, emphasis: secondary)
+                                        }
                                         if app.online_logged_in {
                                             Text(content: tr! { "zh-Hans" => "已登录：{account}", "en" => "Signed in: {account}"; account: app.online_account }, style: caption, color: accent)
                                         } else {
@@ -2619,7 +2744,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
                                             Column(gap: 2) {
                                                 Text(content: tr! { "zh-Hans" => "当前会话", "en" => "Current session" }, style: body, bold: true)
-                                                Text(content: tr! { "zh-Hans" => "登录凭据保存在网易云插件自己的存储中，不会写入界面状态或日志", "en" => "Credentials stay in the NetEase plugin's own storage and never enter snapshots or logs" }, style: caption, emphasis: secondary)
+                                                Text(content: tr! { "zh-Hans" => "登录凭据保存在插件自己的存储中，不会写入界面状态或日志", "en" => "Credentials stay in the plugin's own storage and never enter snapshots or logs" }, style: caption, emphasis: secondary)
                                             }
                                             Spacer
                                             Button(id: online_refresh_session, label: tr! { "zh-Hans" => "刷新状态", "en" => "Refresh session" }, icon: "arrow.clockwise") => app.refresh_online_session()
@@ -2630,7 +2755,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         Column(gap: 10, padding_x: 16, padding_y: 14) {
                                             Column(gap: 2) {
                                                 Text(content: tr! { "zh-Hans" => "当前会话", "en" => "Current session" }, style: body, bold: true)
-                                                Text(content: tr! { "zh-Hans" => "登录凭据保存在网易云插件自己的存储中，不会写入界面状态或日志", "en" => "Credentials stay in the NetEase plugin's own storage and never enter snapshots or logs" }, style: caption, emphasis: secondary)
+                                                Text(content: tr! { "zh-Hans" => "登录凭据保存在插件自己的存储中，不会写入界面状态或日志", "en" => "Credentials stay in the plugin's own storage and never enter snapshots or logs" }, style: caption, emphasis: secondary)
                                             }
                                             Row(gap: 8, align: center) {
                                                 Button(id: online_refresh_session, label: tr! { "zh-Hans" => "刷新状态", "en" => "Refresh session" }, icon: "arrow.clockwise") => app.refresh_online_session()
@@ -2646,7 +2771,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
                                             Column(gap: 2) {
                                                 Text(content: tr! { "zh-Hans" => "Cookie 登录", "en" => "Cookie sign-in" }, style: body, bold: true)
-                                                Text(content: tr! { "zh-Hans" => "从网易云网页版复制 MUSIC_U=… Cookie；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the MUSIC_U=… cookie from the NetEase website. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
+                                                Text(content: tr! { "zh-Hans" => "从网页版复制 Cookie；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the cookie from the website. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
                                             }
                                             Spacer
                                             Button(id: online_refresh, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, icon: "arrow.clockwise") => app.refresh_online_session()
@@ -2656,7 +2781,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         Column(gap: 8, padding_x: 16, padding_y: 14) {
                                             Column(gap: 2) {
                                                 Text(content: tr! { "zh-Hans" => "Cookie 登录", "en" => "Cookie sign-in" }, style: body, bold: true)
-                                                Text(content: tr! { "zh-Hans" => "从网易云网页版复制 MUSIC_U=… Cookie；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the MUSIC_U=… cookie from the NetEase website. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
+                                                Text(content: tr! { "zh-Hans" => "从网页版复制 Cookie；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the cookie from the website. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
                                             }
                                             Button(id: online_refresh, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, icon: "arrow.clockwise") => app.refresh_online_session()
                                         }
@@ -2667,10 +2792,10 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         Row(gap: 10, align: center, padding_x: 20, padding_y: 16) {
                                             TextInput(
                                                 id: online_cookie_input,
-                                                label: tr! { "zh-Hans" => "网易云 Cookie", "en" => "NetEase cookie" },
+                                                label: tr! { "zh-Hans" => "Cookie", "en" => "Cookie" },
                                                 label_hidden: true,
                                                 value: draft.netease_cookie,
-                                                prompt: tr! { "zh-Hans" => "粘贴网易云网页版 Cookie（MUSIC_U=…）", "en" => "Paste NetEase web cookie (MUSIC_U=…)" },
+                                                prompt: tr! { "zh-Hans" => "粘贴网页版 Cookie", "en" => "Paste web cookie" },
                                                 kind: secure,
                                                 submit: clear
                                             ) => app.online_login(draft.netease_cookie)
@@ -2681,10 +2806,10 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         Column(gap: 8, padding_x: 16, padding_y: 14) {
                                             TextInput(
                                                 id: online_cookie_input,
-                                                label: tr! { "zh-Hans" => "网易云 Cookie", "en" => "NetEase cookie" },
+                                                label: tr! { "zh-Hans" => "Cookie", "en" => "Cookie" },
                                                 label_hidden: true,
                                                 value: draft.netease_cookie,
-                                                prompt: tr! { "zh-Hans" => "粘贴网易云网页版 Cookie（MUSIC_U=…）", "en" => "Paste NetEase web cookie (MUSIC_U=…)" },
+                                                prompt: tr! { "zh-Hans" => "粘贴网页版 Cookie", "en" => "Paste web cookie" },
                                                 kind: secure,
                                                 submit: clear
                                             ) => app.online_login(draft.netease_cookie)
@@ -2695,7 +2820,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             }
                         }
                     }
-                    Text(content: tr! { "zh-Hans" => "需要先在设置 → Lua 插件中启用 Lua 并打开网易云插件的开关。当前此页只支持 Cookie 登录；扫码、短信、密码登录与歌单、收藏写入暂未接入界面。", "en" => "Enable Lua under Settings > Lua plugins and switch on the NetEase plugin first. Only cookie sign-in is wired in this page; QR, SMS and password login plus playlist and favorite writes are not wired into the UI yet." }, style: caption, emphasis: secondary)
+                    Text(content: tr! { "zh-Hans" => "需要先在设置 → Lua 插件中启用 Lua 并打开在线音乐插件的开关。当前此页只支持 Cookie 登录；扫码、短信、密码登录与歌单、收藏写入暂未接入界面。", "en" => "Enable Lua under Settings > Lua plugins and switch on the online music plugin first. Only cookie sign-in is wired in this page; QR, SMS and password login plus playlist and favorite writes are not wired into the UI yet." }, style: caption, emphasis: secondary)
                     if app.online_status != "" {
                         Text(content: app.online_status, style: caption, emphasis: secondary)
                     }
@@ -2733,10 +2858,9 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         value: draft.folder,
                                         prompt: tr! { "zh-Hans" => "输入新的音乐文件夹；留空使用默认 Music 文件夹", "en" => "Enter a music folder; blank uses the default Music folder" }
                                     ) => app.scan(draft.folder)
-                                    Row(gap: 8, align: center) {
-                                        Button(id: scan_folder, label: tr! { "zh-Hans" => "扫描这个文件夹", "en" => "Scan this folder" }, icon: "folder", prominence: prominent, enabled: !app.scanning) => app.scan(draft.folder)
-                                        Button(id: rescan_folder, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
-                                        Spacer
+                                    Column(gap: 8) {
+                                        Button(id: scan_folder, label: tr! { "zh-Hans" => "扫描这个文件夹", "en" => "Scan this folder" }, icon: "folder", prominence: prominent, width: fill, enabled: !app.scanning) => app.scan(draft.folder)
+                                        Button(id: rescan_folder, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", width: fill, enabled: !app.scanning) => app.rescan()
                                     }
                                 }
                             }
@@ -2876,10 +3000,12 @@ pub fn player_bar(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                             Text(content: app.mode_label, style: caption, emphasis: secondary)
                             Spacer
                         }
-                        Row(gap: 10, align: center) {
-                            Text(content: app.position_label, style: caption, emphasis: secondary)
-                            Slider(id: bar_seek, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1000, step: 1) => app.seek(app.progress)
-                            Text(content: app.duration_label, style: caption, emphasis: secondary)
+                        if app.page != Page::NowPlaying {
+                            Row(gap: 10, align: center) {
+                                Text(content: app.position_label, style: caption, emphasis: secondary)
+                                Slider(id: bar_seek, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1000, step: 1) => app.seek(app.progress)
+                                Text(content: app.duration_label, style: caption, emphasis: secondary)
+                            }
                         }
                     }
                     Row(gap: 8, align: center, width: 200) {

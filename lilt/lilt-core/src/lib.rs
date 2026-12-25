@@ -10,8 +10,8 @@
 use bern::CommandError;
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
-    self, Appearance, LibraryTab, OnlineQuality, Page, SearchTab, SettingsSection, Snapshot,
-    SortKey,
+    self, Appearance, ConsoleTab, LibraryTab, OnlineQuality, Page, SearchTab, SettingsSection,
+    Snapshot, SortKey,
 };
 
 /// In-process protocol adapter. This is what Bern constructs as `LiltEngine`.
@@ -40,10 +40,7 @@ impl LiltEngine {
     /// backend performs mutation; this layer only caches the view that the
     /// generated GUI reads through `Engine::state`.
     fn refresh_snapshot(&mut self) -> Option<BackendEvent> {
-        let next = self.backend.publish_snapshot();
-        if next.backend_revision == self.snapshot.backend_revision {
-            return None;
-        }
+        let next = self.backend.publish_if_changed()?;
         self.snapshot = next;
         let event = BackendEvent::SnapshotPublished {
             revision: self.snapshot.backend_revision as u64,
@@ -159,7 +156,13 @@ delegate_commands! {
     fn set_plugin_consent_allow(allow: bool);
     fn confirm_plugin_consent();
     fn open_plugin_consent(id: String);
+    fn refresh_plugin_store();
+    fn install_store_plugin(id: String);
     fn run_lua_console(code: String);
+    fn set_lua_console_tab(tab: ConsoleTab);
+    fn refresh_lua_logs();
+    fn copy_lua_console();
+    fn clear_lua_console();
     fn search_online(query: String);
     fn play_online_track(id: String);
     fn online_login(cookie: String);
@@ -181,17 +184,20 @@ mod tests {
     }
 
     #[test]
-    fn adapter_publishes_snapshot_events_with_the_new_revision() {
+    fn adapter_publishes_snapshot_events_only_when_state_changes() {
         let mut engine = LiltEngine::default();
+        assert!(engine.refresh_snapshot().is_none());
+        assert_eq!(engine.snapshot().backend_revision, 1);
+        assert!(engine.drain_events().is_empty());
+        <LiltEngine as lilt::Commands>::set_library_tab(&mut engine, LibraryTab::Albums).unwrap();
         let event = engine
-            .refresh_snapshot()
-            .expect("a new snapshot is visible");
-        assert_eq!(engine.snapshot().backend_revision, 2);
-        assert_eq!(
-            engine.drain_events(),
-            vec![BackendEvent::SnapshotPublished { revision: 2 }]
-        );
+            .drain_events()
+            .into_iter()
+            .next()
+            .expect("a changed command publishes an event");
         assert_eq!(event, BackendEvent::SnapshotPublished { revision: 2 });
+        assert_eq!(engine.snapshot().backend_revision, 2);
+        assert_eq!(engine.snapshot().library_tab, LibraryTab::Albums);
         // Draining is destructive: the observer must pull the snapshot that the
         // event announced, rather than expecting the event to carry it.
         assert!(engine.drain_events().is_empty());

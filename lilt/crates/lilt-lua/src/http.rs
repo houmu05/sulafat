@@ -4,7 +4,8 @@
 //! accepted, the host/port must match the manifest's `permissions.network`
 //! allow-list, and DNS preflight rejects targets that resolve to non-public
 //! addresses. The Windows implementation uses WinHTTP for TLS and system
-//! proxy support; automatic redirects are disabled. Other platforms report the
+//! proxy support; Android goes through the platform `HttpURLConnection` over
+//! JNI; automatic redirects are disabled. Other platforms report the
 //! transport as unavailable.
 
 use crate::manifest::{AccessKind, Permissions, is_public_ip};
@@ -127,6 +128,21 @@ pub(crate) fn authorize_target(
     Ok(())
 }
 
+/// Proxy clients with fake-IP DNS (Clash/Mihomo, sing-box, Surge) hand out
+/// addresses from 198.18.0.0/15 for every allow-listed host; the tunnel routes
+/// them remotely. Rejecting that range broke every HTTPS request for users
+/// behind such a proxy, so it is treated like a public target here (loopback,
+/// private, link-local, CGNAT and the other reserved ranges stay blocked).
+fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let n = u32::from(v4);
+            n & 0xFFFE_0000 == 0xC612_0000
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
 pub(crate) fn target_resolves_to_public_addresses(target: &HttpsTarget) -> Result<(), String> {
     let addresses = (target.host.as_str(), target.port)
         .to_socket_addrs()
@@ -134,7 +150,8 @@ pub(crate) fn target_resolves_to_public_addresses(target: &HttpsTarget) -> Resul
     let mut resolved = false;
     for address in addresses {
         resolved = true;
-        if !is_public_ip(address.ip()) {
+        let ip = address.ip();
+        if !is_public_ip(ip) && !is_fake_ip(ip) {
             return Err(
                 "Network permission denied: target resolves to a non-public address".into(),
             );
@@ -203,6 +220,7 @@ fn prepare_headers(headers: &BTreeMap<String, String>) -> Result<String, String>
     Ok(lines.join("\r\n"))
 }
 
+#[cfg(any(windows, test))]
 fn parse_response_headers(raw: &str) -> Result<BTreeMap<String, String>, String> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut bytes = 0usize;
@@ -247,10 +265,12 @@ pub(crate) fn request(
 }
 
 /// One-shot HTTPS GET for the application itself (currently the About-page
-/// update check). It runs through the same policy layer as `host.http`
-/// (HTTPS-only, allow-list, DNS public preflight, no redirects, header
-/// filtering, body cap), but the allow-list comes from the caller instead of
-/// a plugin manifest. Returns status and body.
+/// update check and the Lua plugin store). It runs through the same policy
+/// layer as `host.http` (HTTPS-only, allow-list, header filtering, body cap,
+/// no redirects), but the allow-list and target URLs are compiled into the
+/// application instead of coming from a plugin manifest. The DNS public-IP
+/// preflight is skipped here: the fixed GitHub hosts are not attacker
+/// controlled and users behind fake-IP proxies would otherwise always fail.
 pub fn app_https_get(
     url: &str,
     network_allow: &[String],
@@ -267,7 +287,7 @@ pub fn app_https_get(
         headers,
         body: Vec::new(),
     };
-    let response = request_limited(&permissions, request, max_response_body)?;
+    let response = request_with_policy(&permissions, request, max_response_body, false)?;
     Ok((response.status, response.body))
 }
 
@@ -278,6 +298,15 @@ pub(crate) fn request_limited(
     permissions: &Permissions,
     request: HttpRequest,
     max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    request_with_policy(permissions, request, max_response_body, true)
+}
+
+fn request_with_policy(
+    permissions: &Permissions,
+    request: HttpRequest,
+    max_response_body: usize,
+    check_public_dns: bool,
 ) -> Result<HttpResponse, String> {
     let target = parse_https_target(&request.url)?;
     authorize_target(permissions, &target)?;
@@ -292,7 +321,9 @@ pub(crate) fn request_limited(
         return Err("request body exceeds 2 MiB".into());
     }
     let header_text = prepare_headers(&request.headers)?;
-    target_resolves_to_public_addresses(&target)?;
+    if check_public_dns {
+        target_resolves_to_public_addresses(&target)?;
+    }
     send(
         &target,
         &method,
@@ -538,7 +569,314 @@ fn send(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+fn send(
+    target: &HttpsTarget,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    let android = std::panic::catch_unwind(ndk_context::android_context)
+        .map_err(|_| "Android HTTPS transport is unavailable: missing JVM context".to_string())?;
+    // SAFETY: ndk-context holds the JavaVM pointer installed once by the
+    // Bern Android runtime when the engine starts.
+    let vm = unsafe { jni::JavaVM::from_raw(android.vm().cast()) }
+        .map_err(|error| format!("Android HTTPS transport failed to open the JVM: {error}"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|error| format!("Android HTTPS transport failed to attach thread: {error}"))?;
+    let url = format!("https://{}:{}{}", target.host, target.port, target.path);
+    android_request(&mut env, &url, method, header_text, body, max_response_body)
+}
+
+#[cfg(target_os = "android")]
+fn jni_failure(env: &mut jni::JNIEnv<'_>, error: jni::errors::Error, stage: &str) -> String {
+    use jni::objects::JString;
+    let pending = env.exception_occurred().ok();
+    let _ = env.exception_clear();
+    if let Some(throwable) = pending {
+        let mut described = None;
+        if let Ok(value) = env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[]) {
+            if let Ok(object) = value.l() {
+                let text = JString::from(object);
+                if let Ok(java) = env.get_string(&text) {
+                    described = Some(String::from(java));
+                }
+            }
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        if let Some(text) = described {
+            return format!("Android HTTPS {stage}: {text}");
+        }
+    }
+    format!("Android HTTPS {stage}: {error}")
+}
+
+#[cfg(target_os = "android")]
+fn android_request(
+    env: &mut jni::JNIEnv<'_>,
+    url: &str,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    use jni::objects::JValue;
+    let url_class = env
+        .find_class("java/net/URL")
+        .map_err(|error| jni_failure(env, error, "find java.net.URL"))?;
+    let url_text = env
+        .new_string(url)
+        .map_err(|error| jni_failure(env, error, "encode URL"))?;
+    let url_object = env
+        .new_object(
+            &url_class,
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&url_text)],
+        )
+        .map_err(|error| jni_failure(env, error, "create java.net.URL"))?;
+    let connection = env
+        .call_method(
+            &url_object,
+            "openConnection",
+            "()Ljava/net/URLConnection;",
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| jni_failure(env, error, "openConnection"))?;
+    let result = android_exchange(
+        env,
+        &connection,
+        method,
+        header_text,
+        body,
+        max_response_body,
+    );
+    let _ = env.call_method(&connection, "disconnect", "()V", &[]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result
+}
+
+#[cfg(target_os = "android")]
+fn android_exchange(
+    env: &mut jni::JNIEnv<'_>,
+    connection: &jni::objects::JObject<'_>,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+) -> Result<HttpResponse, String> {
+    use jni::objects::{JString, JValue};
+    env.call_method(
+        connection,
+        "setConnectTimeout",
+        "(I)V",
+        &[JValue::Int(15_000)],
+    )
+    .map_err(|error| jni_failure(env, error, "set connect timeout"))?;
+    env.call_method(connection, "setReadTimeout", "(I)V", &[JValue::Int(30_000)])
+        .map_err(|error| jni_failure(env, error, "set read timeout"))?;
+    env.call_method(
+        connection,
+        "setInstanceFollowRedirects",
+        "(Z)V",
+        &[JValue::Bool(0)],
+    )
+    .map_err(|error| jni_failure(env, error, "disable redirects"))?;
+    let method_text = env
+        .new_string(method)
+        .map_err(|error| jni_failure(env, error, "encode method"))?;
+    env.call_method(
+        connection,
+        "setRequestMethod",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&method_text)],
+    )
+    .map_err(|error| jni_failure(env, error, "set request method"))?;
+    for line in header_text.split("\r\n").filter(|line| !line.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let name_text = env
+            .new_string(name)
+            .map_err(|error| jni_failure(env, error, "encode header name"))?;
+        let value_text = env
+            .new_string(value)
+            .map_err(|error| jni_failure(env, error, "encode header value"))?;
+        env.call_method(
+            connection,
+            "setRequestProperty",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&name_text), JValue::Object(&value_text)],
+        )
+        .map_err(|error| jni_failure(env, error, "set request header"))?;
+    }
+    if !body.is_empty() {
+        env.call_method(connection, "setDoOutput", "(Z)V", &[JValue::Bool(1)])
+            .map_err(|error| jni_failure(env, error, "enable request body"))?;
+        let output = env
+            .call_method(
+                connection,
+                "getOutputStream",
+                "()Ljava/io/OutputStream;",
+                &[],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| jni_failure(env, error, "open request body"))?;
+        let bytes = env
+            .byte_array_from_slice(body)
+            .map_err(|error| jni_failure(env, error, "copy request body"))?;
+        env.call_method(&output, "write", "([B)V", &[JValue::Object(&bytes)])
+            .map_err(|error| jni_failure(env, error, "write request body"))?;
+        env.call_method(&output, "flush", "()V", &[])
+            .map_err(|error| jni_failure(env, error, "flush request body"))?;
+        env.call_method(&output, "close", "()V", &[])
+            .map_err(|error| jni_failure(env, error, "close request body"))?;
+    }
+    let status = env
+        .call_method(connection, "getResponseCode", "()I", &[])
+        .and_then(|value| value.i())
+        .map_err(|error| jni_failure(env, error, "read status"))?;
+    let status = u16::try_from(status).map_err(|_| "HTTP status out of range".to_string())?;
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut header_bytes = 0usize;
+    let mut header_count = 0usize;
+    for index in 0..512 {
+        let key = env
+            .call_method(
+                connection,
+                "getHeaderFieldKey",
+                "(I)Ljava/lang/String;",
+                &[JValue::Int(index)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| jni_failure(env, error, "read response header name"))?;
+        let value = env
+            .call_method(
+                connection,
+                "getHeaderField",
+                "(I)Ljava/lang/String;",
+                &[JValue::Int(index)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| jni_failure(env, error, "read response header value"))?;
+        if key.is_null() && value.is_null() {
+            break;
+        }
+        if key.is_null() || value.is_null() {
+            continue;
+        }
+        let key: String = env
+            .get_string(&JString::from(key))
+            .map_err(|error| jni_failure(env, error, "decode response header name"))?
+            .into();
+        let value: String = env
+            .get_string(&JString::from(value))
+            .map_err(|error| jni_failure(env, error, "decode response header value"))?
+            .into();
+        let name = key.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        header_count += 1;
+        header_bytes = header_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len())
+            .saturating_add(4);
+        if header_count > MAX_HEADER_COUNT || header_bytes > MAX_HEADER_BYTES {
+            return Err("response headers exceed the 64 KiB / 128-entry limit".into());
+        }
+        headers
+            .entry(name)
+            .and_modify(|existing| {
+                existing.push('\n');
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+
+    let stream = if status >= 400 {
+        let stream = env
+            .call_method(connection, "getErrorStream", "()Ljava/io/InputStream;", &[])
+            .and_then(|value| value.l())
+            .map_err(|error| jni_failure(env, error, "open error stream"))?;
+        if stream.is_null() { None } else { Some(stream) }
+    } else {
+        match env
+            .call_method(connection, "getInputStream", "()Ljava/io/InputStream;", &[])
+            .and_then(|value| value.l())
+        {
+            Ok(stream) => {
+                if stream.is_null() {
+                    None
+                } else {
+                    Some(stream)
+                }
+            }
+            Err(error) => {
+                let message = jni_failure(env, error, "open response stream");
+                let fallback = env
+                    .call_method(connection, "getErrorStream", "()Ljava/io/InputStream;", &[])
+                    .and_then(|value| value.l())
+                    .ok();
+                match fallback {
+                    Some(stream) if !stream.is_null() => Some(stream),
+                    _ => return Err(message),
+                }
+            }
+        }
+    };
+    let mut response_body = Vec::new();
+    if let Some(stream) = stream {
+        let chunk = env
+            .new_byte_array(16 * 1024)
+            .map_err(|error| jni_failure(env, error, "allocate read buffer"))?;
+        let mut buffer = [0i8; 16 * 1024];
+        loop {
+            let read = env
+                .call_method(&stream, "read", "([B)I", &[JValue::Object(&chunk)])
+                .and_then(|value| value.i())
+                .map_err(|error| jni_failure(env, error, "read response body"))?;
+            if read < 0 {
+                break;
+            }
+            if read == 0 {
+                continue;
+            }
+            let read = read as usize;
+            if read > buffer.len() {
+                return Err("HTTP response read overflow".into());
+            }
+            env.get_byte_array_region(&chunk, 0, &mut buffer[..read])
+                .map_err(|error| jni_failure(env, error, "copy response body"))?;
+            if response_body.len().saturating_add(read) > max_response_body {
+                return Err(format!(
+                    "HTTP response body exceeds the {max_response_body}-byte limit"
+                ));
+            }
+            response_body.extend(buffer[..read].iter().map(|byte| *byte as u8));
+        }
+        let _ = env.call_method(&stream, "close", "()V", &[]);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: response_body,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 fn send(
     _target: &HttpsTarget,
     _method: &str,
@@ -613,6 +951,18 @@ mod tests {
             ..allowed
         };
         assert!(authorize_target(&permissions, &subdomain).is_ok());
+    }
+
+    #[test]
+    fn fake_ip_range_is_allowed_as_proxy_resolution() {
+        assert!(is_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(!is_fake_ip("198.20.0.1".parse().unwrap()));
+        assert!(!is_fake_ip("198.17.255.255".parse().unwrap()));
+        assert!(!is_fake_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_fake_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
     }
 
     #[test]

@@ -14,9 +14,9 @@ use lilt_domain::{
 };
 use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
-    self, AlbumCard, Appearance, ArtistRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow,
-    Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab, SettingsSection, Snapshot,
-    SortKey, SourceRow, TrackRow,
+    self, AlbumCard, Appearance, ArtistRow, ConsoleTab, LibraryTab, LyricLine, OnlineQuality,
+    OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab,
+    SettingsSection, Snapshot, SortKey, SourceRow, StorePluginRow, TrackRow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -99,6 +99,93 @@ struct OnlineSong {
     cover_url: Option<String>,
 }
 
+/// Lyrics resolved from an enabled Lua gateway for a local track that had no
+/// embedded or sidecar lyrics.
+#[derive(Clone, Debug)]
+struct OnlineLyric {
+    lines: Vec<LyricEntry>,
+    source: String,
+    note: String,
+}
+
+struct LyricLookupResult {
+    track_id: String,
+    generation: u64,
+    outcome: Result<OnlineLyric, String>,
+}
+
+/// Cached metadata for an online track after it has been resolved to a local
+/// cache file, so repeat-one and queue replays keep its cover, lyrics and meta.
+#[derive(Clone, Debug)]
+struct OnlineTrackInfo {
+    meta: String,
+    cover_path: Option<PathBuf>,
+    lyric: Option<OnlineLyric>,
+    lyric_note: String,
+}
+
+/// One background online job target: an isolated runtime built from the
+/// plugin package with the same effective permissions and storage directory.
+struct OnlineGateway {
+    plugin_id: String,
+    provider: String,
+    plugin_name: String,
+    source: PluginSource,
+    options: RuntimeOptions,
+}
+
+struct OnlineSearchOutcome {
+    keyword: String,
+    songs: Vec<OnlineSong>,
+    providers: usize,
+    problems: Vec<String>,
+}
+
+struct OnlinePlayAudio {
+    song: OnlineSong,
+    source_name: String,
+    actual_quality: String,
+    path: String,
+}
+
+struct OnlinePlayFailure {
+    source_name: String,
+    message: String,
+}
+
+struct OnlineMediaOutcome {
+    track_id: String,
+    cover_path: Option<String>,
+    lyric: Result<OnlineLyric, String>,
+}
+
+enum OnlineTaskResult {
+    Search {
+        generation: u64,
+        outcome: Result<OnlineSearchOutcome, String>,
+    },
+    PlayAudio {
+        generation: u64,
+        outcome: Result<OnlinePlayAudio, OnlinePlayFailure>,
+    },
+    PlayMedia {
+        generation: u64,
+        outcome: OnlineMediaOutcome,
+    },
+    Session {
+        generation: u64,
+        outcome: Result<Option<String>, String>,
+    },
+    Login {
+        generation: u64,
+        outcome: Result<Option<String>, String>,
+    },
+    Logout {
+        generation: u64,
+        outcome: Result<(), String>,
+    },
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Persist {
     #[serde(default)]
@@ -141,6 +228,15 @@ struct PluginNetworkInfo {
     storage: bool,
 }
 
+/// Source metadata taken from a gateway's `describe` response, so display
+/// names and quality labels follow the installed provider instead of a
+/// hard-coded service.
+#[derive(Clone, Default)]
+struct ProviderDescribe {
+    name: String,
+    quality_labels: HashMap<String, String>,
+}
+
 pub struct Backend {
     state: Snapshot,
     library: Vec<IndexedTrack>,
@@ -148,6 +244,7 @@ pub struct Backend {
     by_id: HashMap<String, usize>,
     queue: Queue,
     page: usize,
+    page_history: Vec<Page>,
     query: String,
     audio: Option<AudioHandle>,
     audio_events: Receiver<AudioEvent>,
@@ -156,6 +253,21 @@ pub struct Backend {
     update_tx: Sender<Result<(String, String), String>>,
     update_rx: Receiver<Result<(String, String), String>>,
     update_pending: bool,
+    store_tx: Sender<StoreTaskResult>,
+    store_rx: Receiver<StoreTaskResult>,
+    store_entries: Vec<StoreEntry>,
+    store_pending: bool,
+    lyric_tx: Sender<LyricLookupResult>,
+    lyric_rx: Receiver<LyricLookupResult>,
+    lyric_lookup_generation: u64,
+    lyric_cache: HashMap<String, OnlineLyric>,
+    online_task_tx: Sender<OnlineTaskResult>,
+    online_task_rx: Receiver<OnlineTaskResult>,
+    online_search_generation: u64,
+    online_play_generation: u64,
+    online_session_generation: u64,
+    online_track_cache: HashMap<String, OnlineTrackInfo>,
+    last_published: Option<Snapshot>,
     wake: Option<Waker>,
     base_position_ms: u64,
     current_duration_ms: u64,
@@ -178,6 +290,7 @@ pub struct Backend {
     /// Network metadata captured from each manifest before consent stripping,
     /// so a denied plugin can reopen the consent prompt from Settings.
     plugin_network_info: HashMap<String, PluginNetworkInfo>,
+    plugin_provider_info: HashMap<String, ProviderDescribe>,
     online_songs: Vec<OnlineSong>,
     online_query: String,
     revision: u64,
@@ -270,6 +383,37 @@ const UPDATE_RELEASES_URL: &str =
     "https://api.github.com/repos/houmu05/sulafat/releases?per_page=15";
 const UPDATE_HOST_ALLOW: &[&str] = &["api.github.com"];
 
+/// Official plugin repository (GitHub) used by the in-app plugin store.
+/// The tree API lists every file once; manifests and plugin files are fetched
+/// from the raw host, which is not subject to the API request quota.
+const STORE_TREE_URL: &str =
+    "https://api.github.com/repos/houmu05/sulafat-plugins/git/trees/main?recursive=1";
+const STORE_RAW_BASE: &str = "https://raw.githubusercontent.com/houmu05/sulafat-plugins/main/";
+const STORE_HOST_ALLOW: &[&str] = &["api.github.com", "raw.githubusercontent.com"];
+const STORE_MAX_FILES: usize = 256;
+const STORE_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+const STORE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const STORE_ALLOWED_EXTENSIONS: &[&str] = &["json", "lua", "md", "txt", "html", "css", "js", "svg"];
+
+#[derive(Clone, Debug)]
+struct StoreEntry {
+    id: String,
+    dir: String,
+    name: String,
+    version: String,
+    description: String,
+    permissions: String,
+    files: Vec<String>,
+}
+
+enum StoreTaskResult {
+    Refreshed(Result<Vec<StoreEntry>, String>),
+    Installed {
+        id: String,
+        result: Result<(String, String), String>,
+    },
+}
+
 /// Split `0.3.1-beta.2` into its numeric core and pre-release suffix
 /// (None for stable). Returns None when the dotted core is not numeric.
 fn parse_release_version(text: &str) -> Option<(Vec<u64>, Option<String>)> {
@@ -339,7 +483,7 @@ fn pick_latest_release(value: &serde_json::Value) -> Option<String> {
 }
 
 /// Fetch the release list and return the newest tag. Runs on a worker
-/// thread; the policy layer rejects non-public DNS targets automatically.
+/// thread; the fixed GitHub host skips the plugin DNS preflight.
 fn fetch_latest_release() -> Result<String, String> {
     let mut headers = BTreeMap::new();
     headers.insert("user-agent".to_string(), "Sulafat-update-check".to_string());
@@ -361,15 +505,469 @@ fn fetch_latest_release() -> Result<String, String> {
     pick_latest_release(&value).ok_or_else(|| "没有找到已发布的版本".to_string())
 }
 
+/// Human-readable update result for the About page.
+fn update_note_for(current: &str, tag: &str) -> String {
+    let latest = tag.trim().trim_start_matches('v');
+    match compare_release_versions(latest, current) {
+        Some(std::cmp::Ordering::Greater) => {
+            format!("发现新版本 {latest}（当前 {current}），请到 GitHub 发布页下载。")
+        }
+        Some(std::cmp::Ordering::Equal) => format!("已是最新版本 {current}"),
+        Some(std::cmp::Ordering::Less) => {
+            // The app version carries only the numeric base (0.3.2) while a
+            // beta release tag adds a suffix (v0.3.2-beta.2); report the
+            // actual tag instead of claiming the app is newer.
+            let same_core = match (
+                parse_release_version(latest),
+                parse_release_version(current),
+            ) {
+                (Some((a, pre_a)), Some((b, pre_b))) => {
+                    pre_a.is_some() && pre_b.is_none() && same_version_core(&a, &b)
+                }
+                _ => false,
+            };
+            if same_core {
+                format!(
+                    "最新发行版为 {latest}（当前 {current}）；如需确认测试版是否更新，请到 GitHub 发布页查看。"
+                )
+            } else {
+                format!("当前版本 {current} 比最新发行版 {latest} 更新")
+            }
+        }
+        None => format!("最新发行版为 {latest}（无法与当前版本 {current} 比较）"),
+    }
+}
+
+fn same_version_core(a: &[u64], b: &[u64]) -> bool {
+    for index in 0..a.len().max(b.len()) {
+        if a.get(index).copied().unwrap_or(0) != b.get(index).copied().unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Turn transport errors into short, user-facing Chinese messages while
+/// leaving already-specific backend messages intact.
+fn network_error_text(error: &str) -> String {
+    if error.contains("unavailable on this platform") {
+        return "当前平台暂不支持联网请求。".into();
+    }
+    if error.contains("GitHub 返回状态 403") || error.contains("状态 403") {
+        return "GitHub 暂时拒绝访问（可能触发了频率限制），请稍后再试。".into();
+    }
+    if error.contains("HTTP transport failed")
+        || error.contains("DNS resolution")
+        || error.contains("Android HTTPS")
+        || error.contains("non-public address")
+        || error.contains("timed out")
+        || error.contains("timeout")
+    {
+        return "网络连接失败，请检查网络或代理设置后重试。".into();
+    }
+    error.to_string()
+}
+
+fn app_github_get(
+    url: &str,
+    headers: BTreeMap<String, String>,
+    max_body: usize,
+) -> Result<Vec<u8>, String> {
+    let allow: Vec<String> = STORE_HOST_ALLOW
+        .iter()
+        .map(|host| host.to_string())
+        .collect();
+    let (status, body) = lilt_lua::app_https_get(url, &allow, headers, max_body)?;
+    if status != 200 {
+        return Err(format!("GitHub 返回状态 {status}"));
+    }
+    Ok(body)
+}
+
+fn store_request_headers() -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("user-agent".to_string(), "Sulafat-plugin-store".to_string());
+    headers.insert(
+        "accept".to_string(),
+        "application/vnd.github+json".to_string(),
+    );
+    headers
+}
+
+/// Fetch every plugin directory from the official plugin repository: the
+/// recursive git tree lists the files, each manifest is read from the raw host.
+fn fetch_store_entries() -> Result<Vec<StoreEntry>, String> {
+    let tree_body = app_github_get(STORE_TREE_URL, store_request_headers(), 2 * 1024 * 1024)?;
+    let tree: serde_json::Value =
+        serde_json::from_slice(&tree_body).map_err(|_| "插件商店索引不是有效 JSON".to_string())?;
+    let grouped = parse_store_tree(&tree)?;
+    let mut entries = Vec::new();
+    for (dir, files) in grouped {
+        let manifest_url = format!("{STORE_RAW_BASE}plugins/{dir}/manifest.json");
+        let manifest_body = app_github_get(&manifest_url, store_request_headers(), 256 * 1024)
+            .map_err(|error| format!("读取 {dir} 的清单失败：{}", network_error_text(&error)))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)
+            .map_err(|_| format!("{dir} 的 manifest.json 不是有效 JSON"))?;
+        let id = manifest
+            .get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !valid_plugin_id(&id) {
+            continue;
+        }
+        let name = manifest
+            .get("name")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+        let version = manifest
+            .get("version")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let description = manifest
+            .get("description")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let permissions = describe_store_permissions(&manifest);
+        entries.push(StoreEntry {
+            id,
+            dir,
+            name,
+            version,
+            description,
+            permissions,
+            files,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+/// Group `plugins/<dir>/<rel>` blob paths from the git tree response. Unsafe
+/// paths or unsupported file types fail the whole index so nothing outside a
+/// plugin package can be written during install.
+fn parse_store_tree(value: &serde_json::Value) -> Result<BTreeMap<String, Vec<String>>, String> {
+    if value.get("truncated").and_then(|item| item.as_bool()) == Some(true) {
+        return Err("插件仓库目录过大，索引被截断".into());
+    }
+    let items = value
+        .get("tree")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| "插件商店索引缺少目录列表".to_string())?;
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in items {
+        if item.get("type").and_then(|kind| kind.as_str()) != Some("blob") {
+            continue;
+        }
+        let Some(path) = item.get("path").and_then(|path| path.as_str()) else {
+            continue;
+        };
+        let Some(rest) = path.strip_prefix("plugins/") else {
+            continue;
+        };
+        let Some((dir, rel)) = rest.split_once('/') else {
+            continue;
+        };
+        if !valid_store_dir(dir) || !valid_store_file(rel) {
+            return Err(format!("插件仓库包含不支持的路径：{path}"));
+        }
+        grouped
+            .entry(dir.to_string())
+            .or_default()
+            .push(rel.to_string());
+    }
+    let mut plugins = BTreeMap::new();
+    for (dir, mut files) in grouped {
+        files.sort();
+        files.dedup();
+        if !files.iter().any(|file| file == "manifest.json") {
+            continue;
+        }
+        if files.len() > STORE_MAX_FILES {
+            return Err(format!("插件 {dir} 包含超过 {STORE_MAX_FILES} 个文件"));
+        }
+        plugins.insert(dir, files);
+    }
+    Ok(plugins)
+}
+
+fn valid_plugin_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let len = id.chars().count();
+    (3..=80).contains(&len)
+        && first.is_ascii_lowercase()
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
+}
+
+fn valid_store_dir(dir: &str) -> bool {
+    !dir.is_empty()
+        && dir.len() <= 80
+        && dir != "."
+        && dir != ".."
+        && dir
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn valid_store_file(rel: &str) -> bool {
+    if rel.is_empty() || rel.len() > 200 || rel.starts_with('/') || rel.ends_with('/') {
+        return false;
+    }
+    let mut parts = rel.split('/');
+    let last = parts.next_back();
+    // Re-iterate every component to reject traversal and odd characters.
+    for part in rel.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return false;
+        }
+    }
+    let Some(last) = last else {
+        return false;
+    };
+    if last == "LICENSE" {
+        return true;
+    }
+    match last.rsplit_once('.') {
+        Some((_, extension)) => STORE_ALLOWED_EXTENSIONS
+            .iter()
+            .any(|allowed| extension.eq_ignore_ascii_case(allowed)),
+        None => false,
+    }
+}
+
+fn describe_store_permissions(manifest: &serde_json::Value) -> String {
+    let permissions = manifest.get("permissions");
+    let mut parts = Vec::new();
+    let network = permissions
+        .and_then(|value| value.get("network"))
+        .and_then(|value| value.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    if network > 0 {
+        parts.push(format!("网络 {network} 项"));
+    }
+    if permissions
+        .and_then(|value| value.get("storage"))
+        .and_then(|value| value.as_bool())
+        == Some(true)
+    {
+        parts.push("存储".into());
+    }
+    if parts.is_empty() {
+        "未声明额外权限".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Download every file of a store entry into a staging directory, validate it
+/// with the same package loader used for local plugins, then swap it into the
+/// plugins folder. Reinstalling replaces an existing copy after a backup.
+fn install_store_entry(entry: &StoreEntry) -> Result<(String, String), String> {
+    if entry.files.is_empty() || entry.files.len() > STORE_MAX_FILES {
+        return Err("插件文件数量超出限制".into());
+    }
+    if !valid_plugin_id(&entry.id) || !valid_store_dir(&entry.dir) {
+        return Err("插件商店条目不合法".into());
+    }
+    let staging_root = data_dir().join("store_tmp");
+    fs::create_dir_all(&staging_root).map_err(|error| format!("无法创建临时目录：{error}"))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let staging = staging_root.join(format!("{}-{}-{nonce}", entry.id, std::process::id()));
+    let result = (|| -> Result<(String, String), String> {
+        fs::create_dir_all(&staging).map_err(|error| format!("无法创建临时目录：{error}"))?;
+        let allow: Vec<String> = STORE_HOST_ALLOW
+            .iter()
+            .map(|host| host.to_string())
+            .collect();
+        let mut total_bytes = 0usize;
+        for rel in &entry.files {
+            if !valid_store_file(rel) {
+                return Err(format!("插件包含不支持的路径：{rel}"));
+            }
+            let url = format!("{STORE_RAW_BASE}plugins/{}/{rel}", entry.dir);
+            let (status, body) = lilt_lua::app_https_get(
+                &url,
+                &allow,
+                store_request_headers(),
+                STORE_MAX_FILE_BYTES,
+            )
+            .map_err(|error| format!("下载 {rel} 失败：{}", network_error_text(&error)))?;
+            if status != 200 {
+                return Err(format!("下载 {rel} 失败：GitHub 返回状态 {status}"));
+            }
+            total_bytes = total_bytes.saturating_add(body.len());
+            if total_bytes > STORE_MAX_TOTAL_BYTES {
+                return Err("插件包超过 8 MiB 上限".into());
+            }
+            let destination = staging.join(rel);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("无法创建插件子目录：{error}"))?;
+            }
+            fs::write(&destination, &body)
+                .map_err(|error| format!("无法写入插件文件 {rel}：{error}"))?;
+        }
+        let source =
+            PluginSource::load_dir(&staging).map_err(|error| format!("插件包校验失败：{error}"))?;
+        if source.manifest.id != entry.id {
+            return Err("插件清单的 ID 与商店索引不一致".into());
+        }
+        let target_root = plugins_dir();
+        fs::create_dir_all(&target_root).map_err(|error| format!("无法创建插件目录：{error}"))?;
+        let target = target_root.join(&source.manifest.id);
+        let backup = target_root.join(format!(".backup-{}-{nonce}", entry.id));
+        let had_old = target.exists();
+        if had_old {
+            fs::rename(&target, &backup).map_err(|error| format!("无法替换已安装插件：{error}"))?;
+        }
+        if let Err(error) = fs::rename(&staging, &target) {
+            if had_old {
+                let _ = fs::rename(&backup, &target);
+            }
+            return Err(format!("无法写入插件目录：{error}"));
+        }
+        if had_old {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        Ok((
+            source.manifest.name.clone(),
+            source.manifest.version.clone(),
+        ))
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    if staging_root
+        .read_dir()
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&staging_root);
+    }
+    result
+}
+
+fn installed_plugins_on_disk() -> HashMap<String, String> {
+    let mut installed = HashMap::new();
+    let Ok(entries) = fs::read_dir(plugins_dir()) else {
+        return installed;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path.join("manifest.json")) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(id) = value.get("id").and_then(|item| item.as_str()) else {
+            continue;
+        };
+        let version = value
+            .get("version")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
+        installed.insert(id.to_string(), version);
+    }
+    installed
+}
+
 fn persist_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
 fn load_persist() -> Persist {
-    fs::read(persist_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    load_persist_from(&persist_path())
+}
+
+fn load_persist_from(path: &Path) -> Persist {
+    let Ok(bytes) = fs::read(path) else {
+        return Persist::default();
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(persist) => persist,
+        Err(_) => {
+            backup_corrupt_persist(path);
+            Persist::default()
+        }
+    }
+}
+
+/// Move an unreadable state file aside so the next save cannot overwrite the
+/// only remaining copy of the user's playlists and favorites.
+fn backup_corrupt_persist(path: &Path) -> Option<PathBuf> {
+    let stamp = now_secs();
+    let mut backup = path.with_file_name(format!("state.json.corrupt-{stamp}"));
+    let mut attempt = 1u32;
+    while backup.exists() {
+        backup = path.with_file_name(format!("state.json.corrupt-{stamp}-{attempt}"));
+        attempt += 1;
+    }
+    if fs::rename(path, &backup).is_ok() {
+        return Some(backup);
+    }
+    if fs::copy(path, &backup).is_ok() {
+        return Some(backup);
+    }
+    None
+}
+
+fn save_persist_to(path: &Path, persist: &Persist) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(parent);
+    let Ok(text) = serde_json::to_string(persist) else {
+        return;
+    };
+    let temp = path.with_extension("json.tmp");
+    if fs::write(&temp, text).is_err() {
+        let _ = fs::remove_file(&temp);
+        return;
+    }
+    if fs::rename(&temp, path).is_err() {
+        // Windows may refuse to replace an existing destination with a plain
+        // rename; remove the destination and retry, keeping the temp file if
+        // the retry also fails.
+        if path.exists() {
+            if fs::remove_file(path).is_err() || fs::rename(&temp, path).is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+        } else {
+            let _ = fs::remove_file(&temp);
+        }
+    }
 }
 
 fn appearance_from_key(key: &str) -> Appearance {
@@ -460,6 +1058,9 @@ impl Default for Backend {
         let (_audio_tx, audio_events) = mpsc::channel();
         let (scan_tx, scan_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (store_tx, store_rx) = mpsc::channel();
+        let (lyric_tx, lyric_rx) = mpsc::channel();
+        let (online_task_tx, online_task_rx) = mpsc::channel();
         Self {
             state: Snapshot {
                 tracks: Vec::new(),
@@ -472,12 +1073,14 @@ impl Default for Backend {
                 sources: Vec::new(),
                 lyrics: Vec::new(),
                 plugins: Vec::new(),
+                plugin_store: Vec::new(),
                 status: "尚未扫描音乐文件夹".into(),
                 feedback: String::new(),
                 folder: default_music_folder(),
                 query: String::new(),
                 scanning: false,
                 page: Page::Home,
+                can_go_back: false,
                 library_tab: LibraryTab::Tracks,
                 search_tab: SearchTab::All,
                 sort_key: SortKey::Added,
@@ -494,6 +1097,7 @@ impl Default for Backend {
                 has_hero_cover: false,
                 has_lyrics: false,
                 has_plugins: false,
+                has_plugin_store: false,
                 current_favorite: false,
                 hero_album: String::new(),
                 hero_title: "Sulafat".into(),
@@ -542,8 +1146,10 @@ impl Default for Backend {
                 lua_enabled: false,
                 plugin_count: "0 个插件已安装".into(),
                 lua_status: "Lua 插件已关闭；打开开关后列出本地插件。".into(),
-                lua_console_output:
-                    "在第一个已启用插件的 Lua 环境中执行代码，print 输出会显示在这里。".into(),
+                lua_console_output: String::new(),
+                lua_console_tab: ConsoleTab::Output,
+                lua_console_logs: String::new(),
+                lua_console_note: String::new(),
                 plugin_consent_pending: false,
                 plugin_consent_id: String::new(),
                 plugin_consent_name: String::new(),
@@ -552,9 +1158,12 @@ impl Default for Backend {
                 plugin_consent_storage: false,
                 plugin_consent_allow: true,
                 plugin_dir: plugins_dir().display().to_string(),
+                plugin_store_status: "尚未加载插件商店。点“刷新”获取可用插件。".into(),
+                plugin_store_busy: false,
                 online_tracks: Vec::new(),
                 has_online_tracks: false,
-                online_status: "尚未搜索网易云音乐。".into(),
+                online_status: "尚未搜索在线来源。".into(),
+                online_provider: String::new(),
                 online_logged_in: false,
                 online_account: String::new(),
                 data_dir: String::new(),
@@ -569,6 +1178,7 @@ impl Default for Backend {
             by_id: HashMap::new(),
             queue: Queue::default(),
             page: 0,
+            page_history: Vec::new(),
             query: String::new(),
             audio: None,
             audio_events,
@@ -577,6 +1187,21 @@ impl Default for Backend {
             update_tx,
             update_rx,
             update_pending: false,
+            store_tx,
+            store_rx,
+            store_entries: Vec::new(),
+            store_pending: false,
+            lyric_tx,
+            lyric_rx,
+            lyric_lookup_generation: 0,
+            lyric_cache: HashMap::new(),
+            online_task_tx,
+            online_task_rx,
+            online_search_generation: 0,
+            online_play_generation: 0,
+            online_session_generation: 0,
+            online_track_cache: HashMap::new(),
+            last_published: None,
             wake: None,
             base_position_ms: 0,
             current_duration_ms: 0,
@@ -595,6 +1220,7 @@ impl Default for Backend {
             daily_plan: Vec::new(),
             plugin_runtimes: Vec::new(),
             plugin_network_info: HashMap::new(),
+            plugin_provider_info: HashMap::new(),
             online_songs: Vec::new(),
             online_query: String::new(),
             revision: 0,
@@ -603,15 +1229,79 @@ impl Default for Backend {
 }
 
 impl Backend {
-    /// Publish a complete snapshot and advance the backend revision.
-    ///
-    /// The adapter calls this after every command and after `wake` has drained
-    /// worker results. Keeping revision assignment here (instead of in GUI
-    /// code) makes the backend the single source of truth for "latest state".
+    /// Publish a complete snapshot and advance the backend revision only when
+    /// observable state actually changed. The adapter uses
+    /// [`publish_if_changed`] so unchanged wake-ups allocate nothing.
     pub fn publish_snapshot(&mut self) -> Snapshot {
+        match self.publish_if_changed() {
+            Some(snapshot) => snapshot,
+            None => self.state.clone(),
+        }
+    }
+
+    /// Return a new snapshot and bump the authoritative revision only when the
+    /// observable state differs from the last published snapshot.
+    pub fn publish_if_changed(&mut self) -> Option<Snapshot> {
+        self.state.can_go_back = self.has_back_target();
+        if self.last_published.as_ref() == Some(&self.state) {
+            return None;
+        }
         self.revision = self.revision.saturating_add(1);
         self.state.backend_revision = self.revision as i64;
-        self.state.clone()
+        let snapshot = self.state.clone();
+        self.last_published = Some(self.state.clone());
+        Some(snapshot)
+    }
+
+    fn has_back_target(&self) -> bool {
+        (self.state.page == Page::Settings
+            && self.state.settings_section != SettingsSection::Overview)
+            || !self.page_history.is_empty()
+            || self.state.page != Page::Home
+    }
+
+    /// Move to `page`, remembering the current page so Back can return to it.
+    /// Re-selecting the current page does not add a duplicate history entry.
+    fn navigate(&mut self, page: Page) {
+        let current = self.state.page.clone();
+        if current != page {
+            self.page_history.push(current);
+            if self.page_history.len() > 32 {
+                self.page_history.remove(0);
+            }
+        }
+        self.state.page = page;
+    }
+
+    /// Pop one history entry without pushing the page being left.
+    fn navigate_back(&mut self, page: Page) {
+        while self.page_history.last() == Some(&page) {
+            self.page_history.pop();
+        }
+        self.state.page = page;
+    }
+
+    /// The page Back returns to, or None when already at the root with no
+    /// history. A settings sub-page returns to the settings overview first,
+    /// keeping the page history for the next Back.
+    fn pop_back_target(&mut self) -> Option<Page> {
+        if self.state.page == Page::Settings
+            && self.state.settings_section != SettingsSection::Overview
+        {
+            self.state.settings_section = SettingsSection::Overview;
+            return Some(self.state.page.clone());
+        }
+        if let Some(previous) = self.page_history.pop() {
+            return Some(previous);
+        }
+        match self.state.page.clone() {
+            Page::Home => None,
+            Page::Album | Page::Artist => Some(Page::Library),
+            Page::PlaylistDetail => Some(Page::Playlists),
+            Page::NowPlaying | Page::Search | Page::Library | Page::Playlists | Page::Settings => {
+                Some(Page::Home)
+            }
+        }
     }
 
     /// The revision of the latest published snapshot.
@@ -683,10 +1373,7 @@ impl Backend {
     }
 
     fn save_persist(&self) {
-        let _ = fs::create_dir_all(data_dir());
-        if let Ok(text) = serde_json::to_string(&self.persist) {
-            let _ = fs::write(persist_path(), text);
-        }
+        save_persist_to(&persist_path(), &self.persist);
     }
 
     fn begin_scan(&mut self, folder: String) -> Result<(), CommandError> {
@@ -799,33 +1486,32 @@ impl Backend {
     }
 
     fn album_entries(&self) -> Vec<(String, Vec<usize>, AlbumCard)> {
-        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
         for (index, item) in self.library.iter().enumerate() {
             groups
-                .entry(item.track.display_album().to_string())
+                .entry((
+                    item.track.display_album().to_string(),
+                    item.track.display_artist().to_string(),
+                ))
                 .or_default()
                 .push(index);
         }
         let mut entries: Vec<(String, Vec<usize>, AlbumCard)> = Vec::new();
-        for (title, indices) in groups {
+        for ((title, artist), indices) in groups {
             let first = &self.library[indices[0]];
             let cover_index = indices
                 .iter()
                 .copied()
                 .find(|i| self.library[*i].cover.is_some());
-            let artist = indices
-                .iter()
-                .map(|i| self.library[*i].track.display_artist().to_string())
-                .find(|name| !name.trim().is_empty() && name != "未知艺术家")
-                .unwrap_or_else(|| "未知艺术家".into());
             let has_cover = cover_index.is_some();
             let cover = cover_index
                 .and_then(|i| self.library[i].cover.as_ref())
                 .map(MediaSource::file)
                 .unwrap_or_else(|| MediaSource::new(""));
-            let sort_key = first.fields.album_sort.clone();
+            let sort_key = format!("{} {}", first.fields.album_sort, first.fields.artist_sort);
+            let id = album_key(&title, &artist);
             let card = AlbumCard {
-                id: title.clone(),
+                id,
                 title,
                 artist,
                 count: format!("{} 首", indices.len()),
@@ -834,8 +1520,44 @@ impl Backend {
             };
             entries.push((sort_key, indices, card));
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.2.artist.cmp(&b.2.artist))
+                .then_with(|| a.2.title.cmp(&b.2.title))
+        });
         entries
+    }
+
+    fn resolve_album(&self, album: &str) -> Result<(String, Vec<usize>), CommandError> {
+        let entries = self.album_entries();
+        if let Some((_, indices, card)) = entries.iter().find(|(_, _, card)| card.id == album) {
+            return Ok((card.id.clone(), indices.clone()));
+        }
+        let title_matches: Vec<_> = entries
+            .iter()
+            .filter(|(_, _, card)| card.title == album)
+            .collect();
+        if title_matches.len() == 1 {
+            return Ok((title_matches[0].2.id.clone(), title_matches[0].1.clone()));
+        }
+        if title_matches.len() > 1 {
+            if let Some(track) = self.queue.current() {
+                let current_title = track.display_album();
+                let current_artist = track.display_artist();
+                if current_title == album {
+                    if let Some((_, indices, card)) = entries.iter().find(|(_, _, card)| {
+                        card.title == current_title && card.artist == current_artist
+                    }) {
+                        return Ok((card.id.clone(), indices.clone()));
+                    }
+                }
+            }
+            return Err(CommandError::new(
+                "ambiguous_album",
+                "有多张同名专辑，请从专辑列表中选择",
+            ));
+        }
+        Err(CommandError::new("unknown_album", "没有找到这张专辑"))
     }
 
     fn artist_entries(&self) -> Vec<(String, Vec<usize>, ArtistRow)> {
@@ -1418,9 +2140,25 @@ impl Backend {
     }
 
     fn load_current(&mut self) -> Result<(), CommandError> {
+        self.load_track(true, true)
+    }
+
+    fn load_current_with_playback(&mut self, playing: bool) -> Result<(), CommandError> {
+        self.load_track(playing, true)
+    }
+
+    fn load_track(&mut self, playing: bool, cancel_online_play: bool) -> Result<(), CommandError> {
         let Some(track) = self.queue.current().cloned() else {
             return Ok(());
         };
+        // Replaying the same online track must keep its in-flight cover/lyrics
+        // worker valid; switching to any other track cancels it.
+        let same_online_track =
+            track.id == self.state.current_id && self.online_track_cache.contains_key(&track.id);
+        if cancel_online_play && !same_online_track {
+            self.online_play_generation = self.online_play_generation.wrapping_add(1);
+        }
+        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
         let TrackOrigin::Local { path } = &track.origin else {
             return Err(CommandError::new(
                 "remote_unavailable",
@@ -1441,12 +2179,15 @@ impl Backend {
             .load(path, 0)
             .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
         audio.set_volume(self.volume).ok();
+        audio
+            .set_paused(!playing)
+            .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
         self.state.has_current = true;
         self.state.current_id = track.id.clone();
         self.state.current_title = track.title.clone();
         self.state.current_artist = track.display_artist().to_string();
         self.state.current_album = track.display_album().to_string();
-        self.state.playing = true;
+        self.state.playing = playing;
         self.state.progress = 0;
         self.state.position_label = "0:00".into();
         self.state.duration_label = format_duration(track.duration_ms);
@@ -1456,10 +2197,12 @@ impl Backend {
         self.current_lyrics.clear();
         self.lyric_cursor = -2;
         self.state.lyric_source.clear();
+        self.state.lyric_note.clear();
         self.state.has_lyrics = false;
         self.state.lyrics.clear();
         self.state.current_lyric_id.clear();
         self.state.current_favorite = self.favorites.contains(&track.id);
+        let online_info = self.online_track_cache.get(&track.id).cloned();
         let mut cover_path: Option<PathBuf> = None;
         // Recently played: newest first, distinct, persisted.
         self.persist.recent.retain(|id| id != &track.id);
@@ -1479,15 +2222,136 @@ impl Backend {
             self.current_lyrics = item.lyrics.clone();
             self.state.lyric_source = item.lyric_source.clone();
         }
+        if let Some(info) = &online_info {
+            if let Some(cover) = &info.cover_path {
+                if cover.is_file() {
+                    self.state.has_cover = true;
+                    self.state.cover = MediaSource::file(cover);
+                    cover_path = Some(cover.clone());
+                }
+            }
+            if !info.meta.is_empty() {
+                self.state.current_meta = info.meta.clone();
+            }
+            if let Some(lyric) = &info.lyric {
+                self.current_lyrics = lyric.lines.clone();
+                self.state.lyric_source = lyric.source.clone();
+                self.state.lyric_note = lyric.note.clone();
+            } else if !info.lyric_note.is_empty() {
+                self.state.lyric_note = info.lyric_note.clone();
+            }
+        }
         self.state.has_lyrics = !self.current_lyrics.is_empty();
         if !self.state.has_lyrics {
-            self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+            if online_info.is_some() {
+                if self.state.lyric_note.is_empty() {
+                    self.state.lyric_note = "正在获取在线歌词…".into();
+                }
+            } else {
+                let online_track = self.online_songs.iter().any(|song| song.id == track.id);
+                if self.lua_enabled && !online_track {
+                    if let Some(lyric) = self.lyric_cache.get(&track.id).cloned() {
+                        self.apply_online_lyric(lyric);
+                    } else if self.try_start_online_lyric_lookup(&track) {
+                        // The pending note is set by the lookup starter.
+                    } else {
+                        self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+                    }
+                } else {
+                    self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+                }
+            }
         }
         self.set_palette_for_cover(cover_path.as_deref());
         self.publish_progress();
         self.sync_lyrics(0);
         self.refresh_queue_rows();
         Ok(())
+    }
+
+    fn apply_online_lyric(&mut self, lyric: OnlineLyric) {
+        self.current_lyrics = lyric.lines;
+        self.lyric_cursor = -2;
+        self.state.has_lyrics = true;
+        self.state.lyric_source = lyric.source;
+        self.state.lyric_note = lyric.note;
+    }
+
+    fn lyric_gateway_index(&self) -> Option<usize> {
+        self.plugin_runtimes.iter().position(|runtime| {
+            let manifest = runtime.manifest();
+            let has_provider = manifest
+                .provider
+                .as_deref()
+                .is_some_and(|provider| !provider.is_empty());
+            if !has_provider || manifest.permissions.network.is_empty() {
+                return false;
+            }
+            let capabilities = manifest.normalized_capabilities();
+            capabilities.iter().any(|capability| capability == "search")
+                && capabilities.iter().any(|capability| capability == "lyrics")
+        })
+    }
+
+    /// Start a background lookup for a local track without lyrics. Returns
+    /// true when a worker was started (or failed to start and set its own
+    /// note); false when no enabled gateway can search and fetch lyrics.
+    fn try_start_online_lyric_lookup(&mut self, track: &Track) -> bool {
+        let Some(index) = self.lyric_gateway_index() else {
+            return false;
+        };
+        let runtime = &self.plugin_runtimes[index];
+        let manifest = runtime.manifest();
+        let Some(provider) = manifest.provider.clone() else {
+            return false;
+        };
+        let plugin_id = manifest.id.clone();
+        let plugin_name = self.provider_display_name(&plugin_id);
+        let source = runtime.source();
+        let options = RuntimeOptions {
+            data_dir: Some(data_dir().join("plugin_data").join(&plugin_id)),
+            ..RuntimeOptions::default()
+        };
+        let title = track.title.clone();
+        let artist = track.display_artist().to_string();
+        let album = track.display_album().to_string();
+        let duration_ms = track.duration_ms;
+        let track_id = track.id.clone();
+        let generation = self.lyric_lookup_generation;
+        let tx = self.lyric_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-lyrics".into())
+            .spawn(move || {
+                let outcome = lookup_online_lyric_worker(
+                    &source,
+                    options,
+                    &provider,
+                    &plugin_name,
+                    &title,
+                    &artist,
+                    &album,
+                    duration_ms,
+                );
+                let _ = tx.send(LyricLookupResult {
+                    track_id,
+                    generation,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.state.lyric_note = "本地文件中没有逐行歌词，正在查找在线歌词…".into();
+            }
+            Err(error) => {
+                self.state.lyric_note =
+                    format!("本地文件中没有逐行歌词，在线歌词查找未能启动：{error}");
+            }
+        }
+        true
     }
 
     fn publish_progress(&mut self) -> u64 {
@@ -1549,6 +2413,7 @@ impl Backend {
     // -----------------------------------------------------------------------
 
     fn clear_online_results(&mut self) {
+        self.online_search_generation = self.online_search_generation.wrapping_add(1);
         self.online_songs.clear();
         self.state.online_tracks.clear();
         self.state.has_online_tracks = false;
@@ -1572,8 +2437,31 @@ impl Backend {
     }
 
     fn clear_online_account(&mut self) {
+        self.online_session_generation = self.online_session_generation.wrapping_add(1);
         self.state.online_logged_in = false;
         self.state.online_account.clear();
+    }
+
+    fn gateway_at(&self, index: usize) -> Option<OnlineGateway> {
+        let runtime = self.plugin_runtimes.get(index)?;
+        let manifest = runtime.manifest();
+        Some(OnlineGateway {
+            plugin_id: manifest.id.clone(),
+            provider: manifest.provider.clone().unwrap_or_default(),
+            plugin_name: manifest.name.clone(),
+            source: runtime.source(),
+            options: RuntimeOptions {
+                data_dir: Some(data_dir().join("plugin_data").join(&manifest.id)),
+                ..RuntimeOptions::default()
+            },
+        })
+    }
+
+    fn search_gateways(&self) -> Vec<OnlineGateway> {
+        self.searchable_gateway_indexes()
+            .into_iter()
+            .filter_map(|index| self.gateway_at(index))
+            .collect()
     }
 
     fn netease_runtime_index(&self) -> Option<usize> {
@@ -1596,21 +2484,38 @@ impl Backend {
         fallback
     }
 
-    fn online_error_text(value: &serde_json::Value) -> String {
-        let Some(error) = value.get("error") else {
-            return "请求失败".into();
-        };
-        let code = error.get("code").and_then(serde_json::Value::as_i64);
-        let http = error.get("httpStatus").and_then(serde_json::Value::as_i64);
-        if matches!(code, Some(40 | 41 | 44 | 401)) || http == Some(401) {
-            "需要登录，或登录状态已失效".into()
-        } else if http == Some(429) || code == Some(429) {
-            "请求过于频繁，请稍后再试".into()
-        } else if code == Some(70) {
-            "当前歌曲或音质不可用".into()
+    fn refresh_online_provider_name(&mut self) {
+        let index = self
+            .netease_runtime_index()
+            .or_else(|| self.searchable_gateway_indexes().into_iter().next());
+        let name = index
+            .map(|index| {
+                let manifest = self.plugin_runtimes[index].manifest();
+                self.plugin_provider_info
+                    .get(&manifest.id)
+                    .map(|info| info.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| manifest.name.clone())
+            })
+            .unwrap_or_default();
+        self.state.online_provider = name;
+    }
+
+    fn online_source_name(song: &OnlineSong) -> String {
+        let name = song.source_name.trim();
+        if name.is_empty() {
+            song.provider.clone()
         } else {
-            "上游请求失败".into()
+            name.to_string()
         }
+    }
+
+    fn online_quality_label_for(&self, plugin_id: &str, key: &str) -> String {
+        self.plugin_provider_info
+            .get(plugin_id)
+            .and_then(|info| info.quality_labels.get(key))
+            .cloned()
+            .unwrap_or_else(|| online_quality_label(key).to_string())
     }
 
     fn refresh_online_session(&mut self) -> Result<(), CommandError> {
@@ -1623,37 +2528,36 @@ impl Backend {
             self.clear_online_account();
             return Ok(());
         };
-        match self.plugin_runtimes[index].call("session", serde_json::json!({})) {
-            Ok(serde_json::Value::Object(account)) => {
-                let name = account
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| account.get("id").and_then(serde_json::Value::as_str))
-                    .unwrap_or("网易云音乐账号");
-                self.state.online_account = name.to_string();
-                self.state.online_logged_in = true;
-                Ok(())
-            }
-            Ok(serde_json::Value::Null) => {
-                self.clear_online_account();
-                Ok(())
-            }
-            Ok(value) if value.get("error").is_some() => {
-                self.clear_online_account();
-                Err(CommandError::new(
-                    "online_session_failed",
-                    Self::online_error_text(&value),
-                ))
-            }
-            Ok(_) => {
-                self.clear_online_account();
-                Ok(())
-            }
-            Err(error) => Err(CommandError::new(
+        let Some(gateway) = self.gateway_at(index) else {
+            self.clear_online_account();
+            return Ok(());
+        };
+        self.online_session_generation = self.online_session_generation.wrapping_add(1);
+        let generation = self.online_session_generation;
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let OnlineGateway {
+            source, options, ..
+        } = gateway;
+        let spawned = thread::Builder::new()
+            .name("lilt-online-session".into())
+            .spawn(move || {
+                let outcome = online_session_worker(&source, options);
+                let _ = tx.send(OnlineTaskResult::Session {
+                    generation,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(error) = spawned {
+            return Err(CommandError::new(
                 "online_session_failed",
-                error.to_string(),
-            )),
+                format!("无法启动后台任务：{error}"),
+            ));
         }
+        Ok(())
     }
 
     fn online_login(&mut self, cookie: String) -> Result<(), CommandError> {
@@ -1661,28 +2565,51 @@ impl Backend {
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
-                "先在设置中启用 Lua 插件并安装网易云插件",
+                "先在设置中启用 Lua 插件并安装在线音乐插件",
             ));
         }
         if cookie.trim().is_empty() {
-            return Err(CommandError::new("empty_cookie", "请先粘贴网易云 Cookie"));
+            return Err(CommandError::new("empty_cookie", "请先粘贴 Cookie"));
         }
         let Some(index) = self.netease_runtime_index() else {
             return Err(CommandError::new(
                 "plugin_missing",
-                "未找到可用的网易云 Lua 插件",
+                "未找到可用的在线音乐 Lua 插件",
             ));
         };
-        let result = self.plugin_runtimes[index]
-            .call("loginCookie", serde_json::json!({ "cookie": cookie }))
-            .map_err(|error| CommandError::new("online_login_failed", error.to_string()))?;
-        if result.get("error").is_some() {
+        let Some(gateway) = self.gateway_at(index) else {
+            return Err(CommandError::new(
+                "plugin_missing",
+                "未找到可用的在线音乐 Lua 插件",
+            ));
+        };
+        self.online_session_generation = self.online_session_generation.wrapping_add(1);
+        let generation = self.online_session_generation;
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let OnlineGateway {
+            source, options, ..
+        } = gateway;
+        let spawned = thread::Builder::new()
+            .name("lilt-online-login".into())
+            .spawn(move || {
+                let outcome = online_login_worker(&source, options, &cookie);
+                let _ = tx.send(OnlineTaskResult::Login {
+                    generation,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(error) = spawned {
             return Err(CommandError::new(
                 "online_login_failed",
-                Self::online_error_text(&result),
+                format!("无法启动后台任务：{error}"),
             ));
         }
-        self.refresh_online_session()
+        self.state.feedback = "正在登录在线音乐账号…".into();
+        Ok(())
     }
 
     fn online_logout(&mut self) -> Result<(), CommandError> {
@@ -1691,16 +2618,39 @@ impl Backend {
             self.clear_online_account();
             return Ok(());
         }
-        if let Some(index) = self.netease_runtime_index() {
-            let result = self.plugin_runtimes[index].call("logout", serde_json::json!({}));
-            // Clear the visible account even if the upstream logout call fails:
-            // the plugin clears its own local cookie first in its logout path.
-            if let Err(error) = result {
-                self.clear_online_account();
-                return Err(CommandError::new("online_logout_failed", error.to_string()));
-            }
-        }
+        let gateway = self
+            .netease_runtime_index()
+            .and_then(|index| self.gateway_at(index));
+        // Clear the visible account immediately even if the upstream logout
+        // call fails: the plugin clears its own local cookie in that path too.
         self.clear_online_account();
+        let Some(gateway) = gateway else {
+            return Ok(());
+        };
+        let generation = self.online_session_generation;
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let OnlineGateway {
+            source, options, ..
+        } = gateway;
+        let spawned = thread::Builder::new()
+            .name("lilt-online-logout".into())
+            .spawn(move || {
+                let outcome = online_logout_worker(&source, options);
+                let _ = tx.send(OnlineTaskResult::Logout {
+                    generation,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(error) = spawned {
+            return Err(CommandError::new(
+                "online_logout_failed",
+                format!("无法启动后台任务：{error}"),
+            ));
+        }
         Ok(())
     }
 
@@ -1719,84 +2669,42 @@ impl Backend {
         }
     }
 
-    /// Search every enabled gateway that declares the search capability.
-    /// Results from all providers are aggregated; only normalized metadata
-    /// enters the Snapshot. URLs, headers and cookies never do.
-    fn search_online_providers(&mut self, keyword: &str) -> usize {
-        let mut songs: Vec<OnlineSong> = Vec::new();
-        let mut problems: Vec<String> = Vec::new();
-        let mut providers = 0usize;
-        let indexes = self.searchable_gateway_indexes();
-        for index in indexes {
-            let (plugin_id, provider, plugin_name, result) = {
-                let runtime = &mut self.plugin_runtimes[index];
-                let manifest = runtime.manifest();
-                let Some(provider) = manifest.provider.clone() else {
-                    continue;
-                };
-                let plugin_id = manifest.id.clone();
-                let plugin_name = manifest.name.clone();
-                let result = runtime.search(&provider, keyword, 20, 0);
-                (plugin_id, provider, plugin_name, result)
-            };
-            providers += 1;
-            match result {
-                Ok(value) if value.get("error").is_none() => {
-                    if let Some(items) = value.get("songs").and_then(serde_json::Value::as_array) {
-                        for item in items {
-                            let Some(remote_id) =
-                                item.get("id").and_then(serde_json::Value::as_str)
-                            else {
-                                continue;
-                            };
-                            if remote_id.trim().is_empty() {
-                                continue;
-                            }
-                            let title = item
-                                .get("title")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("未知歌曲")
-                                .to_string();
-                            let artist = Self::artist_names(&item["artists"]);
-                            let album = item
-                                .get("albumName")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("未知专辑")
-                                .to_string();
-                            let duration_ms = item
-                                .get("durationMs")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0);
-                            let cover_url = item
-                                .get("coverUrl")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string);
-                            songs.push(OnlineSong {
-                                id: format!("{plugin_id}:song:{remote_id}"),
-                                remote_id: remote_id.to_string(),
-                                plugin_id: plugin_id.clone(),
-                                provider: provider.clone(),
-                                source_name: plugin_name.clone(),
-                                title,
-                                artist,
-                                album,
-                                duration_ms,
-                                cover_url,
-                            });
-                        }
-                    }
-                }
-                Ok(value) => {
-                    problems.push(format!(
-                        "{plugin_name}：{}",
-                        Self::online_error_text(&value)
-                    ));
-                }
-                Err(error) => problems.push(format!("{plugin_name}：{error}")),
-            }
+    /// Start a background search across every enabled gateway that declares
+    /// the search capability. Only normalized metadata enters the Snapshot;
+    /// URLs, headers and cookies never do.
+    fn start_online_search(&mut self, keyword: &str) {
+        self.clear_online_results();
+        let gateways = self.search_gateways();
+        if gateways.is_empty() {
+            self.state.online_status = "未找到可用的在线搜索插件。".into();
+            return;
         }
-        let count = songs.len();
-        let rows: Vec<OnlineTrackRow> = songs
+        let generation = self.online_search_generation;
+        let keyword = keyword.to_string();
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        self.state.online_status = "正在搜索在线来源…".into();
+        let spawned = thread::Builder::new()
+            .name("lilt-online-search".into())
+            .spawn(move || {
+                let outcome = Ok(run_online_search_worker(gateways, keyword));
+                let _ = tx.send(OnlineTaskResult::Search {
+                    generation,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(error) = spawned {
+            self.state.online_status = format!("在线搜索未能启动：{error}");
+        }
+    }
+
+    fn apply_online_search(&mut self, outcome: OnlineSearchOutcome) {
+        let count = outcome.songs.len();
+        let rows: Vec<OnlineTrackRow> = outcome
+            .songs
             .iter()
             .enumerate()
             .map(|(index, song)| OnlineTrackRow {
@@ -1811,23 +2719,206 @@ impl Backend {
             .collect();
         self.state.has_online_tracks = count > 0;
         self.state.online_tracks = rows;
-        self.online_songs = songs;
-        self.online_query = keyword.to_string();
-        self.state.online_status = if providers == 0 {
+        self.online_songs = outcome.songs;
+        self.online_query = outcome.keyword;
+        self.state.online_status = if outcome.providers == 0 {
             "未找到可用的在线搜索插件。".into()
-        } else if count == 0 && !problems.is_empty() {
-            format!("在线搜索失败：{}", problems.join("；"))
-        } else if !problems.is_empty() {
+        } else if count == 0 && !outcome.problems.is_empty() {
+            format!("在线搜索失败：{}", outcome.problems.join("；"))
+        } else if !outcome.problems.is_empty() {
             format!(
                 "在线返回 {count} 首；部分来源不可用：{}",
-                problems.join("；")
+                outcome.problems.join("；")
             )
         } else if count == 0 {
-            format!("{providers} 个在线来源没有返回结果。")
+            format!("{} 个在线来源没有返回结果。", outcome.providers)
         } else {
-            format!("{providers} 个在线来源返回 {count} 首 · 点击播放（在线缓存）")
+            format!(
+                "{} 个在线来源返回 {count} 首 · 点击播放（在线缓存）",
+                outcome.providers
+            )
         };
-        count
+    }
+
+    fn handle_online_task(&mut self, result: OnlineTaskResult) {
+        match result {
+            OnlineTaskResult::Search {
+                generation,
+                outcome,
+            } => {
+                if generation != self.online_search_generation || !self.lua_enabled {
+                    return;
+                }
+                match outcome {
+                    Ok(outcome) => self.apply_online_search(outcome),
+                    Err(message) => {
+                        self.state.online_status = format!("在线搜索失败：{message}");
+                    }
+                }
+            }
+            OnlineTaskResult::PlayAudio {
+                generation,
+                outcome,
+            } => {
+                if generation != self.online_play_generation || !self.lua_enabled {
+                    return;
+                }
+                match outcome {
+                    Ok(audio) => self.apply_online_audio(audio),
+                    Err(failure) => {
+                        let message =
+                            format!("{} · 播放失败：{}", failure.source_name, failure.message);
+                        self.state.online_status = message.clone();
+                        self.state.feedback = message;
+                    }
+                }
+            }
+            OnlineTaskResult::PlayMedia {
+                generation,
+                outcome,
+            } => {
+                if generation != self.online_play_generation || !self.lua_enabled {
+                    return;
+                }
+                self.apply_online_media(outcome);
+            }
+            OnlineTaskResult::Session {
+                generation,
+                outcome,
+            } => {
+                if generation != self.online_session_generation || !self.lua_enabled {
+                    return;
+                }
+                match outcome {
+                    Ok(Some(name)) => {
+                        self.state.online_account = name;
+                        self.state.online_logged_in = true;
+                    }
+                    Ok(None) => self.clear_online_account(),
+                    Err(message) => {
+                        self.clear_online_account();
+                        self.state.feedback = format!("会话查询失败：{message}");
+                    }
+                }
+            }
+            OnlineTaskResult::Login {
+                generation,
+                outcome,
+            } => {
+                if generation != self.online_session_generation || !self.lua_enabled {
+                    return;
+                }
+                match outcome {
+                    Ok(Some(name)) => {
+                        self.state.online_account = name;
+                        self.state.online_logged_in = true;
+                        self.state.feedback = "已登录在线音乐账号".into();
+                    }
+                    Ok(None) => self.clear_online_account(),
+                    Err(message) => {
+                        self.state.feedback = format!("登录失败：{message}");
+                    }
+                }
+            }
+            OnlineTaskResult::Logout {
+                generation,
+                outcome,
+            } => {
+                if generation != self.online_session_generation {
+                    return;
+                }
+                if let Err(message) = outcome {
+                    self.state.feedback = format!("退出登录失败：{message}");
+                }
+            }
+        }
+    }
+
+    fn apply_online_audio(&mut self, audio: OnlinePlayAudio) {
+        let quality_label =
+            self.online_quality_label_for(&audio.song.plugin_id, &audio.actual_quality);
+        let source_name = audio.source_name;
+        let meta = format!("{source_name} · 在线播放 · {quality_label} 本地缓存");
+        let existing = self.online_track_cache.get(&audio.song.id).cloned();
+        let info = OnlineTrackInfo {
+            meta: meta.clone(),
+            cover_path: existing.as_ref().and_then(|info| info.cover_path.clone()),
+            lyric: existing.as_ref().and_then(|info| info.lyric.clone()),
+            lyric_note: "正在获取在线歌词…".into(),
+        };
+        let track_id = audio.song.id.clone();
+        self.online_track_cache.insert(track_id.clone(), info);
+        let track = Track {
+            id: track_id,
+            title: audio.song.title.clone(),
+            artist: audio.song.artist.clone(),
+            album: audio.song.album.clone(),
+            duration_ms: audio.song.duration_ms,
+            origin: TrackOrigin::Local { path: audio.path },
+        };
+        self.queue.replace(vec![track], 0);
+        match self.load_track(true, false) {
+            Ok(()) => {
+                self.state.online_status = format!(
+                    "正在播放{source_name} · {} — {} · {quality_label} 缓存",
+                    audio.song.title, audio.song.artist
+                );
+                self.rebuild_view();
+            }
+            Err(error) => {
+                let message = format!("{source_name} · 播放失败：{}", error.message);
+                self.state.online_status = message.clone();
+                self.state.feedback = message;
+            }
+        }
+    }
+
+    fn apply_online_media(&mut self, outcome: OnlineMediaOutcome) {
+        let OnlineMediaOutcome {
+            track_id,
+            cover_path,
+            lyric,
+        } = outcome;
+        let cover_path = cover_path.map(PathBuf::from);
+        if let Some(info) = self.online_track_cache.get_mut(&track_id) {
+            if let Some(path) = &cover_path {
+                info.cover_path = Some(path.clone());
+            }
+            match &lyric {
+                Ok(lyric) => {
+                    info.lyric = Some(lyric.clone());
+                    info.lyric_note = lyric.note.clone();
+                }
+                Err(message) => {
+                    if info.lyric.is_none() {
+                        info.lyric_note = message.clone();
+                    }
+                }
+            }
+        }
+        if !self.state.has_current || self.state.current_id != track_id {
+            return;
+        }
+        if let Some(path) = &cover_path {
+            if path.is_file() {
+                self.state.has_cover = true;
+                self.state.cover = MediaSource::file(path);
+                self.set_palette_for_cover(Some(path));
+            }
+        }
+        match lyric {
+            Ok(lyric) => {
+                if !self.state.has_lyrics {
+                    self.apply_online_lyric(lyric);
+                    self.sync_lyrics(self.base_position_ms);
+                }
+            }
+            Err(message) => {
+                if !self.state.has_lyrics {
+                    self.state.lyric_note = message;
+                }
+            }
+        }
     }
 
     fn search_online(&mut self, query: String) -> Result<(), CommandError> {
@@ -1854,95 +2945,38 @@ impl Backend {
             .unwrap_or_default()
     }
 
-    fn load_online_cover(&mut self, song: &OnlineSong) {
-        let Some(url) = song.cover_url.as_deref() else {
-            self.set_palette_for_cover(None);
-            return;
-        };
-        let Some(index) = self
-            .plugin_runtimes
-            .iter()
-            .position(|runtime| runtime.manifest().id == song.plugin_id)
-        else {
-            self.set_palette_for_cover(None);
-            return;
-        };
-        let result =
-            self.plugin_runtimes[index].download_media(url, BTreeMap::new(), 4 * 1024 * 1024);
-        let Ok(bytes) = result else {
-            self.set_palette_for_cover(None);
-            return;
-        };
-        if bytes.is_empty() {
-            self.set_palette_for_cover(None);
-            return;
-        }
-        let cover_dir = data_dir().join("covers");
-        if fs::create_dir_all(&cover_dir).is_err() {
-            self.set_palette_for_cover(None);
-            return;
-        }
-        let safe_id: String = song
-            .remote_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let path = cover_dir.join(format!("online_{safe_id}.jpg"));
-        if fs::write(&path, bytes).is_err() {
-            self.set_palette_for_cover(None);
-            return;
-        }
-        self.state.has_cover = true;
-        self.state.cover = MediaSource::file(&path);
-        self.set_palette_for_cover(Some(&path));
+    fn provider_display_name(&self, plugin_id: &str) -> String {
+        self.plugin_provider_info
+            .get(plugin_id)
+            .map(|info| info.name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.plugin_runtimes
+                    .iter()
+                    .find(|runtime| runtime.manifest().id == plugin_id)
+                    .map(|runtime| runtime.manifest().name.clone())
+            })
+            .unwrap_or_else(|| plugin_id.to_string())
     }
 
-    fn load_online_lyrics(&mut self, song: &OnlineSong) {
-        let Some(index) = self
-            .plugin_runtimes
-            .iter()
-            .position(|runtime| runtime.manifest().id == song.plugin_id)
-        else {
-            return;
-        };
-        let result = self.plugin_runtimes[index].lyrics(&song.provider, &song.remote_id);
-        let Ok(serde_json::Value::Array(candidates)) = result else {
-            return;
-        };
-        let lrc = candidates
-            .iter()
-            .find_map(|candidate| candidate.get("lrc").and_then(serde_json::Value::as_str))
-            .unwrap_or("");
-        let lines = parse_lrc(lrc);
-        if lines.is_empty() {
-            self.state.lyric_note = "网易云音乐没有返回逐行歌词。".into();
-            return;
-        }
-        self.current_lyrics = lines;
-        self.lyric_cursor = -2;
-        self.state.has_lyrics = true;
-        self.state.lyric_source = "网易云音乐 · 在线来源".into();
-        self.state.lyric_note = "歌词由已启用的网易云插件提供。".into();
-        self.sync_lyrics(self.base_position_ms);
-    }
-
-    /// Resolve a NetEase result into a local cache file and play it through the
-    /// existing audio worker. Only the cached file path is used for playback;
-    /// signed stream URLs and headers stay transient.
+    /// Resolve an online result in the background. The worker downloads the
+    /// stream into the local cache, then reports audio readiness and later the
+    /// cover/lyrics; both results are applied in `wake`.
     fn play_online_track(&mut self, id: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
-                "先在设置中启用 Lua 插件并安装网易云插件，再播放在线歌曲",
+                "先在设置中启用 Lua 插件并安装在线音乐插件，再播放在线歌曲",
             ));
         }
         let Some(song) = self.online_songs.iter().find(|song| song.id == id).cloned() else {
             return Err(CommandError::new(
                 "no_online_track",
-                "这首歌已不在网易云结果中，请重新搜索",
+                "这首歌已不在在线结果中，请重新搜索",
             ));
         };
+        let source_name = Self::online_source_name(&song);
         let Some(index) = self
             .plugin_runtimes
             .iter()
@@ -1950,94 +2984,61 @@ impl Backend {
         else {
             return Err(CommandError::new(
                 "plugin_missing",
-                "未找到可用的网易云 Lua 插件",
+                format!("未找到可用的{source_name} Lua 插件"),
             ));
         };
-        let requested_quality = online_quality_key(&self.state.online_quality);
-        let stream = self.plugin_runtimes[index]
-            .stream(&song.provider, &song.remote_id, requested_quality)
-            .map_err(|error| CommandError::new("online_stream_failed", error.to_string()))?;
-        if stream.get("error").is_some() {
-            let reason = Self::online_error_text(&stream);
-            self.state.online_status = format!("网易云音乐 · 播放失败：{reason}");
-            return Err(CommandError::new("online_stream_failed", reason));
-        }
-        let Some(url) = stream.get("url").and_then(serde_json::Value::as_str) else {
+        let Some(gateway) = self.gateway_at(index) else {
             return Err(CommandError::new(
-                "online_stream_failed",
-                "网易云插件没有返回播放地址",
+                "plugin_missing",
+                format!("未找到可用的{source_name} Lua 插件"),
             ));
         };
-        let actual_quality = stream
-            .get("quality")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(requested_quality);
-        let quality_label = online_quality_label(actual_quality);
-        let suffix = stream
-            .get("suffix")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("mp3");
-        let suffix: String = suffix
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(8)
-            .collect();
-        let suffix = if suffix.is_empty() {
-            "mp3".into()
-        } else {
-            suffix
-        };
-        let headers = Self::online_media_headers(&stream);
-        let bytes = self.plugin_runtimes[index]
-            .download_media(url, headers, 48 * 1024 * 1024)
-            .map_err(|error| {
-                CommandError::new("online_download_failed", format!("音频下载失败：{error}"))
-            })?;
-        let safe_id: String = song
-            .remote_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let stream_dir = data_dir().join("streams").join("netease");
-        fs::create_dir_all(&stream_dir).map_err(|error| {
-            CommandError::new(
-                "online_cache_failed",
-                format!("无法创建音频缓存目录：{error}"),
-            )
-        })?;
-        let path = stream_dir.join(format!("{safe_id}.{suffix}"));
-        fs::write(&path, &bytes).map_err(|error| {
-            CommandError::new("online_cache_failed", format!("无法写入音频缓存：{error}"))
-        })?;
-        let track = Track {
-            id: song.id.clone(),
-            title: song.title.clone(),
-            artist: song.artist.clone(),
-            album: song.album.clone(),
-            duration_ms: song.duration_ms,
-            origin: TrackOrigin::Local {
-                path: path.display().to_string(),
-            },
-        };
-        self.queue.replace(vec![track], 0);
-        self.load_current()?;
-        self.state.current_meta = format!("网易云音乐 · 在线播放 · {quality_label} 本地缓存");
-        self.load_online_cover(&song);
-        self.load_online_lyrics(&song);
-        self.sync_lyrics(self.base_position_ms);
+        let quality_key = online_quality_key(&self.state.online_quality).to_string();
+        let lyric_name = self.provider_display_name(&song.plugin_id);
+        self.online_play_generation = self.online_play_generation.wrapping_add(1);
+        let generation = self.online_play_generation;
         self.state.online_status = format!(
-            "正在播放网易云音乐 · {} — {} · {quality_label} 缓存",
+            "{source_name} · 正在加载 {} — {} …",
             song.title, song.artist
         );
-        self.rebuild_view();
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let OnlineGateway {
+            source, options, ..
+        } = gateway;
+        let spawned = thread::Builder::new()
+            .name("lilt-online-play".into())
+            .spawn(move || {
+                run_online_play_worker(
+                    generation,
+                    song,
+                    source,
+                    options,
+                    quality_key,
+                    source_name,
+                    lyric_name,
+                    tx,
+                    wake,
+                );
+            });
+        if let Err(error) = spawned {
+            self.state.online_status = format!("在线播放未能启动：{error}");
+            return Err(CommandError::new(
+                "online_stream_failed",
+                format!("无法启动后台任务：{error}"),
+            ));
+        }
         Ok(())
     }
 
     fn scan_plugins(&mut self) {
+        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+        self.online_play_generation = self.online_play_generation.wrapping_add(1);
         let dir = plugins_dir();
         let _ = fs::create_dir_all(&dir);
         self.state.plugin_dir = dir.display().to_string();
         self.plugin_runtimes.clear();
+        self.plugin_provider_info.clear();
         self.clear_online_results();
         self.clear_online_account();
         let mut pending_consent: Option<(String, String, String, String, bool)> = None;
@@ -2147,6 +3148,11 @@ impl Backend {
                             pending_consent =
                                 Some((id.clone(), name.clone(), meta.clone(), hosts, storage));
                         }
+                        if let Some(info) =
+                            parse_provider_describe(&value, runtime.manifest().provider.as_deref())
+                        {
+                            self.plugin_provider_info.insert(id.clone(), info);
+                        }
                         rows.push(PluginRow {
                             id,
                             name,
@@ -2212,6 +3218,7 @@ impl Backend {
             self.state.plugin_consent_allow = true;
         }
         self.plugin_network_info = network_info;
+        self.refresh_online_provider_name();
         let count = rows.len();
         self.state.plugin_count = format!("{count} 个插件已安装");
         let loaded = rows.iter().filter(|row| row.ok && row.enabled).count();
@@ -2232,6 +3239,657 @@ impl Backend {
                 "发现 {count} 个插件，其中 {failures} 个未通过校验 · {loaded} 个已启用 · {disabled} 个已禁用"
             )
         };
+    }
+
+    fn refresh_store_rows(&mut self) {
+        let installed = installed_plugins_on_disk();
+        let rows: Vec<StorePluginRow> = self
+            .store_entries
+            .iter()
+            .map(|entry| {
+                let installed_version = installed.get(&entry.id);
+                let status = match installed_version {
+                    Some(version) if version == &entry.version => "已安装".to_string(),
+                    Some(version) => format!("已安装 v{version}，可更新到 v{}", entry.version),
+                    None => "未安装".to_string(),
+                };
+                StorePluginRow {
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    description: entry.description.clone(),
+                    permissions: entry.permissions.clone(),
+                    status,
+                    installed: installed_version.is_some(),
+                }
+            })
+            .collect();
+        self.state.has_plugin_store = !rows.is_empty();
+        self.state.plugin_store = rows;
+    }
+
+    fn drain_plugin_logs(&mut self) {
+        let mut blocks = Vec::new();
+        for runtime in &mut self.plugin_runtimes {
+            let plugin_id = runtime.manifest().id.clone();
+            let logs = runtime.take_logs();
+            if !logs.is_empty() {
+                blocks.push(format_plugin_logs(&plugin_id, logs));
+            }
+        }
+        for block in blocks {
+            append_console_logs(&mut self.state.lua_console_logs, &block);
+        }
+    }
+}
+
+fn gateway_error_text(value: &serde_json::Value) -> String {
+    let Some(error) = value.get("error") else {
+        return "请求失败".into();
+    };
+    let code = error.get("code").and_then(serde_json::Value::as_i64);
+    let http = error.get("httpStatus").and_then(serde_json::Value::as_i64);
+    if matches!(code, Some(40 | 41 | 44 | 401)) || http == Some(401) {
+        "需要登录，或登录状态已失效".into()
+    } else if http == Some(429) || code == Some(429) {
+        "请求过于频繁，请稍后再试".into()
+    } else if code == Some(70) {
+        "当前歌曲或音质不可用".into()
+    } else {
+        "上游请求失败".into()
+    }
+}
+
+fn lyrics_lrc_text(value: &serde_json::Value) -> String {
+    if let Some(lrc) = value.get("lrc").and_then(serde_json::Value::as_str) {
+        return lrc.to_string();
+    }
+    value
+        .as_array()
+        .and_then(|items| {
+            items.iter().find_map(|item| {
+                item.get("lrc")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+            })
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+fn lyric_search_query(title: &str, artist: &str) -> String {
+    let title = title.trim();
+    let artist = artist.trim();
+    let artist = if artist.is_empty() || artist == "未知艺术家" || artist == "未知专辑" {
+        ""
+    } else {
+        artist
+    };
+    match (title.is_empty(), artist.is_empty()) {
+        (false, false) => format!("{title} {artist}"),
+        (false, true) => title.to_string(),
+        (true, false) => artist.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+fn normalize_lyric_match(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Best search hit for an online lyric lookup: titles must match (exactly or
+/// by containment); artist, album and duration add confidence.
+fn pick_online_song(
+    songs: &[serde_json::Value],
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+) -> Option<String> {
+    let title_key = normalize_lyric_match(title);
+    if title_key.is_empty() {
+        return None;
+    }
+    let artist_key = if artist.trim() == "未知艺术家" {
+        String::new()
+    } else {
+        normalize_lyric_match(artist)
+    };
+    let album_key = if album.trim() == "未知专辑" {
+        String::new()
+    } else {
+        normalize_lyric_match(album)
+    };
+    let mut best: Option<(i32, String)> = None;
+    for song in songs {
+        let Some(id) = song
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let candidate_title = song
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(normalize_lyric_match)
+            .unwrap_or_default();
+        if candidate_title.is_empty() {
+            continue;
+        }
+        let mut score = 0;
+        if candidate_title == title_key {
+            score += 10;
+        } else if candidate_title.contains(&title_key) || title_key.contains(&candidate_title) {
+            score += 5;
+        } else {
+            continue;
+        }
+        let candidate_artist = song
+            .get("artists")
+            .and_then(serde_json::Value::as_array)
+            .map(|artists| {
+                artists
+                    .iter()
+                    .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .map(|names| normalize_lyric_match(&names))
+            .unwrap_or_default();
+        if !artist_key.is_empty()
+            && !candidate_artist.is_empty()
+            && (candidate_artist.contains(&artist_key) || artist_key.contains(&candidate_artist))
+        {
+            score += 4;
+        }
+        let candidate_album = song
+            .get("albumName")
+            .and_then(serde_json::Value::as_str)
+            .map(normalize_lyric_match)
+            .unwrap_or_default();
+        if !album_key.is_empty() && candidate_album == album_key {
+            score += 2;
+        }
+        let candidate_duration = song
+            .get("durationMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if duration_ms > 0
+            && candidate_duration > 0
+            && duration_ms.abs_diff(candidate_duration) <= 3_000
+        {
+            score += 2;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, id.to_string()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn search_lyric_song(
+    runtime: &mut PluginRuntime,
+    provider: &str,
+    query: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+) -> Result<Option<String>, String> {
+    let value = runtime
+        .search(provider, query, 10, 0)
+        .map_err(|error| format!("在线搜索失败：{}", network_error_text(&error.to_string())))?;
+    if value.get("error").is_some() {
+        return Err(format!("在线搜索失败：{}", gateway_error_text(&value)));
+    }
+    let Some(songs) = value.get("songs").and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    Ok(pick_online_song(songs, title, artist, album, duration_ms))
+}
+
+/// Worker-side lyric lookup: rebuilds an isolated runtime from the package
+/// (same effective network allow-list and isolated storage), searches the
+/// gateway for the local track, then asks `lyrics` for the best hit.
+fn lookup_online_lyric_worker(
+    source: &PluginSource,
+    options: RuntimeOptions,
+    provider: &str,
+    plugin_name: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+) -> Result<OnlineLyric, String> {
+    let mut runtime = PluginRuntime::with_options(source, options)
+        .map_err(|error| format!("无法加载在线歌词插件：{error}"))?;
+    let title = title.trim();
+    let combined = lyric_search_query(title, artist);
+    if combined.is_empty() {
+        return Err("歌曲缺少可用于在线搜索的歌名。".into());
+    }
+    let mut remote_id = search_lyric_song(
+        &mut runtime,
+        provider,
+        &combined,
+        title,
+        artist,
+        album,
+        duration_ms,
+    )?;
+    if remote_id.is_none() && combined != title && !title.is_empty() {
+        remote_id = search_lyric_song(
+            &mut runtime,
+            provider,
+            title,
+            title,
+            artist,
+            album,
+            duration_ms,
+        )?;
+    }
+    let Some(remote_id) = remote_id else {
+        return Err("没有找到匹配的在线歌词。".into());
+    };
+    let lyrics = runtime.lyrics(provider, &remote_id).map_err(|error| {
+        format!(
+            "在线歌词请求失败：{}",
+            network_error_text(&error.to_string())
+        )
+    })?;
+    if lyrics.get("error").is_some() {
+        let code = lyrics
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_i64);
+        if code == Some(70) {
+            return Err("在线来源没有提供逐行歌词。".into());
+        }
+        return Err(format!("在线歌词请求失败：{}", gateway_error_text(&lyrics)));
+    }
+    let lines = parse_online_lyrics(&lyrics_lrc_text(&lyrics));
+    if lines.is_empty() {
+        return Err("在线来源没有提供逐行歌词。".into());
+    }
+    Ok(OnlineLyric {
+        lines,
+        source: format!("在线来源 · {plugin_name}"),
+        note: format!("歌词由已启用的插件 {plugin_name} 在线提供。"),
+    })
+}
+
+fn online_song_from_item(
+    item: &serde_json::Value,
+    plugin_id: &str,
+    provider: &str,
+    plugin_name: &str,
+) -> Option<OnlineSong> {
+    let remote_id = item.get("id").and_then(serde_json::Value::as_str)?;
+    if remote_id.trim().is_empty() {
+        return None;
+    }
+    let title = item
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("未知歌曲")
+        .to_string();
+    let artist = Backend::artist_names(&item["artists"]);
+    let album = item
+        .get("albumName")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("未知专辑")
+        .to_string();
+    let duration_ms = item
+        .get("durationMs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cover_url = item
+        .get("coverUrl")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    Some(OnlineSong {
+        id: format!("{plugin_id}:song:{remote_id}"),
+        remote_id: remote_id.to_string(),
+        plugin_id: plugin_id.to_string(),
+        provider: provider.to_string(),
+        source_name: plugin_name.to_string(),
+        title,
+        artist,
+        album,
+        duration_ms,
+        cover_url,
+    })
+}
+
+fn online_parse_account(value: &serde_json::Value) -> Option<String> {
+    let serde_json::Value::Object(account) = value else {
+        return None;
+    };
+    account
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| account.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+}
+
+fn run_online_search_worker(gateways: Vec<OnlineGateway>, keyword: String) -> OnlineSearchOutcome {
+    let mut songs = Vec::new();
+    let mut problems = Vec::new();
+    let mut providers = 0usize;
+    for gateway in gateways {
+        providers += 1;
+        let mut runtime = match PluginRuntime::with_options(&gateway.source, gateway.options) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                problems.push(format!("{}：{error}", gateway.plugin_name));
+                continue;
+            }
+        };
+        match runtime.search(&gateway.provider, &keyword, 20, 0) {
+            Ok(value) if value.get("error").is_none() => {
+                if let Some(items) = value.get("songs").and_then(serde_json::Value::as_array) {
+                    for item in items {
+                        if let Some(song) = online_song_from_item(
+                            item,
+                            &gateway.plugin_id,
+                            &gateway.provider,
+                            &gateway.plugin_name,
+                        ) {
+                            songs.push(song);
+                        }
+                    }
+                }
+            }
+            Ok(value) => problems.push(format!(
+                "{}：{}",
+                gateway.plugin_name,
+                gateway_error_text(&value)
+            )),
+            Err(error) => problems.push(format!("{}：{error}", gateway.plugin_name)),
+        }
+    }
+    OnlineSearchOutcome {
+        keyword,
+        songs,
+        providers,
+        problems,
+    }
+}
+
+fn online_session_worker(
+    source: &PluginSource,
+    options: RuntimeOptions,
+) -> Result<Option<String>, String> {
+    let mut runtime = PluginRuntime::with_options(source, options)
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    match runtime.call("session", serde_json::json!({})) {
+        Ok(value) if value.get("error").is_some() => Err(gateway_error_text(&value)),
+        Ok(value) => Ok(online_parse_account(&value)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn online_login_worker(
+    source: &PluginSource,
+    options: RuntimeOptions,
+    cookie: &str,
+) -> Result<Option<String>, String> {
+    let mut runtime = PluginRuntime::with_options(source, options.clone())
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    let value = runtime
+        .call("loginCookie", serde_json::json!({ "cookie": cookie }))
+        .map_err(|error| error.to_string())?;
+    if value.get("error").is_some() {
+        return Err(gateway_error_text(&value));
+    }
+    if let Some(name) = online_parse_account(&value) {
+        return Ok(Some(name));
+    }
+    online_session_worker(source, options)
+}
+
+fn online_logout_worker(source: &PluginSource, options: RuntimeOptions) -> Result<(), String> {
+    let mut runtime = PluginRuntime::with_options(source, options)
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    runtime
+        .call("logout", serde_json::json!({}))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn online_play_audio_worker(
+    runtime: &mut PluginRuntime,
+    song: &OnlineSong,
+    quality_key: &str,
+    source_name: &str,
+) -> Result<OnlinePlayAudio, String> {
+    let stream = runtime
+        .stream(&song.provider, &song.remote_id, quality_key)
+        .map_err(|error| error.to_string())?;
+    if stream.get("error").is_some() {
+        return Err(gateway_error_text(&stream));
+    }
+    let url = stream
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "没有返回播放地址".to_string())?;
+    let actual_quality = stream
+        .get("quality")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(quality_key)
+        .to_string();
+    let suffix = stream
+        .get("suffix")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("mp3");
+    let suffix: String = suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let suffix = if suffix.is_empty() {
+        "mp3".into()
+    } else {
+        suffix
+    };
+    let headers = Backend::online_media_headers(&stream);
+    let bytes = runtime
+        .download_media(url, headers, 48 * 1024 * 1024)
+        .map_err(|error| format!("音频下载失败：{error}"))?;
+    let safe_id: String = song
+        .remote_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let stream_dir = data_dir()
+        .join("streams")
+        .join(safe_provider_segment(&song.provider));
+    fs::create_dir_all(&stream_dir).map_err(|error| format!("无法创建音频缓存目录：{error}"))?;
+    let path = stream_dir.join(format!("{safe_id}.{suffix}"));
+    fs::write(&path, &bytes).map_err(|error| format!("无法写入音频缓存：{error}"))?;
+    Ok(OnlinePlayAudio {
+        song: song.clone(),
+        source_name: source_name.to_string(),
+        actual_quality,
+        path: path.display().to_string(),
+    })
+}
+
+fn online_fetch_media_worker(
+    runtime: &mut PluginRuntime,
+    song: &OnlineSong,
+    lyric_name: &str,
+) -> OnlineMediaOutcome {
+    let cover_path = song.cover_url.as_deref().and_then(|url| {
+        let bytes = runtime
+            .download_media(url, BTreeMap::new(), 4 * 1024 * 1024)
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let cover_dir = data_dir().join("covers");
+        fs::create_dir_all(&cover_dir).ok()?;
+        let safe_id: String = song
+            .remote_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let path = cover_dir.join(format!("online_{safe_id}.jpg"));
+        fs::write(&path, bytes).ok()?;
+        Some(path.display().to_string())
+    });
+    let lyric = (|| -> Result<OnlineLyric, String> {
+        let value = runtime
+            .lyrics(&song.provider, &song.remote_id)
+            .map_err(|error| {
+                format!(
+                    "在线歌词请求失败：{}",
+                    network_error_text(&error.to_string())
+                )
+            })?;
+        if value.get("error").is_some() {
+            let code = value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(serde_json::Value::as_i64);
+            if code == Some(70) {
+                return Err("在线来源没有提供逐行歌词。".into());
+            }
+            return Err(format!("在线歌词请求失败：{}", gateway_error_text(&value)));
+        }
+        let lines = parse_online_lyrics(&lyrics_lrc_text(&value));
+        if lines.is_empty() {
+            return Err("在线来源没有提供逐行歌词。".into());
+        }
+        Ok(OnlineLyric {
+            lines,
+            source: format!("在线来源 · {lyric_name}"),
+            note: format!("歌词由已启用的插件 {lyric_name} 提供。"),
+        })
+    })();
+    OnlineMediaOutcome {
+        track_id: song.id.clone(),
+        cover_path,
+        lyric,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_online_play_worker(
+    generation: u64,
+    song: OnlineSong,
+    source: PluginSource,
+    options: RuntimeOptions,
+    quality_key: String,
+    source_name: String,
+    lyric_name: String,
+    tx: Sender<OnlineTaskResult>,
+    wake: Option<Waker>,
+) {
+    let mut runtime = match PluginRuntime::with_options(&source, options) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = tx.send(OnlineTaskResult::PlayAudio {
+                generation,
+                outcome: Err(OnlinePlayFailure {
+                    source_name,
+                    message: format!("无法加载在线插件：{error}"),
+                }),
+            });
+            if let Some(wake) = wake {
+                wake();
+            }
+            return;
+        }
+    };
+    match online_play_audio_worker(&mut runtime, &song, &quality_key, &source_name) {
+        Ok(audio) => {
+            let _ = tx.send(OnlineTaskResult::PlayAudio {
+                generation,
+                outcome: Ok(audio),
+            });
+            if let Some(wake) = &wake {
+                wake();
+            }
+            let outcome = online_fetch_media_worker(&mut runtime, &song, &lyric_name);
+            let _ = tx.send(OnlineTaskResult::PlayMedia {
+                generation,
+                outcome,
+            });
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+        Err(message) => {
+            let _ = tx.send(OnlineTaskResult::PlayAudio {
+                generation,
+                outcome: Err(OnlinePlayFailure {
+                    source_name,
+                    message,
+                }),
+            });
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
+}
+
+fn console_help_text() -> &'static str {
+    "可用指令（在输入框中以 / 开头）：\n\
+     /help   显示本帮助\n\
+     /clear  清空当前输出或日志\n\
+     /logs   切换到“插件日志”并收集最新日志\n\n\
+     直接输入 Lua 代码：在第一个已启用插件的 Lua 环境中执行，支持 print 与返回值；受调用预算与 40 秒时限限制。"
+}
+
+fn format_plugin_logs(plugin_id: &str, logs: Vec<lilt_lua::LogEntry>) -> String {
+    logs.into_iter()
+        .map(|entry| {
+            let level = entry.level.trim();
+            let level = if level.is_empty() { "info" } else { level };
+            let message = entry.message.trim_end();
+            if entry.data.is_null() {
+                format!("[{level}] {plugin_id}: {message}")
+            } else {
+                format!("[{level}] {plugin_id}: {message} {}", entry.data)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn append_console_logs(target: &mut String, addition: &str) {
+    if addition.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push('\n');
+    }
+    target.push_str(addition);
+    const MAX_CHARS: usize = 12_000;
+    let count = target.chars().count();
+    if count > MAX_CHARS {
+        let skip = count - MAX_CHARS;
+        let byte_index = target
+            .char_indices()
+            .nth(skip)
+            .map(|(index, _)| index)
+            .unwrap_or(target.len());
+        *target = target[byte_index..].to_string();
+        if let Some(newline) = target.find('\n') {
+            if target.len() > newline + 1 {
+                *target = target[newline + 1..].to_string();
+            }
+        }
     }
 }
 
@@ -2256,6 +3914,64 @@ fn describe_permissions(permissions: &lilt_lua::Permissions) -> String {
         "未声明额外权限".into()
     } else {
         parts.join(" · ")
+    }
+}
+
+fn album_key(title: &str, artist: &str) -> String {
+    format!("{title}\u{1f}{artist}")
+}
+
+fn safe_provider_segment(provider: &str) -> String {
+    let cleaned: String = provider
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "online".into()
+    } else {
+        cleaned
+    }
+}
+
+fn parse_provider_describe(
+    value: &serde_json::Value,
+    provider: Option<&str>,
+) -> Option<ProviderDescribe> {
+    let providers = value.get("providers")?.as_array()?;
+    let entry = provider
+        .and_then(|id| {
+            providers
+                .iter()
+                .find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        })
+        .or_else(|| providers.first())?;
+    let name = entry
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let quality_labels = entry
+        .get("qualities")
+        .and_then(|qualities| qualities.get("labels"))
+        .and_then(serde_json::Value::as_object)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|(key, label)| {
+                    label.as_str().map(|label| (key.clone(), label.to_string()))
+                })
+                .collect::<HashMap<String, String>>()
+        })
+        .unwrap_or_default();
+    if name.is_empty() && quality_labels.is_empty() {
+        None
+    } else {
+        Some(ProviderDescribe {
+            name,
+            quality_labels,
+        })
     }
 }
 
@@ -2312,23 +4028,47 @@ impl lilt::Engine for Backend {
         while let Ok(result) = self.update_rx.try_recv() {
             self.update_pending = false;
             self.state.update_note = match result {
-                Ok((current, tag)) => {
-                    let latest = tag.trim().trim_start_matches('v');
-                    match compare_release_versions(latest, &current) {
-                        Some(std::cmp::Ordering::Greater) => {
-                            format!("发现新版本 {latest}（当前 {current}），请到 GitHub 下载。")
-                        }
-                        Some(std::cmp::Ordering::Equal) => format!("已是最新版本 {current}"),
-                        Some(std::cmp::Ordering::Less) => {
-                            format!("当前版本 {current} 比最新发行版 {latest} 更新")
-                        }
-                        None => {
-                            format!("最新发行版为 {latest}（无法与当前版本 {current} 比较）")
-                        }
-                    }
-                }
-                Err(error) => format!("检查更新失败：{error}"),
+                Ok((current, tag)) => update_note_for(&current, &tag),
+                Err(error) => format!("检查更新失败：{}", network_error_text(&error)),
             };
+        }
+        while let Ok(result) = self.store_rx.try_recv() {
+            self.store_pending = false;
+            self.state.plugin_store_busy = false;
+            match result {
+                StoreTaskResult::Refreshed(Ok(entries)) => {
+                    let count = entries.len();
+                    self.store_entries = entries;
+                    self.refresh_store_rows();
+                    self.state.plugin_store_status = if count == 0 {
+                        "插件商店目前没有可用插件。".into()
+                    } else {
+                        format!("插件商店已更新 · {count} 个可用插件")
+                    };
+                }
+                StoreTaskResult::Refreshed(Err(error)) => {
+                    self.state.plugin_store_status =
+                        format!("插件商店加载失败：{}", network_error_text(&error));
+                }
+                StoreTaskResult::Installed { id, result } => match result {
+                    Ok((name, version)) => {
+                        if self.lua_enabled {
+                            self.scan_plugins();
+                        }
+                        self.refresh_store_rows();
+                        self.state.plugin_store_status = if self.lua_enabled {
+                            format!("已安装 {name} v{version}。")
+                        } else {
+                            format!("已安装 {name} v{version}。打开 Lua 插件总开关后启用。")
+                        };
+                    }
+                    Err(error) => {
+                        self.refresh_store_rows();
+                        self.state.plugin_store_status =
+                            format!("安装失败（{id}）：{}", network_error_text(&error));
+                    }
+                },
+            }
         }
         while let Ok(event) = self.audio_events.try_recv() {
             match event {
@@ -2360,6 +4100,30 @@ impl lilt::Engine for Backend {
                 }
             }
         }
+        while let Ok(result) = self.lyric_rx.try_recv() {
+            if !self.lua_enabled
+                || result.generation != self.lyric_lookup_generation
+                || result.track_id != self.state.current_id
+            {
+                continue;
+            }
+            match result.outcome {
+                Ok(lyric) => {
+                    if !self.state.has_lyrics {
+                        self.lyric_cache.insert(result.track_id, lyric.clone());
+                        self.apply_online_lyric(lyric);
+                    }
+                }
+                Err(message) => {
+                    if !self.state.has_lyrics {
+                        self.state.lyric_note = message;
+                    }
+                }
+            }
+        }
+        while let Ok(result) = self.online_task_rx.try_recv() {
+            self.handle_online_task(result);
+        }
         if self.state.has_current {
             let position = self.publish_progress();
             self.sync_lyrics(position);
@@ -2370,7 +4134,7 @@ impl lilt::Engine for Backend {
 impl lilt::Commands for Backend {
     fn go(&mut self, page: Page) -> Result<(), CommandError> {
         self.ensure_initialized();
-        self.state.page = page;
+        self.navigate(page);
         self.page = 0;
         self.rebuild_view();
         Ok(())
@@ -2378,14 +4142,10 @@ impl lilt::Commands for Backend {
 
     fn back(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let target = match self.state.page {
-            Page::Album | Page::Artist => Page::Library,
-            Page::PlaylistDetail => Page::Playlists,
-            Page::NowPlaying => Page::Home,
-            _ => Page::Home,
-        };
-        self.state.page = target;
-        self.page = 0;
+        if let Some(target) = self.pop_back_target() {
+            self.state.page = target;
+            self.page = 0;
+        }
         self.rebuild_view();
         Ok(())
     }
@@ -2393,7 +4153,7 @@ impl lilt::Commands for Backend {
     fn set_library_tab(&mut self, tab: LibraryTab) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.state.library_tab = tab;
-        self.state.page = Page::Library;
+        self.navigate(Page::Library);
         self.page = 0;
         self.rebuild_view();
         Ok(())
@@ -2402,7 +4162,7 @@ impl lilt::Commands for Backend {
     fn set_search_tab(&mut self, tab: SearchTab) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.state.search_tab = tab;
-        self.state.page = Page::Search;
+        self.navigate(Page::Search);
         self.rebuild_view();
         Ok(())
     }
@@ -2418,7 +4178,7 @@ impl lilt::Commands for Backend {
     fn set_settings_section(&mut self, section: SettingsSection) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.state.settings_section = section;
-        self.state.page = Page::Settings;
+        self.navigate(Page::Settings);
         if self.state.settings_section == SettingsSection::Account {
             let _ = self.refresh_online_session();
         }
@@ -2513,7 +4273,7 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         self.query = query;
         self.state.query = self.query.clone();
-        self.state.page = Page::Search;
+        self.navigate(Page::Search);
         self.page = 0;
         // One search entry point: local matches first, then every enabled Lua
         // gateway that declares the search capability. Online failures stay
@@ -2524,7 +4284,7 @@ impl lilt::Commands for Backend {
             self.clear_online_results();
             self.state.online_status = "输入关键词后同时搜索本地曲库与在线来源。".into();
         } else if self.lua_enabled {
-            self.search_online_providers(&keyword);
+            self.start_online_search(&keyword);
         } else {
             self.clear_online_results();
             self.state.online_status = "Lua 插件已关闭，只显示本地搜索结果。".into();
@@ -2621,23 +4381,20 @@ impl lilt::Commands for Backend {
 
     fn play_album(&mut self, album: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let mut chosen: Vec<(u32, String, Track)> = self
-            .library
+        let (_, mut indices) = self.resolve_album(&album)?;
+        indices.sort_by(|&a, &b| {
+            let ia = &self.library[a];
+            let ib = &self.library[b];
+            (ia.track_no, ia.fields.title_sort.as_str())
+                .cmp(&(ib.track_no, ib.fields.title_sort.as_str()))
+        });
+        let tracks: Vec<Track> = indices
             .iter()
-            .filter(|item| item.track.display_album() == album)
-            .map(|item| {
-                (
-                    item.track_no,
-                    item.fields.title_sort.clone(),
-                    item.track.clone(),
-                )
-            })
+            .map(|&index| self.library[index].track.clone())
             .collect();
-        if chosen.is_empty() {
+        if tracks.is_empty() {
             return Err(CommandError::new("unknown_album", "没有找到这张专辑"));
         }
-        chosen.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
-        let tracks: Vec<Track> = chosen.into_iter().map(|(_, _, track)| track).collect();
         self.queue.replace(tracks, 0);
         self.load_current()
     }
@@ -2716,8 +4473,9 @@ impl lilt::Commands for Backend {
 
     fn open_album(&mut self, album: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        self.selected_album = album;
-        self.state.page = Page::Album;
+        let (album_id, _) = self.resolve_album(&album)?;
+        self.selected_album = album_id;
+        self.navigate(Page::Album);
         self.page = 0;
         self.rebuild_view();
         if self.state.detail_title.is_empty() {
@@ -2729,7 +4487,7 @@ impl lilt::Commands for Backend {
     fn open_artist(&mut self, artist: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.selected_artist = artist;
-        self.state.page = Page::Artist;
+        self.navigate(Page::Artist);
         self.page = 0;
         self.rebuild_view();
         if self.state.artist_name.is_empty() {
@@ -2756,7 +4514,7 @@ impl lilt::Commands for Backend {
         });
         self.save_persist();
         self.state.feedback = format!("已创建歌单：{name}");
-        self.state.page = Page::Playlists;
+        self.navigate(Page::Playlists);
         self.rebuild_view();
         Ok(())
     }
@@ -2764,7 +4522,7 @@ impl lilt::Commands for Backend {
     fn open_playlist(&mut self, id: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.selected_playlist = id;
-        self.state.page = Page::PlaylistDetail;
+        self.navigate(Page::PlaylistDetail);
         self.page = 0;
         self.rebuild_view();
         if self.state.playlist_id.is_empty() {
@@ -2805,7 +4563,7 @@ impl lilt::Commands for Backend {
             self.selected_playlist.clear();
         }
         self.save_persist();
-        self.state.page = Page::Playlists;
+        self.navigate_back(Page::Playlists);
         self.state.feedback = "歌单已删除".into();
         self.rebuild_view();
         Ok(())
@@ -2843,6 +4601,12 @@ impl lilt::Commands for Backend {
         let Some(track_id) = self.queue.current().map(|track| track.id.clone()) else {
             return Err(CommandError::new("nothing_current", "还没有正在播放的歌曲"));
         };
+        if !self.by_id.contains_key(&track_id) {
+            return Err(CommandError::new(
+                "track_not_in_library",
+                "在线歌曲暂不能加入本地歌单",
+            ));
+        }
         let Some(record) = self
             .persist
             .playlists
@@ -2942,23 +4706,27 @@ impl lilt::Commands for Backend {
         if self.queue.items().is_empty() {
             return Ok(());
         }
-        let current_id = self.queue.current().map(|track| track.id.clone());
-        let mut items = self.queue.items().to_vec();
+        let current = self.queue.current_index();
+        let mut tagged: Vec<(usize, Track)> =
+            self.queue.items().iter().cloned().enumerate().collect();
         match key {
-            SortKey::Title => items.sort_by_key(|track| {
+            SortKey::Title => tagged.sort_by_key(|(_, track)| {
                 search_fields(&track.title, &track.artist, &track.album).title_sort
             }),
-            SortKey::Artist => items.sort_by_key(|track| {
+            SortKey::Artist => tagged.sort_by_key(|(_, track)| {
                 search_fields(&track.title, &track.artist, &track.album).artist_sort
             }),
-            SortKey::Added => items.sort_by(|a, b| self.added_at(&b.id).cmp(&self.added_at(&a.id))),
-            SortKey::FavoriteTime => {
-                items.sort_by(|a, b| self.favorite_time(&b.id).cmp(&self.favorite_time(&a.id)))
+            SortKey::Added => {
+                tagged.sort_by(|(_, a), (_, b)| self.added_at(&b.id).cmp(&self.added_at(&a.id)))
             }
+            SortKey::FavoriteTime => tagged.sort_by(|(_, a), (_, b)| {
+                self.favorite_time(&b.id).cmp(&self.favorite_time(&a.id))
+            }),
         }
-        let start = current_id
-            .and_then(|id| items.iter().position(|track| track.id == id))
+        let start = current
+            .and_then(|current| tagged.iter().position(|(index, _)| *index == current))
             .unwrap_or(0);
+        let items: Vec<Track> = tagged.into_iter().map(|(_, track)| track).collect();
         self.queue.replace(items, start);
         self.refresh_queue_rows();
         Ok(())
@@ -2979,7 +4747,8 @@ impl lilt::Commands for Backend {
             return Ok(());
         }
         let index = position as usize;
-        let current = self.queue.current_index().unwrap_or(0);
+        let current = self.queue.current_index();
+        let was_playing = self.state.playing;
         let mut items = self.queue.items().to_vec();
         if items.len() == 1 {
             self.queue.replace(Vec::new(), 0);
@@ -2987,24 +4756,49 @@ impl lilt::Commands for Backend {
             if let Some(audio) = &self.audio {
                 let _ = audio.stop();
             }
+            self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+            self.online_play_generation = self.online_play_generation.wrapping_add(1);
             self.state.has_current = false;
             self.state.playing = false;
             self.refresh_queue_rows();
             return Ok(());
         }
         items.remove(index);
-        if index == current {
-            let next = index.min(items.len() - 1);
-            self.queue.replace(items, next);
-            self.load_current()?;
-        } else {
-            let new_current = if index < current {
-                current - 1
-            } else {
-                current
-            };
-            self.queue.replace(items, new_current);
-            self.refresh_queue_rows();
+        match current {
+            Some(current) if index == current => {
+                if index < items.len() {
+                    self.queue.replace(items, index);
+                    self.load_current_with_playback(was_playing)?;
+                } else {
+                    // Removing the last (playing or paused) item leaves no next
+                    // track; stop instead of jumping back to the previous one.
+                    self.queue.replace(items, current);
+                    self.queue.stop();
+                    if let Some(audio) = &self.audio {
+                        let _ = audio.stop();
+                    }
+                    self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+                    self.online_play_generation = self.online_play_generation.wrapping_add(1);
+                    self.state.has_current = false;
+                    self.state.playing = false;
+                    self.refresh_queue_rows();
+                }
+            }
+            Some(current) => {
+                let new_current = if index < current {
+                    current - 1
+                } else {
+                    current
+                };
+                self.queue.replace(items, new_current);
+                self.refresh_queue_rows();
+            }
+            None => {
+                let len = items.len();
+                self.queue.replace(items, len);
+                self.queue.stop();
+                self.refresh_queue_rows();
+            }
         }
         Ok(())
     }
@@ -3019,12 +4813,16 @@ impl lilt::Commands for Backend {
         if target < 0 || target as usize >= self.queue.len() {
             return Ok(());
         }
-        let current_id = self.queue.current().map(|track| track.id.clone());
+        let current = self.queue.current_index();
+        let target = target as usize;
         let mut items = self.queue.items().to_vec();
-        items.swap(index, target as usize);
-        let start = current_id
-            .and_then(|id| items.iter().position(|track| track.id == id))
-            .unwrap_or(0);
+        items.swap(index, target);
+        let start = match current {
+            Some(current) if current == index => target,
+            Some(current) if current == target => index,
+            Some(current) => current,
+            None => items.len(),
+        };
         self.queue.replace(items, start);
         self.refresh_queue_rows();
         Ok(())
@@ -3036,12 +4834,15 @@ impl lilt::Commands for Backend {
         if from < 0 || to < 0 || from as usize >= len || to as usize >= len || from == to {
             return Ok(());
         }
-        let current_id = self.queue.current().map(|track| track.id.clone());
-        let mut items = self.queue.items().to_vec();
-        let item = items.remove(from as usize);
-        items.insert(to as usize, item);
-        let start = current_id.and_then(|id| items.iter().position(|track| track.id == id));
-        self.queue.replace(items, start.unwrap_or(0));
+        let current = self.queue.current_index();
+        let mut tagged: Vec<(usize, Track)> =
+            self.queue.items().iter().cloned().enumerate().collect();
+        let item = tagged.remove(from as usize);
+        tagged.insert(to as usize, item);
+        let start = current
+            .and_then(|current| tagged.iter().position(|(original, _)| *original == current));
+        let items: Vec<Track> = tagged.into_iter().map(|(_, track)| track).collect();
+        self.queue.replace(items, start.unwrap_or(len.max(1)));
         if start.is_none() {
             self.queue.stop();
         }
@@ -3140,12 +4941,12 @@ impl lilt::Commands for Backend {
         let permille = permille.clamp(0, 1000) as u64;
         let target = self.current_duration_ms as i128 * permille as i128 / 1000;
         let target = target as u64;
-        self.base_position_ms = target;
-        self.state.progress = permille as i64;
-        self.state.position_label = format_duration(target);
         audio
             .seek(target)
             .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
+        self.base_position_ms = target;
+        self.state.progress = permille as i64;
+        self.state.position_label = format_duration(target);
         self.sync_lyrics(target);
         Ok(())
     }
@@ -3171,6 +4972,7 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         self.lua_enabled = enabled;
         self.state.lua_enabled = enabled;
+        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
         let _ = fs::create_dir_all(data_dir());
         let _ = fs::write(lua_setting_path(), if enabled { b"1" } else { b"0" });
         if enabled {
@@ -3179,6 +4981,7 @@ impl lilt::Commands for Backend {
             self.state.plugins.clear();
             self.state.has_plugins = false;
             self.plugin_runtimes.clear();
+            self.online_play_generation = self.online_play_generation.wrapping_add(1);
             self.clear_online_results();
             self.clear_online_account();
             self.state.plugin_consent_pending = false;
@@ -3293,13 +5096,134 @@ impl lilt::Commands for Backend {
         Ok(())
     }
 
+    fn refresh_plugin_store(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if self.store_pending {
+            self.state.plugin_store_status = "插件商店任务正在进行中，请稍候…".into();
+            return Ok(());
+        }
+        self.store_pending = true;
+        self.state.plugin_store_busy = true;
+        self.state.plugin_store_status = "正在加载插件商店…".into();
+        let tx = self.store_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-plugin-store".into())
+            .spawn(move || {
+                let result = fetch_store_entries();
+                let _ = tx.send(StoreTaskResult::Refreshed(result));
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                self.state.plugin_store_status =
+                    format!("插件商店加载失败：无法启动后台任务（{error}）");
+                Err(CommandError::new("plugin_store_failed", error.to_string()))
+            }
+        }
+    }
+
+    fn install_store_plugin(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err(CommandError::new("plugin_id_missing", "缺少插件 ID"));
+        }
+        if self.store_pending {
+            self.state.plugin_store_status = "插件商店任务正在进行中，请稍候…".into();
+            return Ok(());
+        }
+        let Some(entry) = self
+            .store_entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            self.state.plugin_store_status = "商店列表中没有这个插件，请先刷新插件商店。".into();
+            return Err(CommandError::new(
+                "plugin_store_missing",
+                "插件商店列表中没有这个插件，请先刷新插件商店。",
+            ));
+        };
+        self.store_pending = true;
+        self.state.plugin_store_busy = true;
+        self.state.plugin_store_status = format!("正在安装 {} v{}…", entry.name, entry.version);
+        let tx = self.store_tx.clone();
+        let wake = self.wake.clone();
+        let entry_id = entry.id.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-plugin-install".into())
+            .spawn(move || {
+                let result = install_store_entry(&entry);
+                let _ = tx.send(StoreTaskResult::Installed {
+                    id: entry_id,
+                    result,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                self.state.plugin_store_status = format!("安装失败：无法启动后台任务（{error}）");
+                Err(CommandError::new("plugin_store_failed", error.to_string()))
+            }
+        }
+    }
+
     fn run_lua_console(&mut self, code: String) -> Result<(), CommandError> {
         self.ensure_initialized();
+        self.state.lua_console_note.clear();
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            self.state.lua_console_note = "请输入 Lua 代码，或输入 /help 查看指令。".into();
+            return Ok(());
+        }
+        if let Some(command) = trimmed.strip_prefix('/') {
+            let name = command
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match name.as_str() {
+                "help" => {
+                    self.state.lua_console_tab = ConsoleTab::Output;
+                    self.state.lua_console_output = console_help_text().to_string();
+                }
+                "clear" => {
+                    match self.state.lua_console_tab {
+                        ConsoleTab::Logs => self.state.lua_console_logs.clear(),
+                        ConsoleTab::Output => self.state.lua_console_output.clear(),
+                    }
+                    self.state.lua_console_note = "已清空。".into();
+                }
+                "logs" => {
+                    self.state.lua_console_tab = ConsoleTab::Logs;
+                    self.drain_plugin_logs();
+                }
+                other => {
+                    self.state.lua_console_tab = ConsoleTab::Output;
+                    self.state.lua_console_output =
+                        format!("未知指令：/{other}。输入 /help 查看可用指令。");
+                }
+            }
+            return Ok(());
+        }
         if !self.lua_enabled {
+            self.state.lua_console_tab = ConsoleTab::Output;
             self.state.lua_console_output = "Lua 插件已关闭；先启用 Lua 插件。".into();
             return Ok(());
         }
         let Some(runtime) = self.plugin_runtimes.first_mut() else {
+            self.state.lua_console_tab = ConsoleTab::Output;
             self.state.lua_console_output = "没有已启用的插件可供控制台使用。".into();
             return Ok(());
         };
@@ -3309,7 +5233,74 @@ impl lilt::Commands for Backend {
             Ok(text) => text,
             Err(error) => format!("错误：{error}"),
         };
+        let logs = runtime.take_logs();
+        self.state.lua_console_tab = ConsoleTab::Output;
         self.state.lua_console_output = format!("[{plugin_id}] {output}");
+        if !logs.is_empty() {
+            append_console_logs(
+                &mut self.state.lua_console_logs,
+                &format_plugin_logs(&plugin_id, logs),
+            );
+        }
+        Ok(())
+    }
+
+    fn set_lua_console_tab(&mut self, tab: ConsoleTab) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let logs = tab == ConsoleTab::Logs;
+        self.state.lua_console_tab = tab;
+        self.state.lua_console_note.clear();
+        if logs {
+            self.drain_plugin_logs();
+        }
+        Ok(())
+    }
+
+    fn refresh_lua_logs(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.state.lua_console_tab = ConsoleTab::Logs;
+        self.drain_plugin_logs();
+        self.state.lua_console_note = if self.plugin_runtimes.is_empty() {
+            "没有已启用的插件可供日志使用。".into()
+        } else {
+            "日志已刷新。".into()
+        };
+        Ok(())
+    }
+
+    fn copy_lua_console(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let text = match self.state.lua_console_tab {
+            ConsoleTab::Logs => self.state.lua_console_logs.clone(),
+            ConsoleTab::Output => self.state.lua_console_output.clone(),
+        };
+        if text.trim().is_empty() {
+            self.state.lua_console_note = "没有可复制的内容。".into();
+            return Ok(());
+        }
+        match bern::platform::copy_text(&text) {
+            Ok(()) => {
+                self.state.lua_console_note = format!("已复制 {} 个字符。", text.chars().count());
+            }
+            Err(error) => {
+                self.state.lua_console_note = format!("复制失败：{}", error.message);
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_lua_console(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        match self.state.lua_console_tab {
+            ConsoleTab::Logs => {
+                self.state.lua_console_logs.clear();
+                self.state.lua_console_note = "已清空插件日志。".into();
+            }
+            ConsoleTab::Output => {
+                self.state.lua_console_output.clear();
+                self.state.lua_console_note = "已清空控制台输出。".into();
+            }
+        }
         Ok(())
     }
 
@@ -3518,6 +5509,24 @@ fn lyric_permille(time_ms: u64, duration_ms: u64) -> i64 {
 }
 
 /// Parse LRC lines: any number of leading `[mm:ss.xx]` stamps, then the text.
+fn parse_online_lyrics(text: &str) -> Vec<LyricEntry> {
+    let lines = parse_lrc(text);
+    if !lines.is_empty() {
+        return lines;
+    }
+    // Unsynchronized lyrics (plain lines, or LRC without timestamps): keep the
+    // text so the now-playing view can still show it.
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !(line.starts_with('[') && line.ends_with(']')))
+        .map(|line| LyricEntry {
+            time_ms: 0,
+            text: line.to_string(),
+        })
+        .collect()
+}
+
 fn parse_lrc(text: &str) -> Vec<LyricEntry> {
     let mut out = Vec::new();
     for raw in text.lines() {
@@ -3940,6 +5949,190 @@ mod tests {
     }
 
     #[test]
+    fn update_note_handles_beta_series_and_newer_releases() {
+        assert!(update_note_for("0.3.2", "v0.3.2-beta.2").contains("最新发行版为 0.3.2-beta.2"));
+        assert!(update_note_for("0.3.2", "v0.3.3").contains("发现新版本 0.3.3"));
+        assert!(update_note_for("0.3.2", "v0.3.2").contains("已是最新版本"));
+        assert!(update_note_for("0.3.3", "v0.3.2-beta.2").contains("比最新发行版"));
+    }
+
+    #[test]
+    fn store_tree_groups_plugin_files_and_rejects_unsafe_paths() {
+        let tree = serde_json::json!({
+            "truncated": false,
+            "tree": [
+                { "path": "README.md", "type": "blob" },
+                { "path": "plugins/sulafat.netease/manifest.json", "type": "blob" },
+                { "path": "plugins/sulafat.netease/entry.lua", "type": "blob" },
+                { "path": "plugins/sulafat.netease/ncm/wire.lua", "type": "blob" },
+                { "path": "plugins/sulafat.netease", "type": "tree" },
+                { "path": "plugins/no-manifest/readme.txt", "type": "blob" }
+            ]
+        });
+        let grouped = parse_store_tree(&tree).unwrap();
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped["sulafat.netease"],
+            vec!["entry.lua", "manifest.json", "ncm/wire.lua"]
+        );
+        let traversal = serde_json::json!({
+            "tree": [{ "path": "plugins/evil/../../escape.lua", "type": "blob" }]
+        });
+        assert!(parse_store_tree(&traversal).is_err());
+        let binary = serde_json::json!({
+            "tree": [
+                { "path": "plugins/evil/manifest.json", "type": "blob" },
+                { "path": "plugins/evil/payload.exe", "type": "blob" }
+            ]
+        });
+        assert!(parse_store_tree(&binary).is_err());
+        assert!(valid_plugin_id("sulafat.netease"));
+        assert!(!valid_plugin_id("../escape"));
+        assert!(valid_store_file("ncm/wire.lua"));
+        assert!(valid_store_file("LICENSE"));
+        assert!(!valid_store_file("ncm/../wire.lua"));
+        assert!(!valid_store_file("payload.exe"));
+    }
+
+    #[test]
+    fn network_errors_are_mapped_to_friendly_messages() {
+        assert_eq!(
+            network_error_text("host.http is unavailable on this platform: no HTTPS transport"),
+            "当前平台暂不支持联网请求。"
+        );
+        assert!(
+            network_error_text("HTTP transport failed at connect: WinHTTP error 12029")
+                .contains("网络连接失败")
+        );
+        assert!(
+            network_error_text("Android HTTPS openConnection: UnknownHostException")
+                .contains("网络连接失败")
+        );
+        assert!(network_error_text("GitHub 返回状态 403").contains("频率限制"));
+        assert_eq!(network_error_text("未知错误"), "未知错误");
+    }
+
+    #[test]
+    fn console_help_and_log_formatting_cover_commands_and_data() {
+        let help = console_help_text();
+        assert!(help.contains("/help"));
+        assert!(help.contains("/clear"));
+        assert!(help.contains("/logs"));
+        let logs = format_plugin_logs(
+            "sulafat.netease",
+            vec![
+                lilt_lua::LogEntry {
+                    level: "warn".into(),
+                    message: "slow request".into(),
+                    data: serde_json::Value::Null,
+                },
+                lilt_lua::LogEntry {
+                    level: String::new(),
+                    message: "done".into(),
+                    data: serde_json::json!({"n": 2}),
+                },
+            ],
+        );
+        assert_eq!(
+            logs,
+            "[warn] sulafat.netease: slow request\n[info] sulafat.netease: done {\"n\":2}"
+        );
+    }
+
+    #[test]
+    fn console_logs_keep_the_tail_and_drop_a_cut_line() {
+        let mut logs = String::new();
+        for index in 0..2000 {
+            append_console_logs(&mut logs, &format!("line {index:04}"));
+        }
+        assert!(logs.chars().count() <= 12_000);
+        assert!(logs.lines().all(|line| line.starts_with("line ")));
+        assert!(logs.ends_with("line 1999"));
+    }
+
+    #[test]
+    fn lyric_query_and_match_helpers_pick_the_right_song() {
+        assert_eq!(lyric_search_query("晴天", "周杰伦"), "晴天 周杰伦");
+        assert_eq!(lyric_search_query("晴天", "未知艺术家"), "晴天");
+        assert_eq!(lyric_search_query("", "周杰伦"), "周杰伦");
+        assert_eq!(lyric_search_query("  ", "未知艺术家"), "");
+        let songs = serde_json::json!([
+            {
+                "id": "1",
+                "title": "晴天 (Live)",
+                "artists": [{ "name": "周杰伦" }],
+                "albumName": "演唱会",
+                "durationMs": 280000
+            },
+            {
+                "id": "2",
+                "title": "晴天",
+                "artists": [{ "name": "周杰伦" }],
+                "albumName": "叶惠美",
+                "durationMs": 269000
+            },
+            {
+                "id": "3",
+                "title": "晴天",
+                "artists": [{ "name": "翻唱歌手" }],
+                "albumName": "翻唱",
+                "durationMs": 200000
+            }
+        ]);
+        let songs = songs.as_array().unwrap();
+        assert_eq!(
+            pick_online_song(songs, "晴天", "周杰伦", "叶惠美", 269_000).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            pick_online_song(songs, "晴天", "周杰伦", "", 0).as_deref(),
+            Some("2")
+        );
+        assert_eq!(pick_online_song(songs, "七里香", "周杰伦", "", 0), None);
+        assert!(lyrics_lrc_text(&serde_json::json!([{ "lrc": "[00:01.00]Hi" }])).contains("Hi"));
+        assert_eq!(
+            lyrics_lrc_text(&serde_json::json!({ "lrc": "[00:02.00]Obj" })),
+            "[00:02.00]Obj"
+        );
+        assert_eq!(lyrics_lrc_text(&serde_json::json!([])), "");
+        let plain = parse_online_lyrics("第一行\n\n第二行\n[ar:未知]\n");
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].text, "第一行");
+        assert_eq!(plain[1].text, "第二行");
+    }
+
+    #[test]
+    fn back_navigation_walks_pages_and_settings_sections() {
+        let mut backend = Backend::default();
+        assert!(!backend.has_back_target());
+        assert_eq!(backend.pop_back_target(), None);
+        backend.navigate(Page::Settings);
+        backend.state.settings_section = SettingsSection::Plugins;
+        assert!(backend.has_back_target());
+        assert_eq!(backend.pop_back_target(), Some(Page::Settings));
+        assert_eq!(backend.state.settings_section, SettingsSection::Overview);
+        let target = backend.pop_back_target();
+        assert_eq!(target, Some(Page::Home));
+        backend.state.page = target.unwrap();
+        assert!(!backend.has_back_target());
+        backend.navigate(Page::Library);
+        backend.navigate(Page::Album);
+        let target = backend.pop_back_target();
+        assert_eq!(target, Some(Page::Library));
+        backend.state.page = target.unwrap();
+        let target = backend.pop_back_target();
+        assert_eq!(target, Some(Page::Home));
+        backend.state.page = target.unwrap();
+        assert!(!backend.has_back_target());
+        backend.navigate(Page::NowPlaying);
+        assert!(backend.has_back_target());
+        let target = backend.pop_back_target();
+        assert_eq!(target, Some(Page::Home));
+        backend.state.page = target.unwrap();
+        assert!(!backend.has_back_target());
+    }
+
+    #[test]
     fn appearance_defaults_to_follow_system_and_round_trips_persist() {
         let mut backend = Backend::default();
         assert!(matches!(
@@ -4030,14 +6223,200 @@ mod tests {
         let first = backend.publish_snapshot();
         assert_eq!(first.backend_revision, 1);
         assert_eq!(backend.revision(), 1);
+        // Publishing an unchanged snapshot is a no-op: no revision bump and
+        // no snapshot event for the adapter.
+        assert!(backend.publish_if_changed().is_none());
+        assert_eq!(backend.revision(), 1);
+        backend.state.status = "changed".into();
         let second = backend.publish_snapshot();
         assert_eq!(second.backend_revision, 2);
         assert_eq!(backend.revision(), 2);
+        assert!(second.status == "changed");
         // The adapter-facing event only names the revision; it never carries a
         // mutable reference to backend internals.
         let event = BackendEvent::SnapshotPublished { revision: 2 };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "snapshot_published");
         assert_eq!(json["revision"], 2);
+    }
+
+    fn test_track(id: &str, title: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 1000,
+            origin: TrackOrigin::Local {
+                path: String::new(),
+            },
+        }
+    }
+
+    fn test_indexed(track: Track) -> IndexedTrack {
+        let fields = search_fields(&track.title, &track.artist, &track.album);
+        IndexedTrack {
+            track,
+            fields,
+            cover: None,
+            lyrics: Vec::new(),
+            lyric_source: String::new(),
+            meta: String::new(),
+            track_no: 1,
+            year: None,
+        }
+    }
+
+    #[test]
+    fn persist_save_is_atomic_and_corrupt_file_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-persist-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        fs::write(&path, b"{ not json").unwrap();
+        let loaded = load_persist_from(&path);
+        assert!(loaded.playlists.is_empty());
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with("state.json.corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{ not json");
+        let mut persist = Persist::default();
+        persist.playlists.push(PlaylistRecord {
+            id: "p1".into(),
+            name: "List".into(),
+            description: String::new(),
+            tracks: vec!["t1".into()],
+            created_at: 1,
+        });
+        save_persist_to(&path, &persist);
+        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(load_persist_from(&path).playlists.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{ not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_commands_track_current_by_position_with_duplicate_ids() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.queue.replace(
+            vec![
+                test_track("dup", "Z"),
+                test_track("b", "B"),
+                test_track("dup", "A"),
+            ],
+            0,
+        );
+        <Backend as lilt::Commands>::sort_queue(&mut backend, SortKey::Title).unwrap();
+        assert_eq!(backend.queue.current_index(), Some(2));
+        assert_eq!(backend.queue.current().unwrap().title, "Z");
+
+        backend.queue.replace(
+            vec![
+                test_track("dup", "A"),
+                test_track("x", "X"),
+                test_track("dup", "Z"),
+            ],
+            2,
+        );
+        <Backend as lilt::Commands>::reorder_queue(&mut backend, 2, 0).unwrap();
+        assert_eq!(backend.queue.current_index(), Some(0));
+        assert_eq!(backend.queue.current().unwrap().title, "Z");
+
+        backend.queue.replace(
+            vec![
+                test_track("dup", "A"),
+                test_track("x", "X"),
+                test_track("dup", "Z"),
+            ],
+            2,
+        );
+        <Backend as lilt::Commands>::move_queue_at(&mut backend, 2, -1).unwrap();
+        assert_eq!(backend.queue.current_index(), Some(1));
+        assert_eq!(backend.queue.current().unwrap().title, "Z");
+    }
+
+    #[test]
+    fn albums_with_the_same_title_but_different_artists_stay_separate() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut first = test_track("1", "One");
+        first.artist = "Artist A".into();
+        first.album = "Same".into();
+        let mut second = test_track("2", "Two");
+        second.artist = "Artist B".into();
+        second.album = "Same".into();
+        backend.library = vec![test_indexed(first), test_indexed(second)];
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        let entries = backend.album_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            backend
+                .resolve_album(&album_key("Same", "Artist A"))
+                .unwrap()
+                .1,
+            vec![0]
+        );
+        assert_eq!(
+            backend
+                .resolve_album(&album_key("Same", "Artist B"))
+                .unwrap()
+                .1,
+            vec![1]
+        );
+        assert!(backend.resolve_album("Same").is_err());
+    }
+
+    #[test]
+    fn online_current_track_cannot_enter_a_local_playlist() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.persist.playlists.push(PlaylistRecord {
+            id: "p1".into(),
+            name: "List".into(),
+            description: String::new(),
+            tracks: Vec::new(),
+            created_at: 1,
+        });
+        backend
+            .queue
+            .replace(vec![test_track("plugin:song:1", "Online")], 0);
+        let error = <Backend as lilt::Commands>::add_current_to_playlist(&mut backend, "p1".into())
+            .unwrap_err();
+        assert!(error.message.contains("在线歌曲"));
+        assert!(backend.persist.playlists[0].tracks.is_empty());
+    }
+
+    #[test]
+    fn removing_the_last_current_queue_item_stops_instead_of_jumping_back() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend
+            .queue
+            .replace(vec![test_track("a", "A"), test_track("b", "B")], 1);
+        backend.state.has_current = true;
+        backend.state.playing = true;
+        backend.state.current_id = "b".into();
+        <Backend as lilt::Commands>::remove_queue_at(&mut backend, 1).unwrap();
+        assert_eq!(backend.queue.len(), 1);
+        assert_eq!(backend.queue.current_index(), None);
+        assert_eq!(backend.queue.items()[0].id, "a");
+        assert!(!backend.state.has_current);
+        assert!(!backend.state.playing);
     }
 }
