@@ -182,7 +182,6 @@ jobs:
             prev="$a"
           done
           if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
-          M="${M//\//}"
           case "$M" in
             */target/bern/*)
               if [ -f "$M" ]; then
@@ -318,7 +317,6 @@ jobs:
             prev="$a"
           done
           if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
-          M="${M//\//}"
           case "$M" in
             */target/bern/*)
               if [ -f "$M" ]; then
