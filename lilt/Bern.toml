@@ -51,4 +51,9 @@ platform = "linux"
 
 [targets.android]
 platform = "android"
-android = { min_sdk = 28, network = true }
+# libbern_app.so dynamically links the NDK C++ runtime (DT_NEEDED
+# libc++_shared.so). cxx_runtime = true makes Bern copy libc++_shared.so from
+# the active NDK sysroot into app/src/main/jniLibs/<abi>/, so it lands in the
+# APK's lib/arm64-v8a. Without it the process dies at startup with
+# UnsatisfiedLinkError: dlopen failed: library "libc++_shared.so" not found.
+android = { min_sdk = 28, network = true, cxx_runtime = true }

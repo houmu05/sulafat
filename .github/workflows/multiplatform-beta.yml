@@ -6,7 +6,7 @@ on:
       version:
         description: Release version label (for example 0.3.0-beta.4)
         required: true
-        default: 0.3.0-beta.4
+        default: 0.3.0-beta.6
         type: string
   push:
     tags:
@@ -342,7 +342,29 @@ jobs:
           apk=$(ls target/bern/dist/*-android*.apk | head -n 1)
           cp "$apk" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
           cd "$GITHUB_WORKSPACE"
-          unzip -l "release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk" | grep "lib/arm64-v8a/.*\.so"
+          apk="release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
+          unzip -l "$apk" | grep "lib/arm64-v8a/.*\.so"
+
+          # Regression guard: 0.3.0-beta.5 shipped without libc++_shared.so.
+          # libbern_app.so has DT_NEEDED libc++_shared.so, so the app crashed at
+          # startup with UnsatisfiedLinkError: dlopen failed: library
+          # "libc++_shared.so" not found. lilt/Bern.toml must keep
+          # targets.android.android.cxx_runtime = true (Bern copies the NDK STL
+          # into jniLibs), and every non-platform DT_NEEDED must be in the APK.
+          check_dir="$RUNNER_TEMP/apk-native-libs"
+          rm -rf "$check_dir" && mkdir -p "$check_dir"
+          unzip -q "$apk" 'lib/arm64-v8a/*.so' -d "$check_dir"
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          needed=$("$readelf" -d "$check_dir/lib/arm64-v8a/libbern_app.so" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+          echo "libbern_app.so DT_NEEDED: $needed"
+          sysroot="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
+          for lib in $needed; do
+            [ -f "$check_dir/lib/arm64-v8a/$lib" ] && continue
+            # Android platform libraries (API-level dirs) come from the device.
+            if ls "$sysroot"/*/"$lib" >/dev/null 2>&1; then continue; fi
+            echo "ERROR: libbern_app.so needs $lib but the APK does not bundle lib/arm64-v8a/$lib (check cxx_runtime = true in lilt/Bern.toml)" >&2
+            exit 1
+          done
           ls -lh release-dist
 
       - name: Upload Android package
