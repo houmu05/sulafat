@@ -330,8 +330,26 @@ jobs:
           chmod +x "$PIN_DIR/cargo"
           echo "$PIN_DIR" >> "$GITHUB_PATH"
 
+      - name: Decode release keystore
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KS_B64:-}" ]; then
+            echo "ANDROID_KEYSTORE_B64 secret is not set; the APK will stay debug-signed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/sulafat-release.p12"
+          echo "BERN_ANDROID_KEYSTORE=$RUNNER_TEMP/sulafat-release.p12" >> "$GITHUB_ENV"
+          echo "Release keystore decoded ($(wc -c < "$RUNNER_TEMP/sulafat-release.p12") bytes)." | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Bern check and package Android APK
         shell: bash
+        env:
+          BERN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BERN_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BERN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           cd lilt
@@ -344,6 +362,22 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           apk="release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
           unzip -l "$apk" | grep "lib/arm64-v8a/.*\.so"
+
+          # Signature guard: the release key (cert SHA-256 fingerprint below)
+          # must sign every published APK, otherwise users cannot update in
+          # place and must uninstall. Debug-signed builds only ever carry the
+          # Android debug certificate.
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | head -n 1)
+          certs=$("$apksigner" verify --print-certs "$apk" | tr -d ':' | tr 'A-Z' 'a-z')
+          echo "$certs"
+          if [ -n "${BERN_ANDROID_KEYSTORE:-}" ]; then
+            if ! echo "$certs" | grep -q "7abfdce0e78404cea98aba776a1610979231d2b39b7da3b1d0bbeb059d6ae1a4"; then
+              echo "ERROR: APK is not signed with the Sulafat release certificate" >&2
+              exit 1
+            fi
+          else
+            echo "WARNING: debug-signed APK (no release keystore secret)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
           # Regression guard: 0.3.0-beta.5 shipped without libc++_shared.so.
           # libbern_app.so has DT_NEEDED libc++_shared.so, so the app crashed at

@@ -12,7 +12,9 @@
 - [x] **关于页清理**：删除“Sulafat（天琴）是本地优先的音乐播放器：Rust 引擎负责…”与“测试版边界：…”两段描述（用户要求；工程口径本来就在 AGENTS/TODO，README 不受影响）。
 - [x] **检查更新（新命令 `check_update`）**：协议 Snapshot 新增 `update_note`、Commands 新增 `check_update(current)`（core 委托齐全）；后端走后台线程 GET `https://api.github.com/repos/houmu05/sulafat/releases?per_page=15`（用列表端点因既有发布均为 prerelease，`/releases/latest` 会 404），跳过 draft、按版本序取最新（`compare_release_versions`：数值核心 + 预发布后缀，stable > pre-release），结果写入 `update_note`（发现新版/已最新/当前更新/失败摘要）。传输复用 `lilt-lua` 新增的 `app_https_get`（同一 WinHTTP 策略层：HTTPS-only、host 白名单 `api.github.com`、DNS 公网预检、禁重定向、2 MiB 响应上限；非 Windows 报“传输不可用”）。关于页新增 `about_check_update` 按钮（icon `arrow.clockwise`）+ `update_note` 文本行。**无自动下载安装**。
 - [x] **本地验证**：`cargo fmt --all --check`；测试 **66 passed / 2 ignored**（backend 7→9：新增版本比较与 release 选取两测，纯离线 JSON）；`bern check` windows/android 均 **23 components / 1 window**。
-- [~] **验证边界**：检查更新的真实 GitHub 请求**未在运行中的应用里端到端验证**（仅离线单测 + 编译）；Android/Linux 上该按钮会显示传输不可用摘要；`update_pending` 并发防护未实测。v0.3.1 的三平台包尚未在真机/新装环境复验（尤其 Android 竖屏）。
+- [x] **Android release 签名（自 v0.3.2 生效）**：本机无 JDK，用 OpenSSL 生成 PKCS12（`C:\Users\houmu\sulafat-keystore\sulafat-release.p12`，alias `sulafat-release`，RSA-2048，到期 2056-12-17，证书 SHA-256 指纹 `7abfdce0…9d6ae1a4`；密码存同目录，**不入库**）；四个 GitHub secrets（`ANDROID_KEYSTORE_B64`/`ANDROID_KEYSTORE_PASSWORD`/`ANDROID_KEY_ALIAS`/`ANDROID_KEY_PASSWORD`）已写入 `houmu05/sulafat`；工作流 Android job 新增 Decode keystore 步骤（secret 缺失回退 debug 签名并提示）与 `apksigner verify --print-certs` 指纹守卫（不符即失败）。Bern 侧机制核实自 `bern-backend-compose/project.rs`：Gradle signingConfig 读这四个 `BERN_ANDROID_*` 环境变量。
+- [x] **发布记录归档**：`docs/BETA-RELEASE.md` 改写为 0.3.1 验收记录（19 资产、CI run 51768771281 success、debug 签名说明），beta.3 记录归档到 `docs/BETA-RELEASE-0.3.0-beta.3.md`；AGENTS.md §2 基线、§6.1a 签名条目、§9 索引同步。
+- [~] **验证边界**：检查更新的真实 GitHub 请求**未在运行中的应用里端到端验证**（仅离线单测 + 编译）；Android/Linux 上该按钮会显示传输不可用摘要；`update_pending` 并发防护未实测。**release 签名链路未经 CI 实跑**——secrets 已配、工作流已改，但首个签名 APK 要等 v0.3.2 tag 触发才能证明（apksigner 指纹守卫会兜底）；v0.3.1→v0.3.2 的 debug→release 切换需真机验证一次“卸载后装新版、之后覆盖升级不卸载”。
 
 ## 2026-12-25 Android 竖屏 UI（compact 布局）与共享存储扫描硬编码（工作树；未打新包）
 
