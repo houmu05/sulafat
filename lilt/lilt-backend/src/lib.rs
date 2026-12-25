@@ -25,6 +25,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,6 +125,10 @@ struct Persist {
     volume: Option<i64>,
     #[serde(default)]
     appearance: Option<String>,
+    /// Folder the user last scanned, so a restart keeps it instead of
+    /// falling back to the default Music folder.
+    #[serde(default)]
+    library_folder: Option<String>,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -183,11 +188,35 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The data directory is resolved once and cached: on Android the answer
+/// comes from a host round-trip that only works while the engine owns the
+/// thread, and scan/cache workers must see the same path the engine picked.
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
 fn data_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR.get() {
+        return dir.clone();
+    }
+    let resolved = resolve_data_dir();
+    // A resolution that fell through to the relative placeholder (an Android
+    // call made outside the engine) must not be cached forever; a later
+    // engine-context call gets to fix it.
+    let env_override = std::env::var_os("LILT_DATA_DIR").is_some_and(|v| !v.is_empty());
+    if env_override || resolved != PathBuf::from(".lilt-data") {
+        let _ = DATA_DIR.set(resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("LILT_DATA_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
         }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(ext) = bern::platform::external_files_dir() {
+        return ext.join("lilt");
     }
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(dir).join("Lilt");
@@ -202,6 +231,21 @@ fn data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".lilt-data")
+}
+
+fn platform_label() -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    match std::env::consts::OS {
+        "windows" => format!("Windows {arch}"),
+        "android" => format!("Android {arch}"),
+        "macos" => format!("macOS {arch}"),
+        "linux" => format!("Linux {arch}"),
+        other => other.to_string(),
+    }
 }
 
 fn persist_path() -> PathBuf {
@@ -251,11 +295,20 @@ fn default_music_folder() -> String {
             return dir;
         }
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
-    home.map(|h| h.join("Music").display().to_string())
-        .unwrap_or_else(|| "Music".into())
+    #[cfg(target_os = "android")]
+    {
+        // The shared Music folder every Android phone mounts; the scan guard
+        // in begin_scan explains the all-files grant when it is missing.
+        return "/storage/emulated/0/Music".into();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        home.map(|h| h.join("Music").display().to_string())
+            .unwrap_or_else(|| "Music".into())
+    }
 }
 
 impl Default for Backend {
@@ -345,6 +398,10 @@ impl Default for Backend {
                 online_status: "尚未搜索网易云音乐。".into(),
                 online_logged_in: false,
                 online_account: String::new(),
+                data_dir: String::new(),
+                platform_label: platform_label(),
+                storage_android: cfg!(target_os = "android"),
+                storage_allowed: true,
                 backend_revision: 0,
             },
             library: Vec::new(),
@@ -413,6 +470,16 @@ impl Backend {
         }
         self.persist = load_persist();
         self.favorites = self.persist.favorites.iter().cloned().collect();
+        if let Some(folder) = self.persist.library_folder.clone() {
+            if !folder.trim().is_empty() {
+                self.state.folder = folder;
+            }
+        }
+        self.state.data_dir = data_dir().display().to_string();
+        self.state.platform_label = platform_label();
+        self.state.storage_android = cfg!(target_os = "android");
+        self.state.storage_allowed = bern::platform::all_files_allowed();
+        self.state.plugin_dir = plugins_dir().display().to_string();
         if let Some(percent) = self.persist.volume {
             let percent = percent.clamp(0, 100);
             self.volume = percent as f32 / 100.0;
@@ -460,10 +527,22 @@ impl Backend {
             return Err(CommandError::new("scanning", "扫描正在进行中"));
         }
         let folder = if folder.trim().is_empty() {
-            default_music_folder()
+            if !self.state.folder.trim().is_empty() {
+                self.state.folder.clone()
+            } else {
+                default_music_folder()
+            }
         } else {
             folder.trim().to_string()
         };
+        // Android only reads shared storage by path once the user granted
+        // "all files access"; elsewhere the check is compile-time true.
+        if folder.starts_with("/storage/") && !bern::platform::all_files_allowed() {
+            return Err(CommandError::new(
+                "storage_denied",
+                "还没有共享存储权限：到 设置 → 存储 点“前往授权”并允许所有文件访问后重试。",
+            ));
+        }
         let path = PathBuf::from(&folder);
         if !path.is_dir() {
             return Err(CommandError::new(
@@ -471,6 +550,8 @@ impl Backend {
                 format!("文件夹不存在：{folder}"),
             ));
         }
+        self.persist.library_folder = Some(folder.clone());
+        self.save_persist();
         self.state.scanning = true;
         self.state.folder = folder.clone();
         self.state.feedback = format!("正在扫描 {folder} …");
@@ -1957,6 +2038,20 @@ impl lilt::Engine for Backend {
 
     fn wake(&mut self) {
         self.ensure_initialized();
+        if self.state.storage_android {
+            let allowed = bern::platform::all_files_allowed();
+            if allowed != self.state.storage_allowed {
+                self.state.storage_allowed = allowed;
+                if allowed {
+                    self.state.feedback = "已获得所有文件访问权限，可以扫描音乐文件夹了。".into();
+                    if self.library.is_empty() && !self.state.scanning {
+                        if let Err(error) = self.begin_scan(String::new()) {
+                            self.state.feedback = error.message.clone();
+                        }
+                    }
+                }
+            }
+        }
         while let Ok(result) = self.scan_rx.try_recv() {
             self.state.scanning = false;
             match result {
@@ -2081,6 +2176,24 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         let folder = self.state.folder.clone();
         self.begin_scan(folder)
+    }
+
+    fn grant_storage(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.state.storage_android {
+            self.state.feedback = "当前平台直接读取本地文件，无需额外授权。".into();
+            self.state.storage_allowed = true;
+            return Ok(());
+        }
+        bern::platform::ask_all_files()
+            .map_err(|error| CommandError::new("grant_failed", error.to_string()))?;
+        self.state.storage_allowed = bern::platform::all_files_allowed();
+        self.state.feedback = if self.state.storage_allowed {
+            "已获得所有文件访问权限。".into()
+        } else {
+            "请在系统页面开启「所有文件访问」，返回应用后会自动刷新。".into()
+        };
+        Ok(())
     }
 
     fn search(&mut self, query: String) -> Result<(), CommandError> {
@@ -3221,6 +3334,34 @@ mod tests {
         }
         let (r, g, b) = normalize_accent((20, 20, 22));
         assert!(relative_luminance(r, g, b) > 0.15);
+    }
+
+    #[test]
+    fn library_folder_round_trips_and_old_json_defaults_to_none() {
+        let saved = Persist {
+            library_folder: Some("/storage/emulated/0/Music".to_string()),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let loaded: Persist = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            loaded.library_folder.as_deref(),
+            Some("/storage/emulated/0/Music")
+        );
+        // State files written before this field existed must still load.
+        let legacy: Persist = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.library_folder, None);
+    }
+
+    #[test]
+    fn platform_label_names_the_current_os_and_arch() {
+        let label = platform_label();
+        let known = ["Windows ", "Android ", "macOS ", "Linux "];
+        assert!(
+            known.iter().any(|prefix| label.starts_with(prefix)),
+            "unexpected platform label {label}"
+        );
+        assert!(label.ends_with("x64") || label.ends_with("arm64"));
     }
 
     #[test]

@@ -115,6 +115,7 @@ delegate_commands! {
     fn set_appearance(appearance: Appearance);
     fn scan(folder: String);
     fn rescan();
+    fn grant_storage();
     fn search(query: String);
     fn clear_search();
     fn next_page();

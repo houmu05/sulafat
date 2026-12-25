@@ -25,6 +25,12 @@ brand_seed = "#F0646C"
 supported = ["zh-Hans", "en"]
 default = "zh-Hans"
 
+# Phone portrait and landscape (and portrait tablets) fall below 900 dp and
+# render the touch layouts; the desktop window never gets narrower than its
+# 1360 min_width, so Windows/Linux stay on the existing layout.
+[layouts]
+compact_below = 900
+
 [protocol]
 package = "lilt-protocol"
 source = "lilt-protocol/src/lib.rs"
@@ -56,4 +62,6 @@ platform = "android"
 # the active NDK sysroot into app/src/main/jniLibs/<abi>/, so it lands in the
 # APK's lib/arm64-v8a. Without it the process dies at startup with
 # UnsatisfiedLinkError: dlopen failed: library "libc++_shared.so" not found.
-android = { min_sdk = 28, network = true, cxx_runtime = true }
+# all_files_access = true declares MANAGE_EXTERNAL_STORAGE so the engine can
+# scan shared music folders by path after ask_all_files() (see 设置 → 存储).
+android = { min_sdk = 28, network = true, cxx_runtime = true, all_files_access = true }

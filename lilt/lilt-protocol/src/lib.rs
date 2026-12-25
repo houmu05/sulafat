@@ -386,6 +386,18 @@ pub mod lilt {
         pub online_logged_in: bool,
         #[content]
         pub online_account: String,
+        /// The resolved application data directory shown on 设置 → 存储.
+        #[content]
+        pub data_dir: String,
+        /// Build platform label, e.g. "Windows x64" or "Android arm64".
+        #[content]
+        pub platform_label: String,
+        /// True on Android builds, where scanning shared storage needs the
+        /// all-files grant surfaced on 设置 → 存储.
+        pub storage_android: bool,
+        /// Whether the OS currently lets the engine read arbitrary paths.
+        /// Always true off Android.
+        pub storage_allowed: bool,
         /// Monotonic backend revision this snapshot was built from.
         ///
         /// The CLI's outer `revision` is Bern's own publication counter; this
@@ -409,6 +421,10 @@ pub mod lilt {
         fn scan(&mut self, folder: String) -> Result<(), CommandError>;
         /// Scan the folder the engine already holds.
         fn rescan(&mut self) -> Result<(), CommandError>;
+        /// On Android, open the system page that lets the app read every file
+        /// on shared storage (needed to scan music folders by path). Other
+        /// platforms need no such grant and report that directly.
+        fn grant_storage(&mut self) -> Result<(), CommandError>;
         fn search(&mut self, query: String) -> Result<(), CommandError>;
         fn clear_search(&mut self) -> Result<(), CommandError>;
         fn next_page(&mut self) -> Result<(), CommandError>;
