@@ -1,6 +1,6 @@
 # Sulafat / 天琴 0.3.0-beta.3 — Windows x64 原生测试版验证记录
 
-> **2026-12-25 工作树状态**：本文件仍是 `0.3.0-beta.3` 的已发行验收记录，未改写为 beta.4，也没有重建发行包。之后的工作树新增浅色/深色主题、Lazer 风格设置页与圆角修复，并按用户接受的 ADR-001 完成 Phase 1 Backend 所有权核对（当前无 SQLite，该项移除）。见 [`ADR-001-DAEMON.md`](ADR-001-DAEMON.md)、[`TODO.md`](../TODO.md) 顶部；主题原生截图在 `artifacts/native-ui-theme-20261225/`。工作树还完成了正在播放页重构与底栏封面入口（模糊封面整页氛围、无卡片歌词、亮/暗与空状态、点击底栏封面进入），设计和验收见 [`UI-UX-PLAN.md`](UI-UX-PLAN.md) §8 与 `artifacts/native-now-playing-20261225/`，未重建发行包。工作树现已将项目原创代码与文档的许可证明确为 **GPL-3.0-only**（根 `LICENSE`、Cargo workspace 的 7 个自有包及 README 已同步；第三方许可不变）；本次没有重建 ZIP，因此以下 beta.3 记录和既有发行包仍是许可声明更新前的产物。以下 beta.3 的“无浅色主题 / 固定深色”、旧正在播放页截图等表述仅属于该版本历史。
+> **2026-12-25 工作树状态**：本文件仍是 `0.3.0-beta.3` 的已发行验收记录，未改写为 beta.4，也没有重建发行包。之后的工作树新增浅色/深色主题、Lazer 风格设置页与圆角修复，并按用户接受的 ADR-001 完成 Phase 1 Backend 所有权核对（当前无 SQLite，该项移除）。见 [`ADR-001-DAEMON.md`](ADR-001-DAEMON.md)、[`TODO.md`](../TODO.md) 顶部；主题原生截图在 `artifacts/native-ui-theme-20261225/`。工作树还完成了正在播放页重构与底栏封面入口（模糊封面整页氛围、无卡片歌词、亮/暗与空状态、点击底栏封面进入），设计和验收见 [`UI-UX-PLAN.md`](UI-UX-PLAN.md) §8 与 `artifacts/native-now-playing-20261225/`，未重建发行包。工作树现已将项目原创代码与文档的许可证明确为 **GPL-3.0-or-later**（同日先定为 GPL-3.0-only，后经用户决定允许后续版本；根 `LICENSE`、Cargo workspace 的 7 个自有包及 README 已同步；第三方许可不变）；本次没有重建 ZIP，因此以下 beta.3 记录和既有发行包仍是许可声明更新前的产物。以下 beta.3 的“无浅色主题 / 固定深色”、旧正在播放页截图等表述仅属于该版本历史。
 
 - 发行标签：`0.3.0-beta.3`
 - 应用版本：`0.3.0`（[`lilt/Bern.toml`](../lilt/Bern.toml)）

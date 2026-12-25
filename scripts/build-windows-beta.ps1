@@ -179,7 +179,7 @@ try {
   [void]$notice.AppendLine('# Third-party notices — Sulafat / 天琴')
   [void]$notice.AppendLine('')
   [void]$notice.AppendLine('Sulafat statically links the packages below (resolved from `Cargo.lock`).')
-  [void]$notice.AppendLine('Sulafat''s own workspace packages are licensed under GPL-3.0-only; see `LICENSE`.')
+  [void]$notice.AppendLine('Sulafat''s own workspace packages are licensed under GPL-3.0-or-later (either version 3 of the License, or, at your option, any later version); see `LICENSE`.')
   [void]$notice.AppendLine('Third-party packages retain the licenses reported by Cargo; their full license')
   [void]$notice.AppendLine('texts are published with each crate. `licenses/` holds the Bern runtime license')
   [void]$notice.AppendLine('and the Fluent icon font license.')
@@ -215,10 +215,10 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
 - 播放队列：底部栏右侧按钮展开/收起；排序、上移/下移、移除、点击播放。
 - 播放：列表循环 / 单曲循环 / 随机播放 / 顺序播放；自动接续下一首。
 - 界面：Sulafat 深墨与暖白浅色双外观（默认跟随系统，可在设置中手动选择并记住）；左侧导航、内容区、底部常驻播放栏与右侧队列抽屉；侧栏只保留 Sulafat 字标，主界面不再有本地优先徽标；按钮、分类、排序、外观 Picker 均为圆角胶囊；底栏音量是填满 Bern flyout 可用宽度的横向弹出卡。设置总览采用两列图标卡片与当前专辑色区。
-- Lua 插件：设置页有启用开关、插件目录与重新加载；启用后校验 Lazer 风格清单并在独立 Luau 沙箱中调用 describe，列出本地插件（名称、版本、权限、describe 结果）。
+- Lua 插件：设置页有 Lua 总开关、每个插件的单独启停开关、插件目录与重新加载，以及 Lua 控制台；启用后校验 Lazer 风格清单并在独立 Luau 沙箱中调用 describe，列出本地插件（名称、版本、权限、describe 结果）。插件不随应用分发，需自行复制到插件目录。
   运行时实现了 Lazer 风格核心（call 契约、包内 require、只读资源、隔离存储、执行预算与 VM 重建、离线 host 与受限 HTTPS，以及 AES/RSA 签名子集）；不实现 ZIP 安装。示例插件在 examples\plugins。
   共享 Rust 后端由 GUI 与生成的 CLI 共同调用；Snapshot 带 backend_revision，后端每次变更发布会发送修订号事件。
-- 网易云音乐：包含 Sulafat 自有的 sulafat.netease Lua 网关（公开搜索、歌词、128 kbps 缓存播放）；启用 Lua 后，单一搜索会自动查询它和任何其它声明 search 能力的 Lua 网关。Lua 关闭时不会联网。设置→账户提供 Cookie 登录（输入遮罩、提交清空；本轮未用真实账号回归）。闭源 Lazer 插件不随包附带，也不再需要手动导入。Windows 上 host.http 可用；Android/Linux 的 HTTP 传输尚未实现，在线搜索会报不可用。
+- 网易云音乐：网关插件（sulafat.netease）位于独立的 Sulafat Lua 插件仓库，不随本包分发；安装并启用 Lua 插件后，单一搜索会自动查询声明 search 能力的 Lua 网关。Lua 关闭时不会联网。设置→账户提供 Cookie 登录（输入遮罩、提交清空；本轮未用真实账号回归）。Windows 上 host.http 可用；Android/Linux 的 HTTP 传输尚未实现，在线搜索会报不可用。
 
 常用命令行（在包根目录）
   bin\lilt.exe state                         查看引擎状态（JSON）
@@ -238,16 +238,16 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
 应用不启动本地网络服务、不上传曲库、没有遥测。启用 Lua 并使用网易云插件时会按插件清单的白名单 HTTPS 主机联网；账号 Cookie 只交给插件自己的隔离 storage，不写入快照/日志，也不会从 Lazer 自动迁移。
 
 测试版边界
-- 本地曲库/封面/歌词 + 通过用户自行安装的 Lazer 闭源插件获取的网易云搜索结果、128 kbps 缓存播放、歌词与 Cookie 登录入口；扫码/密码登录、歌单写入、在线补全与在线歌单尚未接入。
+- 本地曲库/封面/歌词 + 用户自行安装的网易云 Lua 网关提供的搜索、按会员等级封顶的音质缓存播放（默认最高按账号等级：普通→较高、VIP→无损、SVIP→Hi-Res）、歌词与 Cookie 登录入口；真实 VIP/SVIP 提升与扫码/密码登录、歌单写入、在线补全尚未接入或未实测。
 - Lua 是 Lazer 风格核心子集（使用 Luau，非 Lazer 的 Lua 5.3 实现），不支持 ZIP 安装、文件沙箱、socket/WebSocket/timer/player/UI；不能称为完整 Lazer 兼容。
-- 网易云插件源码不随包分发（Lazer 市场标记闭源/Private）；包内仅包含从本机 Lazer 导入的安装脚本与说明。
+- 网易云 Lua 插件不随包分发，需从独立的 Sulafat Lua 插件仓库获取并复制到插件目录；包内仅带 examples\plugins 示例插件与说明。
 - 浅色/深色 + 跟随系统（默认），动态专辑强调色对两种外观分别校正对比度；系统字体；未提供手动封面/歌词匹配。
 - 搜索框仍是 Bern 0.7.1 TextInput 的原生默认小圆角（该版本没有圆角属性），其它 Picker/按钮圆角已补齐。
 - 不使用 Windows 安装器（MSI）；删除整个文件夹即可卸载，用户数据需要时手动删除 %LOCALAPPDATA%\Lilt。
 - 这是测试版，不是正式稳定版。
 
 许可证
-Sulafat / 天琴原创代码与文档采用 GPL-3.0-only（GNU 通用公共许可证第 3 版，仅该版本）发布；完整条款见包根目录 LICENSE。
+Sulafat / 天琴原创代码与文档采用 GPL-3.0-or-later（GNU 通用公共许可证第 3 版，或按你的选择任何后续版本）发布；完整条款见包根目录 LICENSE。
 Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三方组件保持各自许可，详见 THIRD-PARTY-NOTICES.md 与 licenses/。
 '@
   Write-Utf8 (Join-Path $stage '使用说明.txt') ($usage -replace "`r?`n", "`r`n")
@@ -262,7 +262,7 @@ Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三
     platform = 'windows'
     architecture = 'x64'
     kind = 'portable-beta'
-    license = 'GPL-3.0-only'
+    license = 'GPL-3.0-or-later'
     ui = 'Rust + Bern 0.7.1 (WinUI 3 / XAML Islands)'
     builtAt = [DateTime]::UtcNow.ToString('o')
     rustc = ((& (Join-Path (Split-Path -Parent $cargo) 'rustc.exe') --version) | Out-String).Trim()

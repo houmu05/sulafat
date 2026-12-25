@@ -206,6 +206,8 @@ pub struct LiltDraft {
     pub netease_cookie: String,
     /// Whether the compact bottom-bar volume popover is open.
     pub volume_open: bool,
+    /// Lua snippet typed into the Settings > Lua plugins console.
+    pub lua_console_code: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +260,62 @@ pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) 
                             mobile_shell(app: app)
                         }
                     }
+                    if app.plugin_consent_pending { plugin_consent_modal(app: app) }
                 }
+            }
+        }
+    }
+}
+
+/// First-run per-plugin network consent dialog, modeled on Lazer's plugin
+/// permission sheet. Closing saves the switch value; a denied plugin keeps
+/// loading offline while its sandbox allow-list stays empty.
+#[component]
+pub fn plugin_consent_modal(app: lilt::Client) -> impl View {
+    ui! {
+        Modal(width: 540) {
+            Column(gap: 14, padding: 22) {
+                Row(gap: 12, align: center) {
+                    Stack(variant: icon_tile, width: 42, height: 42) {
+                        Column(width: 42, height: 42, align: center, padding_y: 9) {
+                            Label(title: app.plugin_consent_name, icon: "puzzlepiece.extension", display: icon, color: on_accent)
+                        }
+                    }
+                    Column(gap: 2) {
+                        Text(content: app.plugin_consent_name, style: headline, bold: true)
+                        Text(content: app.plugin_consent_meta, style: caption, emphasis: secondary)
+                    }
+                }
+                Divider
+                Row(gap: 8, align: center) {
+                    Label(title: tr! { "zh-Hans" => "网络访问权限", "en" => "Network access" }, icon: "globe", display: icon, color: accent)
+                    Text(content: tr! { "zh-Hans" => "网络访问权限", "en" => "Network access" }, style: body, bold: true)
+                }
+                Text(content: tr! { "zh-Hans" => "该插件仅限访问以下白名单网络域名：", "en" => "This plugin may only contact these allow-listed hosts:" }, style: caption, emphasis: secondary)
+                Stack(variant: note) {
+                    Column(gap: 4, padding: 14) {
+                        Text(content: app.plugin_consent_hosts, style: body)
+                    }
+                }
+                Row(gap: 12, align: center) {
+                    Column(gap: 2) {
+                        Text(content: tr! { "zh-Hans" => "允许网络访问", "en" => "Allow network access" }, style: body, bold: true)
+                        Text(content: tr! { "zh-Hans" => "关闭后该插件无法发起任何 HTTPS 请求；域名白名单仍单独生效。", "en" => "When off this plugin cannot make any HTTPS request; the host allow-list still applies separately." }, style: caption, emphasis: secondary)
+                    }
+                    Spacer
+                    Switch(id: plugin_consent_allow, label: tr! { "zh-Hans" => "允许网络访问", "en" => "Allow network access" }, checked: app.plugin_consent_allow) => app.set_plugin_consent_allow(app.plugin_consent_allow)
+                }
+                Divider
+                Row(gap: 8, align: center) {
+                    Label(title: tr! { "zh-Hans" => "本地数据存储", "en" => "Local storage" }, icon: "folder", display: icon, color: accent)
+                    Text(content: tr! { "zh-Hans" => "本地数据存储", "en" => "Local storage" }, style: body, bold: true)
+                }
+                if app.plugin_consent_storage {
+                    Text(content: tr! { "zh-Hans" => "拥有独立的本地数据存储沙箱（存储于 plugin_data 目录）。", "en" => "Has its own isolated local storage sandbox under plugin_data." }, style: caption, emphasis: secondary)
+                } else {
+                    Text(content: tr! { "zh-Hans" => "未声明本地存储权限。", "en" => "No local storage permission declared." }, style: caption, emphasis: secondary)
+                }
+                Button(id: plugin_consent_close, label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, width: fill, prominence: prominent) => app.confirm_plugin_consent()
             }
         }
     }
@@ -1897,19 +1954,19 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Label(title: tr! { "zh-Hans" => "进入音频设置", "en" => "Open audio" }, icon: "chevron.right", display: icon)
                         }
                     } => app.set_settings_section(SettingsSection::Audio)
-                    Button(id: settings_plugins_btn, label: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, variant: settingscard, width: fill) {
+                    Button(id: settings_plugins_btn, label: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, variant: settingscard, width: fill) {
                         Row(gap: 14, padding: 16, align: center) {
                             Stack(variant: icon_tile, width: 44, height: 44) {
                                 Column(width: 44, height: 44, align: center, padding_y: 10) {
-                                    Label(title: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, icon: "puzzlepiece.extension", display: icon, color: on_accent)
+                                    Label(title: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, icon: "puzzlepiece.extension", display: icon, color: on_accent)
                                 }
                             }
                             Column(gap: 2) {
-                                Text(content: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, style: headline, bold: true)
-                                Text(content: tr! { "zh-Hans" => "Lua 扩展 · 本地插件", "en" => "Lua extensions · local plugins" }, style: caption, emphasis: secondary)
+                                Text(content: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, style: headline, bold: true)
+                                Text(content: tr! { "zh-Hans" => "单个开关 · 本地插件 · Lua 控制台", "en" => "Per-plugin switches · local plugins · Lua console" }, style: caption, emphasis: secondary)
                             }
                             Spacer
-                            Label(title: tr! { "zh-Hans" => "进入插件设置", "en" => "Open plugins" }, icon: "chevron.right", display: icon)
+                            Label(title: tr! { "zh-Hans" => "进入 Lua 插件设置", "en" => "Open Lua plugins" }, icon: "chevron.right", display: icon)
                         }
                     } => app.set_settings_section(SettingsSection::Plugins)
                     Button(id: settings_account_btn, label: tr! { "zh-Hans" => "账户与扩展", "en" => "Account and extensions" }, variant: settingscard, width: fill) {
@@ -1963,7 +2020,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                 Column(gap: 14) {
                     Column(gap: 4) {
                         Text(content: tr! { "zh-Hans" => "外观与主题", "en" => "Appearance and theme" }, style: title, bold: true)
-                        Text(content: tr! { "zh-Hans" => "默认跟随 Windows；也可以为 Sulafat 单独固定浅色或深色。", "en" => "Follow Windows by default, or pin Sulafat to light or dark on its own." }, style: body, emphasis: secondary)
+                        Text(content: tr! { "zh-Hans" => "默认跟随系统；也可以为 Sulafat 单独固定浅色或深色。", "en" => "Follow the system by default, or pin Sulafat to light or dark on its own." }, style: body, emphasis: secondary)
                     }
                     Text(content: tr! { "zh-Hans" => "显示", "en" => "Display" }, style: caption, emphasis: secondary)
                     Stack(variant: panel) {
@@ -1973,7 +2030,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
                                         Column(gap: 2) {
                                             Text(content: tr! { "zh-Hans" => "显示模式", "en" => "Display mode" }, style: body, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "跟随系统时，Windows 切换浅色或深色，Sulafat 立即一起变化。", "en" => "When following the system, Sulafat changes the moment Windows switches between light and dark." }, style: caption, emphasis: secondary)
+                                            Text(content: tr! { "zh-Hans" => "跟随系统时，系统切换浅色或深色，Sulafat 立即一起变化。", "en" => "When following the system, Sulafat changes the moment the system switches between light and dark." }, style: caption, emphasis: secondary)
                                         }
                                         Spacer
                                         Picker(id: appearance_picker, label: tr! { "zh-Hans" => "显示模式", "en" => "Display mode" }, selected: app.appearance, style: chips, shape: capsule, label_hidden: true) => app.set_appearance(app.appearance)
@@ -1983,7 +2040,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     Column(gap: 10, padding_x: 16, padding_y: 14) {
                                         Column(gap: 2) {
                                             Text(content: tr! { "zh-Hans" => "显示模式", "en" => "Display mode" }, style: body, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "跟随系统时，Windows 切换浅色或深色，Sulafat 立即一起变化。", "en" => "When following the system, Sulafat changes the moment Windows switches between light and dark." }, style: caption, emphasis: secondary)
+                                            Text(content: tr! { "zh-Hans" => "跟随系统时，系统切换浅色或深色，Sulafat 立即一起变化。", "en" => "When following the system, Sulafat changes the moment the system switches between light and dark." }, style: caption, emphasis: secondary)
                                         }
                                         Picker(id: appearance_picker, label: tr! { "zh-Hans" => "显示模式", "en" => "Display mode" }, selected: app.appearance, style: chips, shape: capsule, label_hidden: true) => app.set_appearance(app.appearance)
                                     }
@@ -2051,6 +2108,28 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 }
                             }
                             Divider
+                            Adaptive(id: settings_quality_row) {
+                                Layout(size: expanded) {
+                                    Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
+                                        Column(gap: 2) {
+                                            Text(content: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, style: body, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "实际音质按网易云账号会员等级封顶：未登录/普通最高极高，VIP 最高无损，SVIP 最高 Hi-Res", "en" => "Clamped by the NetEase account tier: signed out/normal up to Ex high, VIP up to Lossless, SVIP up to Hi-Res" }, style: caption, emphasis: secondary)
+                                        }
+                                        Spacer
+                                        Picker(id: online_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: chips, shape: capsule, label_hidden: true) => app.set_online_quality(app.online_quality)
+                                    }
+                                }
+                                Layout(size: compact) {
+                                    Column(gap: 10, padding_x: 16, padding_y: 14) {
+                                        Column(gap: 2) {
+                                            Text(content: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, style: body, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "实际音质按网易云账号会员等级封顶：未登录/普通最高极高，VIP 最高无损，SVIP 最高 Hi-Res", "en" => "Clamped by the NetEase account tier: signed out/normal up to Ex high, VIP up to Lossless, SVIP up to Hi-Res" }, style: caption, emphasis: secondary)
+                                        }
+                                        Picker(id: online_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: chips, shape: capsule, label_hidden: true) => app.set_online_quality(app.online_quality)
+                                    }
+                                }
+                            }
+                            Divider
                             Adaptive(id: settings_mode_row) {
                                 Layout(size: expanded) {
                                     Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
@@ -2104,49 +2183,106 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                 }
             }
             if app.settings_section == SettingsSection::Plugins {
-                Stack(variant: panel) {
-                    Column(gap: 10, padding: 20) {
-                        Row(gap: 10, align: center) {
-                            Label(title: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, icon: "puzzlepiece.extension", display: icon, color: accent)
-                            Text(content: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, style: headline, bold: true)
-                            Spacer
-                            Switch(id: lua_toggle, label: tr! { "zh-Hans" => "启用 Lua 插件", "en" => "Enable Lua plugins" }, checked: app.lua_enabled) => app.set_lua(app.lua_enabled)
+                Column(gap: 14) {
+                    Row(gap: 12, align: center) {
+                        Column(gap: 2) {
+                            Text(content: tr! { "zh-Hans" => "插件管理", "en" => "Plugin manager" }, style: title, bold: true)
+                            Text(content: app.plugin_count, style: body, emphasis: secondary)
                         }
-                        Text(content: tr! { "zh-Hans" => "本地 Luau 沙箱按 Lazer 风格契约加载插件：每插件 VM、调用预算、包内 require、只读资源、隔离存储，以及仅限清单白名单 HTTPS 主机的 host.http；AES/RSA 可用于插件请求签名。关闭 Lua 会清空在线结果并停止请求。网易云插件是 Lazer 的闭源插件，本包不附带，请从本机 Lazer 安装。", "en" => "A local Luau sandbox loads Lazer-style plugins with one VM per plugin, call budgets, bundled require, read-only resources, isolated storage, and host.http limited to allow-listed HTTPS hosts; AES/RSA support request signing. Turning Lua off clears online results and stops requests. The closed-source NetEase plugin is not bundled; install it from your local Lazer." }, style: caption, emphasis: secondary)
-                        Row(gap: 8, align: center) {
-                            Text(content: tr! { "zh-Hans" => "插件目录", "en" => "Plugin folder" }, style: body, emphasis: secondary)
-                            Text(content: app.plugin_dir, style: caption, emphasis: secondary, lines: 1)
-                            Spacer
-                            Button(id: reload_plugins, label: tr! { "zh-Hans" => "重新加载插件", "en" => "Reload plugins" }, icon: "arrow.clockwise", enabled: app.lua_enabled) => app.reload_plugins()
+                        Spacer
+                        Text(content: tr! { "zh-Hans" => "Lua 总开关", "en" => "Lua master switch" }, style: caption, emphasis: secondary)
+                        Switch(id: lua_toggle, label: tr! { "zh-Hans" => "启用 Lua 插件", "en" => "Enable Lua plugins" }, checked: app.lua_enabled) => app.set_lua(app.lua_enabled)
+                    }
+                    Stack(variant: note) {
+                        Row(gap: 12, padding: 16, align: center) {
+                            Stack(variant: icon_tile, width: 34, height: 34) {
+                                Column(width: 34, height: 34, align: center, padding_y: 8) {
+                                    Label(title: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, icon: "puzzlepiece.extension", display: icon, color: on_accent)
+                                }
+                            }
+                            Text(content: tr! { "zh-Hans" => "插件运行在独立 Luau 沙箱中，只能访问清单声明的 HTTPS 域名、隔离存储和包内资源。总开关关闭会清空在线结果并卸载全部插件；单个插件可单独启用或禁用，禁用后保留文件与隔离存储。插件不随应用分发，需要自行复制到插件目录。", "en" => "Plugins run in independent Luau sandboxes and can only reach allow-listed HTTPS hosts, isolated storage and bundled resources. Turning the master switch off clears online results and unloads every plugin; each plugin can be enabled or disabled on its own while keeping its files and isolated storage. Plugins are not bundled with the app and must be copied into the plugin folder." }, style: body, emphasis: secondary)
                         }
-                        Text(content: app.lua_status, style: caption, emphasis: secondary)
-                        if app.has_plugins {
+                    }
+                    Stack(variant: panel) {
+                        Column(gap: 0) {
+                            Row(gap: 8, align: center, padding_x: 16, padding_y: 12) {
+                                Text(content: tr! { "zh-Hans" => "插件目录", "en" => "Plugin folder" }, style: body, bold: true)
+                                Text(content: app.plugin_dir, style: caption, emphasis: secondary, lines: 1)
+                                Spacer
+                                Button(id: reload_plugins, label: tr! { "zh-Hans" => "重新加载插件", "en" => "Reload plugins" }, icon: "arrow.clockwise", enabled: app.lua_enabled) => app.reload_plugins()
+                            }
+                            Divider
+                            Row(gap: 8, align: center, padding_x: 16, padding_y: 10) {
+                                Text(content: app.lua_status, style: caption, emphasis: secondary)
+                            }
+                        }
+                    }
+                    if app.has_plugins {
+                        Column(gap: 10) {
                             ForEach(items: app.plugins, key: id) |plugin| {
                                 Stack(variant: note) {
-                                    Column(gap: 4, padding: 12) {
-                                        Row(gap: 8, align: center) {
-                                            Text(content: plugin.name, style: body, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "v{version}", "en" => "v{version}"; version: plugin.version }, style: caption, emphasis: secondary)
-                                            Spacer
-                                            if plugin.ok {
-                                                Text(content: plugin.status, style: caption, color: accent)
-                                            } else {
-                                                Text(content: plugin.status, style: caption, color: status.error)
+                                    Row(gap: 14, padding: 16, align: center) {
+                                        Stack(variant: icon_tile, width: 40, height: 40) {
+                                            Column(width: 40, height: 40, align: center, padding_y: 9) {
+                                                Label(title: plugin.name, icon: "puzzlepiece.extension", display: icon, color: on_accent)
                                             }
                                         }
-                                        Row(gap: 8, align: center) {
-                                            Text(content: plugin.id, style: code)
-                                            Spacer
+                                        Column(gap: 2) {
+                                            Text(content: plugin.name, style: headline, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "{id} · Lua · v{version}", "en" => "{id} · Lua · v{version}"; id: plugin.id, version: plugin.version }, style: caption, emphasis: secondary)
                                             Text(content: plugin.permissions, style: caption, emphasis: secondary)
+                                            if plugin.network {
+                                                Row(gap: 8, align: center) {
+                                                    if plugin.network_allowed {
+                                                        Button(id: plugin_network_btn_manage, label: tr! { "zh-Hans" => "网络权限", "en" => "Network access" }, icon: "globe") => app.open_plugin_consent(plugin.id)
+                                                    } else {
+                                                        Text(content: tr! { "zh-Hans" => "网络访问未授权", "en" => "Network access denied" }, style: caption, emphasis: secondary)
+                                                        Button(id: plugin_network_btn_regrant, label: tr! { "zh-Hans" => "重新授权", "en" => "Re-authorize" }, icon: "globe", prominence: prominent) => app.open_plugin_consent(plugin.id)
+                                                    }
+                                                }
+                                            }
+                                            if !plugin.ok {
+                                                Text(content: plugin.status, style: caption, color: status.error)
+                                            } else if !plugin.enabled {
+                                                Text(content: tr! { "zh-Hans" => "已禁用", "en" => "Disabled" }, style: caption, emphasis: secondary)
+                                            }
+                                            if plugin.description != "" {
+                                                Text(content: plugin.description, style: caption, emphasis: secondary, lines: 1)
+                                            }
                                         }
-                                        if plugin.description != "" {
-                                            Text(content: plugin.description, style: caption, emphasis: secondary)
-                                        }
+                                        Spacer
+                                        Switch(id: plugin_toggle, label: plugin.name, checked: plugin.enabled) => app.set_plugin_enabled(plugin.id, plugin.enabled)
                                     }
                                 }
                             }
                         }
-                        Text(content: tr! { "zh-Hans" => "示例插件位于发行包的 examples/plugins/sulafat-example；把整个文件夹复制到插件目录后重新加载即可看到清单。", "en" => "An example plugin lives in examples/plugins/sulafat-example in the release; copy the whole folder into the plugin folder and reload to see it listed." }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: tr! { "zh-Hans" => "示例插件位于发行包的 examples/plugins/sulafat-example；把整个文件夹复制到插件目录后重新加载即可看到清单。", "en" => "An example plugin lives in examples/plugins/sulafat-example in the release; copy the whole folder into the plugin folder and reload to see it listed." }, style: caption, emphasis: secondary)
+                    Divider
+                    Column(gap: 8) {
+                        Row(gap: 8, align: center) {
+                            Label(title: tr! { "zh-Hans" => "Lua 控制台", "en" => "Lua console" }, icon: "keyboard", display: icon, color: accent)
+                            Text(content: tr! { "zh-Hans" => "Lua 控制台", "en" => "Lua console" }, style: headline, bold: true)
+                        }
+                        Text(content: tr! { "zh-Hans" => "在第一个已启用插件的 Luau 沙箱中执行 Lua；支持 print 与包内 require，受调用预算与 40 秒墙钟限制。", "en" => "Runs Lua inside the first enabled plugin's Luau sandbox with print and bundled require, bounded by the call budget and the 40-second wall clock." }, style: caption, emphasis: secondary)
+                        TextInput(
+                            id: lua_console_input,
+                            label: tr! { "zh-Hans" => "Lua 控制台", "en" => "Lua console" },
+                            label_hidden: true,
+                            value: draft.lua_console_code,
+                            prompt: tr! { "zh-Hans" => "输入 Lua 代码，例如 print('hello') 或 require('ncm.config').quality.default", "en" => "Enter Lua, e.g. print('hello') or require('ncm.config').quality.default" },
+                            kind: multiline,
+                            submit: clear
+                        ) => app.run_lua_console(draft.lua_console_code)
+                        Row(gap: 8, align: center) {
+                            Button(id: lua_console_run, label: tr! { "zh-Hans" => "运行", "en" => "Run" }, icon: "play.fill", prominence: prominent, enabled: app.lua_enabled) => app.run_lua_console(draft.lua_console_code)
+                            Spacer
+                        }
+                        Stack(variant: note) {
+                            Column(gap: 4, padding: 12) {
+                                Text(content: app.lua_console_output, style: code)
+                            }
+                        }
                     }
                 }
             }
@@ -2158,7 +2294,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
                                 Column(gap: 2) {
                                     Text(content: tr! { "zh-Hans" => "音乐平台", "en" => "Music platform" }, style: body, bold: true)
-                                    Text(content: tr! { "zh-Hans" => "网易云音乐 · 通过本机安装的 Lazer Lua 插件连接", "en" => "NetEase Cloud Music via the locally installed Lazer Lua plugin" }, style: caption, emphasis: secondary)
+                                    Text(content: tr! { "zh-Hans" => "网易云音乐 · 通过 Lua 网关连接", "en" => "NetEase Cloud Music via a Lua gateway" }, style: caption, emphasis: secondary)
                                 }
                                 Spacer
                                 if app.online_logged_in {
@@ -2202,7 +2338,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             }
                         }
                     }
-                    Text(content: tr! { "zh-Hans" => "需要先在设置 → 插件中启用 Lua 并安装本机网易云插件。当前只接入 Cookie 登录；扫码、短信、密码登录与导出 Cookie 尚未接入，歌单/收藏写入仍不可用。", "en" => "Enable Lua and install the local NetEase plugin under Settings > Plugins first. Only cookie sign-in is wired; QR, SMS, password login, cookie export and playlist/favorite writes are not available yet." }, style: caption, emphasis: secondary)
+                    Text(content: tr! { "zh-Hans" => "需要先在设置 → Lua 插件中启用 Lua，并把网易云网关安装到插件目录后打开它的开关。当前设置页只接入 Cookie 登录；网关已实现扫码、短信、密码登录与导出 Cookie，但尚未接入界面；歌单/收藏写入仍不可用。", "en" => "Enable Lua under Settings > Lua plugins, install the NetEase gateway into the plugin folder and switch it on first. Only cookie sign-in is wired in this page; the gateway implements QR, SMS, password login and cookie export, but they are not wired into the UI yet; playlist/favorite writes remain unavailable." }, style: caption, emphasis: secondary)
                     if app.online_status != "" {
                         Text(content: app.online_status, style: caption, emphasis: secondary)
                     }

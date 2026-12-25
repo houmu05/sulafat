@@ -92,7 +92,7 @@ pub mod lilt {
         Appearance,
         #[label(tr! { "zh-Hans" => "音频", "en" => "Audio" })]
         Audio,
-        #[label(tr! { "zh-Hans" => "插件", "en" => "Plugins" })]
+        #[label(tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" })]
         Plugins,
         #[label(tr! { "zh-Hans" => "账户", "en" => "Account" })]
         Account,
@@ -102,7 +102,7 @@ pub mod lilt {
         About,
     }
 
-    /// Appearance preference: follow Windows, or keep one mode explicitly.
+    /// Appearance preference: follow the system, or keep one mode explicitly.
     #[value]
     pub enum Appearance {
         #[label(tr! { "zh-Hans" => "跟随系统", "en" => "Follow system" })]
@@ -111,6 +111,22 @@ pub mod lilt {
         Light,
         #[label(tr! { "zh-Hans" => "深色", "en" => "Dark" })]
         Dark,
+    }
+
+    /// Preferred quality tier for online (NetEase) playback. The gateway clamps
+    /// the request to the signed-in account's membership and falls back.
+    #[value]
+    pub enum OnlineQuality {
+        #[label(tr! { "zh-Hans" => "标准", "en" => "Standard" })]
+        Standard,
+        #[label(tr! { "zh-Hans" => "较高", "en" => "Higher" })]
+        Higher,
+        #[label(tr! { "zh-Hans" => "极高", "en" => "Ex high" })]
+        Exhigh,
+        #[label(tr! { "zh-Hans" => "无损", "en" => "Lossless" })]
+        Lossless,
+        #[label(tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" })]
+        Hires,
     }
 
     /// One row of the local library.
@@ -241,6 +257,12 @@ pub mod lilt {
         #[content]
         pub description: String,
         pub ok: bool,
+        /// Per-plugin preference; disabled plugins stay listed but are not loaded.
+        pub enabled: bool,
+        /// Whether the manifest declares a network allow-list.
+        pub network: bool,
+        /// Whether network access is currently granted (always true without network permissions).
+        pub network_allowed: bool,
     }
 
     /// A complete, immutable view of backend state at one revision.
@@ -354,8 +376,10 @@ pub mod lilt {
         pub mode_label: String,
         /// Which playback-order icon and label the player controls should show.
         pub play_mode: PlaybackMode,
-        /// Light/dark preference; System follows the Windows setting.
+        /// Light/dark preference; System follows the platform setting.
         pub appearance: Appearance,
+        /// Preferred online audio quality; the gateway clamps it by membership.
+        pub online_quality: OnlineQuality,
         #[content]
         pub library_count: String,
         #[content]
@@ -374,10 +398,29 @@ pub mod lilt {
         pub playing: bool,
         pub has_prev: bool,
         pub has_next: bool,
-        /// Whether the local Luau plugin list is enabled. Beta: listing only.
+        /// Whether the local Luau plugin list is enabled.
         pub lua_enabled: bool,
+        /// Header count label such as "3 个插件已安装".
+        #[content]
+        pub plugin_count: String,
         #[content]
         pub lua_status: String,
+        /// Output of the most recent Lua console evaluation.
+        #[content]
+        pub lua_console_output: String,
+        /// First-run network access consent prompt for the next plugin.
+        pub plugin_consent_pending: bool,
+        #[content]
+        pub plugin_consent_id: String,
+        #[content]
+        pub plugin_consent_name: String,
+        #[content]
+        pub plugin_consent_meta: String,
+        /// Bullet list of allow-listed hosts, one per line.
+        #[content]
+        pub plugin_consent_hosts: String,
+        pub plugin_consent_storage: bool,
+        pub plugin_consent_allow: bool,
         #[content]
         pub plugin_dir: String,
         #[content]
@@ -421,6 +464,8 @@ pub mod lilt {
         fn set_settings_section(&mut self, section: SettingsSection) -> Result<(), CommandError>;
         /// Choose a light/dark appearance or follow the system setting.
         fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError>;
+        /// Choose the preferred online audio quality (clamped by account membership).
+        fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError>;
         /// Start scanning a folder in the background. An empty folder means the default music folder.
         fn scan(&mut self, folder: String) -> Result<(), CommandError>;
         /// Scan the folder the engine already holds.
@@ -478,14 +523,29 @@ pub mod lilt {
         /// Seek to a position measured in thousandths of the track duration.
         fn seek(&mut self, permille: i64) -> Result<(), CommandError>;
         fn set_volume(&mut self, percent: i64) -> Result<(), CommandError>;
-        /// Turn the local Luau plugin loader on or off. This beta lists plugins only.
+        /// Turn the local Luau plugin loader on or off.
         fn set_lua(&mut self, enabled: bool) -> Result<(), CommandError>;
         /// Scan the local plugin folder again while the Lua switch is on.
         fn reload_plugins(&mut self) -> Result<(), CommandError>;
-        /// Search the enabled NetEase gateway (requires the Lua switch and the
-        /// locally installed lazer.netease plugin).
+        /// Enable or disable one installed plugin without removing its files.
+        fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
+        /// Change the "allow network access" switch inside the consent prompt
+        /// without saving the decision yet.
+        fn set_plugin_consent_allow(&mut self, allow: bool) -> Result<(), CommandError>;
+        /// Close the current network consent prompt, persisting the selected
+        /// allow/deny choice and continuing with the next pending plugin.
+        fn confirm_plugin_consent(&mut self) -> Result<(), CommandError>;
+        /// Re-open the network consent prompt for an already installed plugin
+        /// (for example after the user previously denied network access).
+        fn open_plugin_consent(&mut self, id: String) -> Result<(), CommandError>;
+        /// Evaluate a Lua snippet in the first enabled plugin's sandbox and
+        /// store the printed/returned output in `lua_console_output`.
+        fn run_lua_console(&mut self, code: String) -> Result<(), CommandError>;
+        /// Search the enabled NetEase gateway (requires the Lua switch and an
+        /// enabled NetEase gateway plugin).
         fn search_online(&mut self, query: String) -> Result<(), CommandError>;
-        /// Resolve one online result through its plugin, cache its 128 kbps
+        /// Resolve one online result through its plugin at the selected quality,
+        /// cache the returned audio
         /// stream locally, and play it through the backend audio worker.
         fn play_online_track(&mut self, id: String) -> Result<(), CommandError>;
         /// Sign in to the enabled NetEase gateway by pasting a web Cookie.

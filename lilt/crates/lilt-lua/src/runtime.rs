@@ -7,7 +7,7 @@ use crate::http::{self, HttpRequest};
 use crate::manifest::{Manifest, validate_manifest};
 use crate::package::PluginSource;
 use crate::value::{DataLimits, json_to_lua, lua_to_json};
-use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -372,6 +372,73 @@ impl PluginRuntime {
         Ok(response.body)
     }
 
+    /// Evaluate a Lua snippet in this plugin's VM for the in-app console.
+    ///
+    /// Installs a temporary `print` that collects lines, evaluates the chunk
+    /// under the same budgets as plugin calls, and restores globals afterward.
+    /// Printed lines and a non-nil return value are returned as text. A timeout
+    /// drops the VM so the next plugin call rebuilds it cleanly.
+    pub fn eval_console(&mut self, source: &str) -> Result<String, PluginError> {
+        self.ensure_vm()?;
+        let limits = self.data_limits();
+        self.budget.arm(self.limits.wall_timeout);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let outcome: Result<String, PluginError> = {
+            let vm = self.vm.as_ref().expect("ensure_vm just created the VM");
+            let sink = Arc::clone(&lines);
+            let print = vm
+                .lua
+                .create_function(move |lua, args: MultiValue| {
+                    let tostring: Function = lua.globals().get("tostring")?;
+                    let mut parts = Vec::new();
+                    for arg in args {
+                        parts.push(tostring.call::<String>(arg)?);
+                    }
+                    sink.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(parts.join("\t"));
+                    Ok(())
+                })
+                .map_err(lua_error)?;
+            let globals = vm.lua.globals();
+            globals.set("print", print).map_err(lua_error)?;
+            let result: mlua::Result<Value> = vm.lua.load(source).set_name("=lua console").eval();
+            let restore = globals.set("print", Value::Nil).map_err(lua_error);
+            restore?;
+            match result {
+                Ok(value) => {
+                    let formatted = console_format(&vm.lua, value, limits);
+                    let mut output = lines
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .join("\n");
+                    if !formatted.is_empty() {
+                        if !output.is_empty() {
+                            output.push('\n');
+                        }
+                        output.push_str(&formatted);
+                    }
+                    Ok(output)
+                }
+                Err(error) => {
+                    if self.budget.exhausted() {
+                        Err(self.timeout_error("console"))
+                    } else {
+                        Err(lua_error(error))
+                    }
+                }
+            }
+        };
+        if self.budget.exhausted() || self.budget.check_deadline() {
+            let error = outcome
+                .err()
+                .unwrap_or_else(|| self.timeout_error("console"));
+            self.vm = None;
+            return Err(error);
+        }
+        outcome
+    }
+
     /// Take and clear captured `host.log` entries (oldest first).
     pub fn take_logs(&mut self) -> Vec<LogEntry> {
         let mut state = self
@@ -384,4 +451,23 @@ impl PluginRuntime {
 
 fn lua_error(error: mlua::Error) -> PluginError {
     PluginError::Lua(error.to_string())
+}
+
+fn console_format(lua: &Lua, value: Value, limits: DataLimits) -> String {
+    match &value {
+        Value::Nil => String::new(),
+        Value::Boolean(boolean) => boolean.to_string(),
+        Value::Integer(integer) => integer.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.to_string_lossy(),
+        _ => {
+            if let Ok(json) = lua_to_json(value.clone(), limits) {
+                return serde_json::to_string(&json).unwrap_or_default();
+            }
+            lua.globals()
+                .get::<Function>("tostring")
+                .and_then(|tostring| tostring.call::<String>(value))
+                .unwrap_or_else(|_| "<unprintable>".into())
+        }
+    }
 }

@@ -124,25 +124,6 @@ fn bundled_example_is_a_valid_local_gateway_without_network() {
 }
 
 #[test]
-fn bundled_netease_gateway_manifest_loads_and_describes_without_network() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../lilt-backend/src/builtin_plugins/sulafat.netease");
-    let source = PluginSource::load_dir(&root).unwrap();
-    assert_eq!(source.manifest.id, "sulafat.netease");
-    assert_eq!(source.manifest.kind, PluginKind::Gateway);
-    assert_eq!(source.manifest.provider.as_deref(), Some("netease"));
-    assert_eq!(source.manifest.permissions.network.len(), 2);
-    assert!(source.manifest.permissions.storage);
-    let mut runtime = PluginRuntime::new(&source).unwrap();
-    let described = runtime.describe().unwrap();
-    assert_eq!(described["providers"][0]["id"], "netease");
-    // Empty-query validation happens before any host.http call, so this test
-    // proves the Lua source loads without reaching the network.
-    let empty = runtime.search("netease", "", 20, 0).unwrap();
-    assert!(empty.get("error").is_some());
-}
-
-#[test]
 fn sandbox_removes_dangerous_globals_and_freezes_host() {
     let source = source_with(
         base_manifest(),
@@ -1219,4 +1200,41 @@ fn cookie_helpers_compact_field_and_merge_basic_set_cookie_strings() {
     assert_eq!(value["field_b"], "x=y");
     assert_eq!(value["field_missing_nil"], true);
     assert_eq!(value["merged"], "a=2; c=3; d=4");
+}
+
+#[test]
+fn console_evaluates_lua_and_restores_print() {
+    let mut runtime =
+        runtime("return { call = function(_operation, _args) return print == nil end }\n");
+    assert_eq!(
+        runtime.eval_console("print('hello', 2)").unwrap(),
+        "hello\t2"
+    );
+    assert_eq!(
+        runtime.eval_console("return { a = 1 }").unwrap(),
+        "{\"a\":1}"
+    );
+    assert_eq!(runtime.eval_console("return 1 + 2").unwrap(), "3");
+    assert_eq!(
+        runtime.eval_console("print('a') return 'b'").unwrap(),
+        "a\nb"
+    );
+    // Console print does not stay installed for plugin calls.
+    assert_eq!(runtime.call("ping", json!({})).unwrap(), json!(true));
+}
+
+#[test]
+fn console_timeout_drops_the_vm_and_next_use_recovers() {
+    let limits = RuntimeLimits {
+        max_instructions: 5000,
+        wall_timeout: Duration::from_secs(5),
+        ..RuntimeLimits::default()
+    };
+    let mut runtime = runtime_from(
+        "return { call = function(_operation, _args) return 'alive' end }\n",
+        limits,
+    );
+    let error = runtime.eval_console("while true do end").unwrap_err();
+    assert!(matches!(error, PluginError::Timeout(_)), "{error}");
+    assert_eq!(runtime.call("ping", json!({})).unwrap(), json!("alive"));
 }

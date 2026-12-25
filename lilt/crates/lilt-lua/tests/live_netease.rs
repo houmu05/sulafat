@@ -1,4 +1,4 @@
-//! Opt-in live compatibility check against a locally installed Lazer plugin.
+//! Opt-in live compatibility check against a locally installed NetEase gateway.
 //!
 //! No plugin source or credentials are stored in this repository. Run with:
 //! `LILT_NETEASE_PLUGIN=<plugin dir> cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`
@@ -7,7 +7,7 @@ use lilt_lua::{PluginRuntime, PluginSource};
 use std::path::PathBuf;
 
 #[test]
-#[ignore = "requires LILT_NETEASE_PLUGIN pointing to a local Lazer plugin copy"]
+#[ignore = "requires LILT_NETEASE_PLUGIN pointing to a local plugin copy"]
 fn installed_netease_gateway_smoke() {
     let root =
         PathBuf::from(std::env::var_os("LILT_NETEASE_PLUGIN").expect("set LILT_NETEASE_PLUGIN"));

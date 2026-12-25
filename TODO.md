@@ -6,6 +6,61 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-25 重新授权入口、插件仓库上传 GitHub 与使用声明（工作树；未打新包）
+
+- [x] **拒绝后重新授权入口**：`PluginRow` 新增 `network` / `network_allowed`；后端 `plugin_network_info` 缓存原始 manifest 的白名单/meta/存储信息；`lilt-backend`/`lilt-core`/协议新增 `open_plugin_consent(id)`。设置→Lua 插件卡片在声明网络时显示 `plugin_network_btn_manage`（已允许→“网络权限”）或 `plugin_network_btn_regrant`（未授权/已拒绝→“重新授权”）按钮，点击重新弹出 `plugin_consent_modal` 并以已保存选择初始化开关，关闭后再次持久化并应用到运行时。
+- [x] **上传 GitHub**：创建公开仓库 <https://github.com/houmu05/sulafat-plugins>，推送 `main`（`ee5fbad`、`27cc5c9`、`a374e32`）。
+- [x] **使用声明**：在插件仓库 `README.md` 与 `docs/PLUGINS-NETEASE.md` §8 增加非官方第三方项目声明（与网易云音乐无隶属/合作/授权/官方支持；Web 接口非官方公开稳定 API，仅学习研究与技术交流；不提供/不托管/不分发音乐内容、不内置在线平台账号/私有接口/音源；不得绕过访问控制/会员/DRM/付费墙或替代官方客户端；作者独立开发/非官方背书、责任自负；尊重版权仅管理合法持有文件）。提交 `79b95a2`。
+- [x] **验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **70 passed / 2 ignored**；`bern check --target windows` / `--target android` 均 **24 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过。
+- [~] **边界**：重新授权按钮只做了编译校验（`bern check`、`cargo check`）与离线持久化测试，未做 Windows 原生点击/截图验收；重新打开授权框/切换开关的端到端 UI 行为待实机确认；未重建发行包。
+
+## 2026-12-25 Lua 插件首次网络访问授权（工作树；未打新包）
+
+- [x] **授权模型**：`Persist.plugin_network_grants: HashMap<String, bool>` 按插件持久化网络访问选择（缺失=首次待确认，true=允许，false=拒绝）；`scan_plugins()` 对声明 `permissions.network` 且无记录的启用插件清空运行时 manifest 的 `permissions.network`（`host.http` 与 `download_media` 全部拒绝），并把插件名/meta、白名单域名列表、存储权限写入 `Snapshot.plugin_consent_*`。
+- [x] **Lazer 风格授权弹窗**：新增 `plugin_consent_modal`（`Modal(width: 540)`，挂在根 `Stack`），显示插件图标/名称/`id · v版本 · provider · Lua`、网络访问权限白名单列表、`plugin_consent_allow` 开关（默认开）、本地数据存储说明与全宽 `plugin_consent_close` 关闭按钮；`set_plugin_consent_allow(allow)` 暂存开关，`confirm_plugin_consent()` 保存 true/false 并重扫（队列化下一个待确认插件）。
+- [x] **白名单强制**：允许后恢复 manifest 的 host+port 白名单，仍由 `host.http` 的 HTTPS/主机匹配/公网 IP 预检/禁重定向强制；拒绝或未确认时白名单为空，任何网络请求失败；插件仍可离线加载/列出。
+- [x] **验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **70 passed / 2 ignored**（backend 12、lua 50、core 2、audio 3、domain 3；新增 `plugin_network_grants` 往返/旧 JSON 默认测试）；`bern check --target windows` 与 `--target android` 均 **24 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过。
+- [~] **边界**：只做了编译与序列化单测，未在 Windows 原生窗口实拍授权弹窗/开关/关闭流程，也未验证拒绝后 host.http 在真实插件中的错误文案；拒绝后的界面重新授权入口见上一节；未重建发行包。
+
+## 2026-12-25 Lua 插件移出 Sulafat：独立插件仓库与移除内置分发（工作树；未打新包）
+
+- [x] **独立插件仓库**：在 `C:\Users\houmu\Documents\deepseek-harness\sulafat-plugins` 初始化新的独立 git 仓库（`main`）；包含 `plugins/sulafat.netease/`（`manifest.json`、`entry.lua`、`ncm/*.lua`）、`README.md`、`AGENTS.md`、GPL-3.0-or-later `LICENSE` 与 `.gitignore`。**已上传 GitHub**：<https://github.com/houmu05/sulafat-plugins>（公开仓库，`main` 已推送，含使用声明提交 `a374e32`、`79b95a2`）。
+- [x] **移除 Sulafat 内置分发**：删除 `lilt/lilt-backend/src/builtin_plugins/`；移除 `BUILTIN_NETEASE_FILES`（`include_str!`）、`install_builtin_plugins()` 与 `scan_plugins` 中的自动安装调用；Lua 插件默认不再随 Sulafat 分发，用户需手动把插件文件夹复制到插件目录。后端 `netease_runtime_index()` 仍优先选择已安装的 `sulafat.netease`，并保留 `lazer.netease` 导入脚本作为后备。
+- [x] **清理内置文案**：`lilt-ui` 插件页提示条改为“插件不随应用分发，需要自行复制到插件目录”；账户页改为“通过 Lua 网关连接”与手动安装提示；后端错误提示去掉“内置网易云网关会自动安装”；`README.md` 与 `scripts/build-windows-beta.ps1` 使用说明同步（脚本保持 UTF-8 BOM + 398 CRLF）。
+- [x] **测试调整**：`lilt-lua` 移除依赖仓库内 `builtin_plugins` 路径的两个离线测试与 `bundled_netease_quality_selection_smoke` live 测试；保留 `LILT_NETEASE_PLUGIN` 指向外部插件目录的 `installed_netease_gateway_smoke`。
+- [x] **验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **69 passed / 2 ignored**（lua 50、backend 11、core 2、audio 3、domain 3；1 个离线 ignored + 1 个 live ignored）；`bern check --target windows` 与 `--target android` 均 **23 components / 1 window**；`LILT_NETEASE_PLUGIN=<sulafat-plugins/plugins/sulafat.netease> cargo test ... --test live_netease -- --ignored --nocapture` → 1 passed（搜索“周杰伦”5 首/首条《屋顶》`5257138`、歌词 1 候选、`stream` HTTPS `m701.music.126.net` mp3）。
+- [~] **边界**：插件仓库未推送远端；插件专用的离线模型/quality 单测随插件从 Sulafat 移除，插件仓库暂未建立自己的测试工具；已安装到 `%LOCALAPPDATA%\Lilt\plugins\sulafat.netease` 的旧副本不会自动删除；未重建发行包、未做 Windows 原生窗口截图验收。
+
+## 2026-12-25 Lua 插件设置：每插件启用开关与 Lua 控制台（工作树；未打新包）
+
+- [x] **设置项/分组命名**：设置总览卡片与 `SettingsSection::Plugins` 标签改为“Lua 插件”（保留 `settings_plugins_btn` 与 `SettingsSection::Plugins`）；账户页提示同步改为“设置 → Lua 插件”；插件页说明文案改为内置网关/单插件开关，移除“闭源插件不随包附带”的旧文案。
+- [x] **插件管理页参考 Lazer 重排**：新增 `Snapshot.plugin_count`（“N 个插件已安装”）；标题改为“插件管理”，右侧保留 Lua 总开关；提示条（图标块 + 沙箱/开关说明）、插件目录/状态/重载卡片；每个插件为卡片行：40×40 图标块、名称、`id · Lua · v版本`、权限、失败/禁用状态（仅必要时显示）、描述与右侧 `plugin_toggle` 开关；页尾保留 Lua 控制台。
+- [x] **每插件启用开关**：协议 `PluginRow.enabled` + 命令 `set_plugin_enabled(id, enabled)`；后端 `Persist.disabled_plugins` 持久化禁用 id，`scan_plugins()` 对禁用插件仍校验清单并列出（状态“已禁用”）但不创建 VM，保留文件与隔离存储；切换后保存 `state.json`，Lua 开启时重扫并清空在线结果/账号。UI 每行新增 `Switch(id: plugin_toggle, checked: plugin.enabled)`；插件列表状态行区分已启用（accent）、已禁用（secondary）与失败（error）。
+- [x] **Lua 控制台（运行时）**：`lilt-lua` 新增 `PluginRuntime::eval_console(source)`：在插件 VM 上临时安装 `print`（输出行捕获）、在相同 250k 预算/40s 墙钟下执行 `load(...).eval()`、恢复 `print=nil`；返回打印行与返回值（表格转 JSON），超时丢弃 VM 供下次重建；新增 2 个离线单测（print/表格/恢复全局、超时后重建恢复）。
+- [x] **Lua 控制台（协议/后端/UI）**：协议新增 `run_lua_console(code)` 与 `Snapshot.lua_console_output`；后端在第一个已启用插件 VM 中执行并把输出/错误写入快照（Lua 关闭或无启用插件时写提示）；UI 新增多行 `TextInput(kind: multiline, id: lua_console_input)`、`lua_console_run` 运行按钮与输出面板（`keyboard` 图标，避开 WinUI 图标集不存在的 `terminal`）。
+- [x] **离线与编译验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **71 passed / 3 ignored**（lua 52、backend 11、core 2、audio 3、domain 3；1 个离线 ignored + 2 个 live ignored）；`bern check --target windows` 与 `--target android` 均 **23 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过（仅原有 `Appearance` 未用 import 警告）。
+- [~] **未做原生验收**：新增每插件开关与控制台只经过编译/离线测试，未在 Windows 原生窗口点击验证或截图；未重建发行包。
+
+## 2026-12-25 网易云 Lua 插件重写为 clean-room 网关与音质选择（历史记录；内置分发已由上一节迁出仓库取代）
+
+- [x] **内置多模块网关**：`lilt/lilt-backend/src/builtin_plugins/sulafat.netease/` 升为 v0.2.0，拆为 `entry.lua` + `ncm/{config,store,model,wire,account,catalog,discover,social}.lua`；`lilt-backend` 用 `BUILTIN_NETEASE_FILES`（`include_str!`）内嵌并在 `install_builtin_plugins()` 写入插件目录。实现按公开参考（ncm-api-rs 等）clean-room 编写 NetEase eapi/weapi/web 协议（AES-CBC/ECB、textbook RSA、md5 digest、设备 Cookie 仅 eapi 注入），**未复制 `lazer.netease` 源码，未读取 Lazer `lua_plugin_data`**；后端优先选 `sulafat.netease`，本机 Lazer 导入脚本保留作后备。
+- [x] **操作与清单**：`manifest.json` 网络白名单 4 主机（`music.163.com`、`interface.music.163.com`、`clientlog.music.163.com`、`*.music.126.net`），14 项 capabilities 与 auth `qr,sms,password,cookie,exportCookie`；`entry.lua` 覆盖账户（Cookie/密码/验证码/QR/logout/exportCookie）、目录（搜索/专辑/艺术家/歌单/收藏/歌词）、发现（首页/排行/推荐/电台）、社交（评论/一起听）与播报/上报操作，并统一映射网关错误为 `{error={code,httpStatus,reason}}`（鉴权→40/401，限流→429）。
+- [x] **音质选择与会员封顶（插件侧）**：`describe()` 暴露 `qualities`（`standard/higher/exhigh/lossless/hires`，默认 `exhigh`，caps `free=higher`/`vip=lossless`/`svip=hires`）；`stream(id, quality)` 按 `model.membership`（SVIP=`vipRights.redplus`+`vipCode=300`；VIP=`associator.rights`/`vipType=11`/有效 `musicPackage`；否则 free）封顶并沿音质阶梯向下回退请求 `/api/song/enhance/player/url/v1`；`freeTrialInfo` 试用返回错误码 70；返回实际 `quality`/`membership`/`suffix` 等。
+- [x] **应用侧音质入口**：协议新增 `OnlineQuality` 枚举、`Snapshot.online_quality`、`set_online_quality(quality)`；`Persist.online_quality` 持久化（默认 `exhigh`）；`lilt-core` 委托齐全；`lilt-ui` 设置→音频新增 `settings_quality_row` 与 `online_quality_picker`（expanded 行/compact 堆叠，胶囊 chips）；`play_online_track` 不再硬编码 `"low"`，按所选音质调 `stream` 并按实际 `quality` 写 `current_meta` / `online_status`；账户页文案改为“内置 Lua 网关”。
+- [x] **离线与编译验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **68 passed / 3 ignored**（lua 50、backend 10、core 2、audio 3、domain 3；1 个离线 ignored + 2 个 live ignored）；`bern check --target windows` 与 `--target android` 均 **23 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过（仅原有 `Appearance` 未用 import 警告）。
+- [x] **live smoke（2026-12-25）**：`LILT_NETEASE_PLUGIN=<内置插件目录> cargo test --locked --offline -p lilt-lua --test live_netease -- --ignored --nocapture` → 2 passed：公开搜索“周杰伦”5 首（首条《屋顶》id `5257138`）、歌词 1 候选、`stream` 返回 HTTPS `m801.music.126.net` mp3；weapi 无效 Cookie `loginCookie` 返回错误 40、匿名 `session` null；QR web `qrKey/qrUrl/qrCheck` 返回 800/801/802；匿名音质封顶实测 `low→standard`、`high/lossless/hires→higher`（均 membership `free`）。未打印 Cookie、完整签名 URL 或请求头。
+- [~] **未联网验证的操作**：除 search/lyrics/stream/session/loginCookie 拒绝态/qr* web 外，专辑/艺术家/歌单读写/收藏/推荐/首页/排行/电台/评论/一起听/上报等仅编译与部分离线模型单测，未真实联调；`loginPassword`/`loginCaptcha`/`sendCaptcha` 未做真实登录。
+- [~] **VIP/SVIP 音质提升未实测**：无真实会员凭据；会员判定与 caps 仅离线单测覆盖（free/vip/svip/package/expired），未能验证 VIP→无损、SVIP→Hi-Res 的真实取流。
+- [~] **音质 Picker 未实拍**：仅通过 `bern check` 两目标与 `cargo check -p lilt-ui`，未跑 Windows 原生窗口点击验证或截图；默认 `exhigh` 对未登录账号会被网关降到 `higher`，界面显示实际返回音质文案。
+- [ ] **待办**：有真实账号时验证 VIP/SVIP 音质提升与登录态；按需把 QR/短信/密码登录及目录/歌单操作接到 UI；补 Windows 原生截图与发行包。
+
+## 2026-12-25 许可证改为 GPL-3.0-or-later（工作树；未打新包）
+
+- [x] **决定**：按用户要求，项目原创代码与文档许可证由 GPL-3.0-only 改为 **GPL-3.0-or-later**（“either version 3 of the License, or (at your option) any later version”）。根 `LICENSE` 仍是 GPLv3 官方全文，only/or-later 共用同一文本，未改动。
+- [x] **同步范围**：`lilt/Cargo.toml` `[workspace.package].license`（7 个成员包经 `license.workspace` 继承）；`scripts/build-windows-beta.ps1` 三处（THIRD-PARTY-NOTICES 头、`使用说明.txt` 许可证段、`BUILD-INFO.json`）；`README.md` 许可证段；`AGENTS.md` §1 工作树说明、目录树、§3.7、§7 核验口径；`docs/BETA-RELEASE.md` 0.3.1 记录与 `docs/BETA-RELEASE-0.3.0-beta.3.md` 工作树补记改为“tag 时点 only、工作树已 or-later”；下方旧“项目许可证：GPL-3.0-only”节保留为历史并加指向本节的说明。
+- [x] **验证**：`cargo metadata --locked --offline --no-deps` 显示 7/7 自有包为 `GPL-3.0-or-later`；`scripts/build-windows-beta.ps1` 保持 UTF-8 BOM + 398 CRLF（无裸 LF），PowerShell Parser 语法解析通过。本轮未重跑测试/打包（改动仅许可元数据与文案，不涉及代码逻辑）。
+- [ ] **待办**：既有发行 ZIP（含 v0.3.1）仍是 only 时点产物，未回写；下次按 §6 打包时自动带入 or-later 声明。
+
 ## 2026-12-25 v0.3.1 发布、首页/关于页描述移除与检查更新（已完成；发布边界见内）
 
 - [x] **v0.3.1 发布**：`lilt/Bern.toml` 应用版本 `0.3.0` → `0.3.1`（`fab7c3e`）；删除首页底部面板的“单二进制 Rust 引擎 + Bern 原生界面…”描述行（`7c0e037`，保留“{platform} 原生测试版 / 版本”行）；tag `v0.3.1` 已重指到 `7c0e037`（首次误指 `fab7c3e`，远端旧 tag 已删）。CI「Multi-platform beta packages」首次 run 51766582416 success；重指后 run 51768771281 进行中，完成后以 `--clobber` 覆盖 release 资产。**含本轮竖屏 UI 与存储改动**（`5c25781` 是 tag 祖先，已用 `git merge-base` 与 tag 树内容核实）。
@@ -61,6 +116,8 @@
 证据与边界详见 [docs/ADR-001-DAEMON.md](docs/ADR-001-DAEMON.md)。
 
 ## 2026-12-25 项目许可证：GPL-3.0-only
+
+> **同日更新（见下一节）**：按用户决定，许可证已由 `GPL-3.0-only` 改为 **`GPL-3.0-or-later`**。本节保留为采用 only 时点的记录，当前口径以下一节与 AGENTS.md §3.7 为准。
 
 - [x] **根许可证全文**：新增根目录 `LICENSE`，为 GNU GPL v3 官方全文（29 June 2007；35,149 字节；SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`）。项目明确采用 **only**（仅 GPL v3），不是 `GPL-3.0-or-later`。
 - [x] **Cargo 许可元数据**：`lilt/Cargo.toml` 的 `[workspace.package]` 新增 `license = "GPL-3.0-only"`；`lilt-protocol`、`lilt-backend`、`lilt-core`、`lilt-ui`、`lilt-domain`、`lilt-audio`、`lilt-lua` 7 个自有包均新增 `license.workspace = true` 并保持 `publish = false`。`cargo metadata` 核验 7/7 为 `GPL-3.0-only`。

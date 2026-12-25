@@ -6,7 +6,7 @@ on:
       version:
         description: Release version label (for example 0.3.0-beta.4)
         required: true
-        default: 0.3.0-beta.6
+        default: 0.3.2-beta.1
         type: string
   push:
     tags:
@@ -437,7 +437,14 @@ jobs:
           {
           echo "## Sulafat / 天琴 ${VERSION} — 全平台测试版"
           echo
-          echo "> 首个通过 GitHub Actions 构建的多平台测试版。各平台成熟度不同，请按下方说明选择包；本版为测试预览，未经商店分发签名。"
+          echo "> 全平台测试预览，各平台成熟度不同，请按下方说明选择包；本版未经应用商店分发签名。"
+          echo
+          echo "### 本版本要点"
+          echo
+          echo "- **Lua 插件管理**：设置→Lua 插件支持总开关、每插件单独启停、Lua 控制台；首次加载声明网络的插件会弹出网络访问授权框（展示白名单域名），拒绝后可在插件卡片点“重新授权”。"
+          echo "- **插件不再随应用分发**：包内仅带示例插件；网易云网关位于独立仓库 \`https://github.com/houmu05/sulafat-plugins\`，需手动复制到插件目录后在设置→Lua 插件启用并授权。"
+          echo "- **在线音质选择**：设置→音频可选 标准 / 较高 / 极高 / 无损 / Hi-Res，实际音质按网易云账号会员等级封顶并自动回退。"
+          echo "- **关于页检查更新**：设置→关于可检查 GitHub 最新发布版本（不含自动下载安装）。"
           echo
           echo "### 包内容与选择建议"
           echo
@@ -450,7 +457,7 @@ jobs:
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
           echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
           echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
-          echo "  - **签名**：使用测试用 debug key 签名，可直接侧载安装，不能上架应用商店；跨构建升级若签名不同需先卸载。"
+          echo "  - **签名**：优先使用 Sulafat release keystore 签名（CI 会校验证书 SHA-256 指纹）；若未配置密钥 secret 则回退为 debug 签名。可直接侧载，不能上架应用商店；跨构建升级需同一签名，切换签名前先卸载。"
           echo
           echo "### 安装 Flatpak 单文件包"
           echo
@@ -465,7 +472,7 @@ jobs:
           echo "- **在线网易云/HTTPS 仅限 Windows**：Lua \`host.http\` 当前只实现了 Windows WinHTTP；Linux（含 Flatpak）与 Android 构建可扫描播放本地音乐，但在线网易云搜索/取流在非 Windows 上尚不可用。"
           echo "- **Android 本地曲库与后台**：当前默认扫描环境 \`HOME/Music\` 或设置中指定的文件夹；Android 11+ 外置共享存储权限、SAF 曲库选择和后台媒体控制仍受系统沙箱限制，本版未在真机上做完整曲库回归。"
           echo "- **Linux 音频**：依赖 ALSA / PulseAudio 兼容层（Flatpak 通过 pulseaudio socket 连接系统音频）。"
-          echo "- **闭源插件不分发**：包内不含 Lazer 的闭源 \`lazer.netease\` 插件；工作树内置自有 \`sulafat.netease\` Lua 网关（网络部分在非 Windows 受限如上）。"
+          echo "- **Lua 插件不随包分发**：包内仅含示例插件；网易云网关 \`sulafat.netease\` 需从 \`https://github.com/houmu05/sulafat-plugins\` 获取并复制到插件目录。本包不含 Lazer 的闭源 \`lazer.netease\` 插件。"
           echo "- **校验和**：\`SHA256SUMS.txt\` 汇总全部发行文件的 SHA-256，另附单文件 \`.sha256\`。"
           } > RELEASE-NOTES.md
           shopt -s nullglob

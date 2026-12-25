@@ -14,7 +14,7 @@
 - **Android 竖屏（compact）UI**：`[layouts] compact_below = 900`；手机走 `mobile_shell`（五 tab 底栏、迷你播放条、`BottomSheet` 队列），各页均有 compact 变体；桌面路径的控件 id 与动作不变。设计与验证边界见 [`UI-UX-PLAN.md`](UI-UX-PLAN.md) §9。
 - **Android 共享存储去硬编码**：数据目录改用 `external_files_dir()/lilt`；默认音乐文件夹 `/storage/emulated/0/Music`；上次扫描文件夹持久化；新增 `grant_storage` 命令与设置→存储“前往授权”入口（`all_files_access = true`）；设置文案改用 `platform_label` 与运行时 `data_dir`。
 - **Android 启动崩溃修复链**（beta.5→beta.6 已发布，随本版本延续）：`cxx_runtime = true` 使 APK 携带 `libc++_shared.so`，CI 增加 DT_NEEDED 闭包检查。
-- **许可证**：项目原创代码与文档明确为 GPL-3.0-only（根 `LICENSE`、Cargo 元数据、发行脚本同步）。
+- **许可证**：tag 时点项目原创代码与文档为 GPL-3.0-only（根 `LICENSE`、Cargo 元数据、发行脚本同步）；同日工作树已改为 **GPL-3.0-or-later**，已发布资产未回写。
 - **UI 文案**：移除首页底部面板的产品描述段（`7c0e037`）。设置→关于页的精简与**检查更新**按钮在 `678ea61` 实现，**不在本版本**，随 v0.3.2 发布。
 
 ## 2. 自动化与构建（tag 时点）

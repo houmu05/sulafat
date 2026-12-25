@@ -4,7 +4,7 @@
 [app]
 id = "lilt"
 bundle_id = "dev.lilt.player"
-version = "0.3.1"
+version = "0.3.2"
 name = { "zh-Hans" = "Sulafat", "en" = "Sulafat" }
 cleartext_http = false
 background_audio = true

@@ -14,9 +14,9 @@ use lilt_domain::{
 };
 use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
-    self, AlbumCard, Appearance, ArtistRow, LibraryTab, LyricLine, OnlineTrackRow, Page,
-    PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab, SettingsSection, Snapshot, SortKey,
-    SourceRow, TrackRow,
+    self, AlbumCard, Appearance, ArtistRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow,
+    Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab, SettingsSection, Snapshot,
+    SortKey, SourceRow, TrackRow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,14 +42,6 @@ const MAX_DAILY: usize = 8;
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "wav", "ogg", "oga", "m4a", "aac"];
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
-
-/// Sulafat's own NetEase gateway, compiled into the backend and materialised
-/// into the plugin directory. It is original Lua, not a copy of the
-/// closed-source Lazer plugin. The plugin still goes through the ordinary
-/// manifest/runtime permissions and contract like any locally installed one.
-const BUILTIN_NETEASE_MANIFEST: &str =
-    include_str!("builtin_plugins/sulafat.netease/manifest.json");
-const BUILTIN_NETEASE_ENTRY: &str = include_str!("builtin_plugins/sulafat.netease/entry.lua");
 
 #[derive(Clone, Debug)]
 struct LyricEntry {
@@ -125,6 +117,15 @@ struct Persist {
     volume: Option<i64>,
     #[serde(default)]
     appearance: Option<String>,
+    #[serde(default)]
+    online_quality: Option<String>,
+    /// Installed plugin ids the user switched off in Settings > Lua plugins.
+    #[serde(default)]
+    disabled_plugins: Vec<String>,
+    /// Per-plugin first-run network consent: true = allowed, false = denied.
+    /// Missing entries are prompted on the next scan.
+    #[serde(default)]
+    plugin_network_grants: HashMap<String, bool>,
     /// Folder the user last scanned, so a restart keeps it instead of
     /// falling back to the default Music folder.
     #[serde(default)]
@@ -132,6 +133,13 @@ struct Persist {
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct PluginNetworkInfo {
+    meta: String,
+    hosts: Vec<String>,
+    storage: bool,
+}
 
 pub struct Backend {
     state: Snapshot,
@@ -167,6 +175,9 @@ pub struct Backend {
     /// Live Luau VMs owned by the backend. The beta protocol can list and
     /// reload them; future provider UI calls will enter this same collection.
     plugin_runtimes: Vec<PluginRuntime>,
+    /// Network metadata captured from each manifest before consent stripping,
+    /// so a denied plugin can reopen the consent prompt from Settings.
+    plugin_network_info: HashMap<String, PluginNetworkInfo>,
     online_songs: Vec<OnlineSong>,
     online_query: String,
     revision: u64,
@@ -377,6 +388,37 @@ fn appearance_key(appearance: &Appearance) -> &'static str {
     }
 }
 
+fn online_quality_from_key(key: &str) -> OnlineQuality {
+    match key {
+        "standard" => OnlineQuality::Standard,
+        "higher" => OnlineQuality::Higher,
+        "lossless" => OnlineQuality::Lossless,
+        "hires" => OnlineQuality::Hires,
+        _ => OnlineQuality::Exhigh,
+    }
+}
+
+fn online_quality_key(quality: &OnlineQuality) -> &'static str {
+    match quality {
+        OnlineQuality::Standard => "standard",
+        OnlineQuality::Higher => "higher",
+        OnlineQuality::Exhigh => "exhigh",
+        OnlineQuality::Lossless => "lossless",
+        OnlineQuality::Hires => "hires",
+    }
+}
+
+fn online_quality_label(key: &str) -> &'static str {
+    match key {
+        "standard" => "标准 128 kbps",
+        "higher" => "较高 192 kbps",
+        "exhigh" => "极高 320 kbps",
+        "lossless" => "无损 FLAC",
+        "hires" => "Hi-Res",
+        _ => "标准",
+    }
+}
+
 fn plugins_dir() -> PathBuf {
     data_dir().join("plugins")
 }
@@ -482,6 +524,7 @@ impl Default for Backend {
                 mode_label: "列表循环".into(),
                 play_mode: PlaybackMode::RepeatAll,
                 appearance: Appearance::System,
+                online_quality: OnlineQuality::Exhigh,
                 library_count: "曲库为空".into(),
                 page_label: "第 1 / 1 页".into(),
                 queue_count: "0 首".into(),
@@ -494,7 +537,17 @@ impl Default for Backend {
                 has_prev: false,
                 has_next: false,
                 lua_enabled: false,
+                plugin_count: "0 个插件已安装".into(),
                 lua_status: "Lua 插件已关闭；打开开关后列出本地插件。".into(),
+                lua_console_output:
+                    "在第一个已启用插件的 Luau 沙箱中执行 Lua；print 输出会显示在这里。".into(),
+                plugin_consent_pending: false,
+                plugin_consent_id: String::new(),
+                plugin_consent_name: String::new(),
+                plugin_consent_meta: String::new(),
+                plugin_consent_hosts: String::new(),
+                plugin_consent_storage: false,
+                plugin_consent_allow: true,
                 plugin_dir: plugins_dir().display().to_string(),
                 online_tracks: Vec::new(),
                 has_online_tracks: false,
@@ -538,6 +591,7 @@ impl Default for Backend {
             recent_plan: Vec::new(),
             daily_plan: Vec::new(),
             plugin_runtimes: Vec::new(),
+            plugin_network_info: HashMap::new(),
             online_songs: Vec::new(),
             online_query: String::new(),
             revision: 0,
@@ -594,6 +648,9 @@ impl Backend {
         }
         if let Some(key) = self.persist.appearance.as_deref() {
             self.state.appearance = appearance_from_key(key);
+        }
+        if let Some(key) = self.persist.online_quality.as_deref() {
+            self.state.online_quality = online_quality_from_key(key);
         }
         let (audio_tx, audio_events) = mpsc::channel();
         self.audio_events = audio_events;
@@ -1591,7 +1648,7 @@ impl Backend {
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
-                "先在设置中启用 Lua 插件（内置网易云网关会自动安装）",
+                "先在设置中启用 Lua 插件并安装网易云网关",
             ));
         }
         if cookie.trim().is_empty() {
@@ -1864,7 +1921,7 @@ impl Backend {
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
-                "先在设置中启用 Lua 插件，再播放在线歌曲",
+                "先在设置中启用 Lua 插件并安装网易云网关，再播放在线歌曲",
             ));
         }
         let Some(song) = self.online_songs.iter().find(|song| song.id == id).cloned() else {
@@ -1883,8 +1940,9 @@ impl Backend {
                 "未找到可用的网易云 Lua 插件",
             ));
         };
+        let requested_quality = online_quality_key(&self.state.online_quality);
         let stream = self.plugin_runtimes[index]
-            .stream(&song.provider, &song.remote_id, "low")
+            .stream(&song.provider, &song.remote_id, requested_quality)
             .map_err(|error| CommandError::new("online_stream_failed", error.to_string()))?;
         if stream.get("error").is_some() {
             let reason = Self::online_error_text(&stream);
@@ -1897,6 +1955,11 @@ impl Backend {
                 "网易云插件没有返回播放地址",
             ));
         };
+        let actual_quality = stream
+            .get("quality")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(requested_quality);
+        let quality_label = online_quality_label(actual_quality);
         let suffix = stream
             .get("suffix")
             .and_then(serde_json::Value::as_str)
@@ -1945,12 +2008,12 @@ impl Backend {
         };
         self.queue.replace(vec![track], 0);
         self.load_current()?;
-        self.state.current_meta = "网易云音乐 · Lua 插件 · 128 kbps 本地缓存".into();
+        self.state.current_meta = format!("网易云音乐 · Lua 插件 · {quality_label} 本地缓存");
         self.load_online_cover(&song);
         self.load_online_lyrics(&song);
         self.sync_lyrics(self.base_position_ms);
         self.state.online_status = format!(
-            "正在播放网易云音乐 · {} — {} · 128 kbps 缓存",
+            "正在播放网易云音乐 · {} — {} · {quality_label} 缓存",
             song.title, song.artist
         );
         self.rebuild_view();
@@ -1958,15 +2021,14 @@ impl Backend {
     }
 
     fn scan_plugins(&mut self) {
-        if let Err(error) = install_builtin_plugins() {
-            eprintln!("lilt: cannot install the built-in NetEase Lua plugin: {error}");
-        }
         let dir = plugins_dir();
         let _ = fs::create_dir_all(&dir);
         self.state.plugin_dir = dir.display().to_string();
         self.plugin_runtimes.clear();
         self.clear_online_results();
         self.clear_online_account();
+        let mut pending_consent: Option<(String, String, String, String, bool)> = None;
+        let mut network_info: HashMap<String, PluginNetworkInfo> = HashMap::new();
         let mut folders: Vec<PathBuf> = fs::read_dir(&dir)
             .map(|entries| {
                 entries
@@ -1992,6 +2054,7 @@ impl Backend {
                 Ok(source) => source,
                 Err(error) => {
                     failures += 1;
+                    let enabled = !self.persist.disabled_plugins.contains(&fallback_id);
                     rows.push(PluginRow {
                         id: fallback_id.clone(),
                         name: fallback_id,
@@ -2000,6 +2063,9 @@ impl Backend {
                         permissions: String::new(),
                         description: String::new(),
                         ok: false,
+                        enabled,
+                        network: false,
+                        network_allowed: true,
                     });
                     continue;
                 }
@@ -2008,6 +2074,50 @@ impl Backend {
             let name = source.manifest.name.clone();
             let version = source.manifest.version.clone();
             let permissions = describe_permissions(&source.manifest.permissions);
+            let network_hosts = source.manifest.permissions.network.clone();
+            let has_network = !network_hosts.is_empty();
+            let storage = source.manifest.permissions.storage;
+            let provider = source
+                .manifest
+                .provider
+                .clone()
+                .unwrap_or_else(|| "gateway".into());
+            let meta = format!("{id} · v{version} · {provider} · Lua");
+            if has_network {
+                network_info.insert(
+                    id.clone(),
+                    PluginNetworkInfo {
+                        meta: meta.clone(),
+                        hosts: network_hosts.clone(),
+                        storage,
+                    },
+                );
+            }
+            let grant = self.persist.plugin_network_grants.get(&id).copied();
+            let needs_consent = has_network && grant.is_none();
+            let network_allowed = !has_network || grant.unwrap_or(false);
+            if self.persist.disabled_plugins.contains(&id) {
+                rows.push(PluginRow {
+                    id,
+                    name,
+                    version,
+                    status: "已禁用".into(),
+                    permissions,
+                    description: source.manifest.description.clone(),
+                    ok: true,
+                    enabled: false,
+                    network: has_network,
+                    network_allowed,
+                });
+                continue;
+            }
+            let mut source = source;
+            if !network_allowed {
+                // Until the user grants network access (or after a denial),
+                // the sandbox sees an empty allow-list so host.http and
+                // download_media refuse every host.
+                source.manifest.permissions.network.clear();
+            }
             let options = RuntimeOptions {
                 data_dir: Some(data_dir().join("plugin_data").join(&id)),
                 ..RuntimeOptions::default()
@@ -2015,6 +2125,15 @@ impl Backend {
             match PluginRuntime::with_options(&source, options) {
                 Ok(mut runtime) => match runtime.describe() {
                     Ok(value) => {
+                        if needs_consent && pending_consent.is_none() {
+                            let hosts = network_hosts
+                                .iter()
+                                .map(|host| format!("• {host}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            pending_consent =
+                                Some((id.clone(), name.clone(), meta.clone(), hosts, storage));
+                        }
                         rows.push(PluginRow {
                             id,
                             name,
@@ -2023,6 +2142,9 @@ impl Backend {
                             permissions,
                             description: describe_plugin(&value),
                             ok: true,
+                            enabled: true,
+                            network: has_network,
+                            network_allowed,
                         });
                         self.plugin_runtimes.push(runtime);
                     }
@@ -2036,6 +2158,9 @@ impl Backend {
                             permissions,
                             description: String::new(),
                             ok: false,
+                            enabled: true,
+                            network: has_network,
+                            network_allowed,
                         });
                     }
                 },
@@ -2049,11 +2174,35 @@ impl Backend {
                         permissions,
                         description: String::new(),
                         ok: false,
+                        enabled: true,
+                        network: has_network,
+                        network_allowed,
                     });
                 }
             }
         }
+        if let Some((id, name, meta, hosts, storage)) = pending_consent {
+            self.state.plugin_consent_pending = true;
+            self.state.plugin_consent_id = id;
+            self.state.plugin_consent_name = name;
+            self.state.plugin_consent_meta = meta;
+            self.state.plugin_consent_hosts = hosts;
+            self.state.plugin_consent_storage = storage;
+            self.state.plugin_consent_allow = true;
+        } else {
+            self.state.plugin_consent_pending = false;
+            self.state.plugin_consent_id.clear();
+            self.state.plugin_consent_name.clear();
+            self.state.plugin_consent_meta.clear();
+            self.state.plugin_consent_hosts.clear();
+            self.state.plugin_consent_storage = false;
+            self.state.plugin_consent_allow = true;
+        }
+        self.plugin_network_info = network_info;
         let count = rows.len();
+        self.state.plugin_count = format!("{count} 个插件已安装");
+        let loaded = rows.iter().filter(|row| row.ok && row.enabled).count();
+        let disabled = rows.iter().filter(|row| !row.enabled).count();
         self.state.has_plugins = count > 0;
         self.state.plugins = rows;
         self.state.lua_status = if count == 0 {
@@ -2061,37 +2210,16 @@ impl Backend {
                 "未发现插件。把含 manifest.json 的插件文件夹放进 {} 后重新加载。",
                 dir.display()
             )
+        } else if failures == 0 && disabled == 0 {
+            format!("已加载 {loaded} 个本地插件 · 全部已启用")
         } else if failures == 0 {
-            format!("已加载 {count} 个本地插件 · Lazer 风格离线核心 · 未启用在线音源")
+            format!("发现 {count} 个本地插件 · {loaded} 个已启用 · {disabled} 个已禁用")
         } else {
-            format!("发现 {count} 个插件，其中 {failures} 个未通过校验 · 未启用在线音源")
+            format!(
+                "发现 {count} 个插件，其中 {failures} 个未通过校验 · {loaded} 个已启用 · {disabled} 个已禁用"
+            )
         };
     }
-}
-
-/// Materialise the bundled NetEase gateway into the plugin directory.
-///
-/// This is a normal directory plugin loaded by the same engine and permissions
-/// as any installed gateway. Rewriting only changed bytes keeps a scan from
-/// churning files; a future budget or sandbox failure is reported by the
-/// ordinary plugin validation instead of bypassing it.
-fn install_builtin_plugins() -> Result<(), String> {
-    let dir = plugins_dir().join("sulafat.netease");
-    fs::create_dir_all(&dir).map_err(|error| format!("create plugin directory: {error}"))?;
-    for (name, content) in [
-        ("manifest.json", BUILTIN_NETEASE_MANIFEST),
-        ("entry.lua", BUILTIN_NETEASE_ENTRY),
-    ] {
-        let path = dir.join(name);
-        let unchanged = fs::read(&path)
-            .map(|existing| existing == content.as_bytes())
-            .unwrap_or(false);
-        if !unchanged {
-            fs::write(&path, content)
-                .map_err(|error| format!("write {}: {error}", path.display()))?;
-        }
-    }
-    Ok(())
 }
 
 fn describe_permissions(permissions: &lilt_lua::Permissions) -> String {
@@ -2290,6 +2418,17 @@ impl lilt::Commands for Backend {
         self.state.appearance = appearance;
         if self.persist.appearance.as_deref() != Some(key.as_str()) {
             self.persist.appearance = Some(key);
+            self.save_persist();
+        }
+        Ok(())
+    }
+
+    fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let key = online_quality_key(&quality).to_string();
+        self.state.online_quality = quality;
+        if self.persist.online_quality.as_deref() != Some(key.as_str()) {
+            self.persist.online_quality = Some(key);
             self.save_persist();
         }
         Ok(())
@@ -2940,6 +3079,7 @@ impl lilt::Commands for Backend {
             self.plugin_runtimes.clear();
             self.clear_online_results();
             self.clear_online_account();
+            self.state.plugin_consent_pending = false;
             self.state.lua_status = "Lua 插件已关闭；打开开关后列出本地插件。".into();
         }
         self.rebuild_view();
@@ -2954,6 +3094,120 @@ impl lilt::Commands for Backend {
         }
         self.scan_plugins();
         self.rebuild_view();
+        Ok(())
+    }
+
+    fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err(CommandError::new("plugin_id_missing", "缺少插件 ID"));
+        }
+        let mut changed = false;
+        if enabled {
+            if let Some(index) = self
+                .persist
+                .disabled_plugins
+                .iter()
+                .position(|item| item == &id)
+            {
+                self.persist.disabled_plugins.remove(index);
+                changed = true;
+            }
+        } else if !self.persist.disabled_plugins.contains(&id) {
+            self.persist.disabled_plugins.push(id.clone());
+            self.persist.disabled_plugins.sort();
+            changed = true;
+        }
+        if changed {
+            self.save_persist();
+        }
+        self.state.lua_console_output = if enabled {
+            format!("已启用 {id}。")
+        } else {
+            format!("已禁用 {id}。")
+        };
+        if self.lua_enabled {
+            self.scan_plugins();
+        }
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn set_plugin_consent_allow(&mut self, allow: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if self.state.plugin_consent_pending {
+            self.state.plugin_consent_allow = allow;
+        }
+        Ok(())
+    }
+
+    fn confirm_plugin_consent(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.state.plugin_consent_pending {
+            return Ok(());
+        }
+        let id = self.state.plugin_consent_id.clone();
+        let allow = self.state.plugin_consent_allow;
+        self.persist.plugin_network_grants.insert(id, allow);
+        self.save_persist();
+        self.state.plugin_consent_pending = false;
+        if self.lua_enabled {
+            self.scan_plugins();
+        }
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn open_plugin_consent(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let Some(info) = self.plugin_network_info.get(&id).cloned() else {
+            return Ok(());
+        };
+        let name = self
+            .state
+            .plugins
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.name.clone())
+            .unwrap_or_else(|| id.clone());
+        self.state.plugin_consent_pending = true;
+        self.state.plugin_consent_id = id.clone();
+        self.state.plugin_consent_name = name;
+        self.state.plugin_consent_meta = info.meta;
+        self.state.plugin_consent_hosts = info
+            .hosts
+            .iter()
+            .map(|host| format!("• {host}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.state.plugin_consent_storage = info.storage;
+        self.state.plugin_consent_allow = self
+            .persist
+            .plugin_network_grants
+            .get(&id)
+            .copied()
+            .unwrap_or(true);
+        Ok(())
+    }
+
+    fn run_lua_console(&mut self, code: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.lua_enabled {
+            self.state.lua_console_output = "Lua 插件已关闭；先启用 Lua 插件。".into();
+            return Ok(());
+        }
+        let Some(runtime) = self.plugin_runtimes.first_mut() else {
+            self.state.lua_console_output = "没有已启用的插件可供控制台使用。".into();
+            return Ok(());
+        };
+        let plugin_id = runtime.manifest().id.clone();
+        let output = match runtime.eval_console(&code) {
+            Ok(text) if text.trim().is_empty() => "（无输出）".to_string(),
+            Ok(text) => text,
+            Err(error) => format!("错误：{error}"),
+        };
+        self.state.lua_console_output = format!("[{plugin_id}] {output}");
         Ok(())
     }
 
@@ -3588,6 +3842,68 @@ mod tests {
             let roundtrip = appearance_from_key(restored.appearance.as_deref().unwrap());
             assert_eq!(appearance_key(&roundtrip), appearance_key(&preference));
         }
+    }
+
+    #[test]
+    fn online_quality_defaults_to_exhigh_and_round_trips_persist() {
+        let mut backend = Backend::default();
+        assert!(matches!(
+            backend.publish_snapshot().online_quality,
+            OnlineQuality::Exhigh
+        ));
+        for (preference, key) in [
+            (OnlineQuality::Standard, "standard"),
+            (OnlineQuality::Higher, "higher"),
+            (OnlineQuality::Exhigh, "exhigh"),
+            (OnlineQuality::Lossless, "lossless"),
+            (OnlineQuality::Hires, "hires"),
+        ] {
+            let saved = Persist {
+                online_quality: Some(key.to_string()),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&saved).unwrap();
+            let restored: Persist = serde_json::from_str(&json).unwrap();
+            let roundtrip = online_quality_from_key(restored.online_quality.as_deref().unwrap());
+            assert_eq!(online_quality_key(&roundtrip), key);
+            assert_eq!(online_quality_key(&preference), key);
+        }
+    }
+
+    #[test]
+    fn disabled_plugins_round_trip_and_old_json_defaults_to_empty() {
+        let saved = Persist {
+            disabled_plugins: vec!["sulafat.netease".to_string()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: Persist = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.disabled_plugins, vec!["sulafat.netease"]);
+        let old: Persist = serde_json::from_str("{}").unwrap();
+        assert!(old.disabled_plugins.is_empty());
+    }
+
+    #[test]
+    fn plugin_network_grants_round_trip_and_old_json_defaults_to_empty() {
+        let mut grants = HashMap::new();
+        grants.insert("sulafat.netease".to_string(), true);
+        grants.insert("denied.plugin".to_string(), false);
+        let saved = Persist {
+            plugin_network_grants: grants,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: Persist = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.plugin_network_grants.get("sulafat.netease"),
+            Some(&true)
+        );
+        assert_eq!(
+            restored.plugin_network_grants.get("denied.plugin"),
+            Some(&false)
+        );
+        let old: Persist = serde_json::from_str("{}").unwrap();
+        assert!(old.plugin_network_grants.is_empty());
     }
 
     #[test]

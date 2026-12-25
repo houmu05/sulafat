@@ -10,7 +10,8 @@
 use bern::CommandError;
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
-    self, Appearance, LibraryTab, Page, SearchTab, SettingsSection, Snapshot, SortKey,
+    self, Appearance, LibraryTab, OnlineQuality, Page, SearchTab, SettingsSection, Snapshot,
+    SortKey,
 };
 
 /// In-process protocol adapter. This is what Bern constructs as `LiltEngine`.
@@ -113,6 +114,7 @@ delegate_commands! {
     fn set_sort(key: SortKey);
     fn set_settings_section(section: SettingsSection);
     fn set_appearance(appearance: Appearance);
+    fn set_online_quality(quality: OnlineQuality);
     fn scan(folder: String);
     fn rescan();
     fn grant_storage();
@@ -149,6 +151,11 @@ delegate_commands! {
     fn set_volume(percent: i64);
     fn set_lua(enabled: bool);
     fn reload_plugins();
+    fn set_plugin_enabled(id: String, enabled: bool);
+    fn set_plugin_consent_allow(allow: bool);
+    fn confirm_plugin_consent();
+    fn open_plugin_consent(id: String);
+    fn run_lua_console(code: String);
     fn search_online(query: String);
     fn play_online_track(id: String);
     fn online_login(cookie: String);
