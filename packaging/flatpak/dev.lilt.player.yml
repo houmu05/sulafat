@@ -26,6 +26,11 @@ modules:
       - cp usr/share/applications/dev.lilt.player.desktop /app/share/applications/
       - sed -i 's|^Exec=.*|Exec=lilt|' /app/share/applications/dev.lilt.player.desktop
       - if [ -d usr/share/icons ]; then cp -a usr/share/icons/. /app/share/icons/; fi
+      - rm -rf /app/share/icons/hicolor/1024x1024
+      - mkdir -p /app/share/icons/hicolor/512x512/apps
+      - cp dev.lilt.player.png /app/share/icons/hicolor/512x512/apps/dev.lilt.player.png
     sources:
       - type: dir
         path: deb-root
+      - type: file
+        path: dev.lilt.player.png

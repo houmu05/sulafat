@@ -64,28 +64,58 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $dir
           & (Join-Path $dir 'bern.exe') --version
 
-      - name: Test, build, smoke-test and package Windows x64 ZIP
+      - name: Rust unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta.ps1 -Version "${{ needs.prepare.outputs.version }}"
-          if ($LASTEXITCODE -ne 0) { throw "build-windows-beta.ps1 failed with exit code $LASTEXITCODE" }
+          Push-Location lilt
+          try {
+            & cargo test --locked -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol
+            if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
 
-      - name: Upload Windows package
+      - name: Seed pinned Bern glue lockfiles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path lilt/target/bern/windows/glue, lilt/target/bern/windows/tools | Out-Null
+          Copy-Item packaging/windows/glue-Cargo.lock lilt/target/bern/windows/glue/Cargo.lock
+          Copy-Item packaging/windows/tools-Cargo.lock lilt/target/bern/windows/tools/Cargo.lock
+
+      - name: Bern check, package setup.exe and smoke-test staged CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location lilt
+          try {
+            & bern check --target windows
+            if ($LASTEXITCODE -ne 0) { throw "bern check failed with exit code $LASTEXITCODE" }
+            & bern package --target windows
+            if ($LASTEXITCODE -ne 0) { throw "bern package failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
+          $dist = 'lilt/target/bern/dist'
+          $setup = Get-ChildItem $dist -Filter '*-windows-*-setup.exe' -File | Select-Object -First 1
+          if (-not $setup -or $setup.Length -lt 1000000) { throw "setup.exe not produced in $dist" }
+          $zip = Get-ChildItem $dist -Filter '*.zip' -File | Select-Object -First 1
+          $ver = '${{ needs.prepare.outputs.version }}'
+          $out = 'release-dist'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item $setup.FullName (Join-Path $out "Sulafat-$ver-windows-x64-setup.exe")
+          if ($zip) { Copy-Item $zip.FullName (Join-Path $out "Sulafat-$ver-windows-x64.zip") }
+          $cli = Get-ChildItem 'lilt/target/bern/windows/package' -Recurse -Filter 'lilt.exe' -File | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $cli) { throw "staged CLI not found under package/" }
+          $env:LILT_DATA_DIR = Join-Path $env:RUNNER_TEMP ('lilt-ci-smoke-' + [Guid]::NewGuid().ToString('N'))
+          $state = & $cli.FullName state 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $state.Trim().Length -lt 10) { throw "CLI state smoke failed: $state" }
+          Write-Host $state
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: |
-            artifacts/release/Sulafat-*-windows-x64.zip
+          path: release-dist/*
           if-no-files-found: error
-
-      - name: Upload Windows smoke screenshot
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-smoke-screenshot
-          path: artifacts/release/smoke-*.png
-          if-no-files-found: warn
 
   linux:
     needs: prepare
@@ -152,6 +182,7 @@ jobs:
             prev="$a"
           done
           if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
+          M="${M//\//}"
           case "$M" in
             */target/bern/*)
               if [ -f "$M" ]; then
@@ -196,6 +227,7 @@ jobs:
           deb_pkg="$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.deb"
           dpkg-deb -x "$deb_pkg" "$work/deb-root"
           cp packaging/flatpak/dev.lilt.player.yml "$work/dev.lilt.player.yml"
+          cp packaging/flatpak/dev.lilt.player.png "$work/dev.lilt.player.png"
           flatpak-builder --system --disable-rofiles-fuse --force-clean --repo="$work/repo" "$work/builddir" "$work/dev.lilt.player.yml"
           flatpak-builder --run "$work/builddir" "$work/dev.lilt.player.yml" ldd /app/opt/dev.lilt.player/bin/lilt | tee "$work/flatpak-ldd.txt"
           ! grep -q "not found" "$work/flatpak-ldd.txt"
@@ -286,6 +318,7 @@ jobs:
             prev="$a"
           done
           if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
+          M="${M//\//}"
           case "$M" in
             */target/bern/*)
               if [ -f "$M" ]; then
@@ -340,7 +373,7 @@ jobs:
           set -euo pipefail
           mkdir -p upload
           find dist -type f -name 'Sulafat-*.zip' -exec cp {} upload/ \;
-          find dist -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.flatpak' -o -name '*.apk' \) -exec cp {} upload/ \;
+          find dist -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.flatpak' -o -name '*.apk' -o -name '*.exe' -o -name '*.msi' \) -exec cp {} upload/ \;
           cd upload
           sha256sum Sulafat-* > SHA256SUMS.txt
           for f in Sulafat-*; do sha256sum "$f" > "$f.sha256"; done
@@ -351,9 +384,10 @@ jobs:
           echo
           echo "### 包内容与选择建议"
           echo
-          echo "- **Windows x64**：\`Sulafat-${VERSION}-windows-x64.zip\`"
-          echo "  - 原生 WinUI 3（XAML Islands）便携版。完整解压到短 ASCII 路径后运行 \`lilt.exe\`。"
-          echo "  - 构建流程包含 Rust 单元测试、\`bern check\`、release 构建与隔离冒烟（扫描、播放进度、原生暂停/继续、随机模式、Lua 开关与截图）。"
+          echo "- **Windows x64**："
+          echo "  - \`Sulafat-${VERSION}-windows-x64-setup.exe\`（推荐）：原生 WinUI 3 单窗口安装器，每用户安装到 \`%LOCALAPPDATA%\Programs\Lilt\`（免管理员权限），自带卸载器与开始菜单入口。未签名，SmartScreen 提示时选「仍要运行」。"
+          echo "  - \`Sulafat-${VERSION}-windows-x64.zip\`：同内容便携版，完整解压后运行 \`lilt.exe\`。"
+          echo "  - CI 构建含 Rust 单元测试、\`bern check\`、release 打包与随包 CLI \`state\` 冒烟。"
           echo "- **Linux x86_64 / arm64**（\`x86_64\` 对应 x86-64/AMD64，\`arm64\` 对应 ARM64/AArch64）："
           echo "  - \`.flatpak\`（推荐桌面安装）：GNOME 48 runtime 打包，内置桌面入口与图标，可离线本地曲库播放；数据写入 \`~/.var/app/dev.lilt.player/data/lilt\`。"
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
@@ -377,12 +411,9 @@ jobs:
           echo "- **闭源插件不分发**：包内不含 Lazer 的闭源 \`lazer.netease\` 插件；工作树内置自有 \`sulafat.netease\` Lua 网关（网络部分在非 Windows 受限如上）。"
           echo "- **校验和**：\`SHA256SUMS.txt\` 汇总全部发行文件的 SHA-256，另附单文件 \`.sha256\`。"
           } > RELEASE-NOTES.md
-          ASSETS=(Sulafat-*.zip *.tar.gz *.deb *.flatpak *.apk SHA256SUMS.txt)
+          shopt -s nullglob
+          ASSETS=(Sulafat-*.exe Sulafat-*.msi Sulafat-*.zip *.tar.gz *.deb *.flatpak *.apk SHA256SUMS.txt)
           for sha in *.sha256; do ASSETS+=("$sha"); done
-          if [ -f "../dist/windows-smoke-screenshot/smoke-${VERSION}.png" ]; then
-            cp "../dist/windows-smoke-screenshot/smoke-${VERSION}.png" .
-            ASSETS+=("smoke-${VERSION}.png")
-          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md
             gh release upload "$TAG" "${ASSETS[@]}" --clobber

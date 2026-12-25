@@ -44,6 +44,7 @@ root = "app"
 platform = "windows"
 frontends = ["xaml-islands"]
 channels = ["ipc"]
+installer = "exe"
 
 [targets.linux]
 platform = "linux"
