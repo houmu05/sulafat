@@ -6,7 +6,7 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
-## 2026-12-25 上传 GitHub 与全平台 CI 构建（进行中）
+## 2026-12-25 上传 GitHub 与全平台 CI 构建（已完成）
 
 - [x] **跨平台预检**：本地 `bern check --target linux`（gtk-linux）与 `bern check --target android`（compose-android）均通过（19 components / 1 window）；确认 `lilt/Cargo.lock` 为 crates.io 标准源且随 glue 复制，`bern` 系锁在 0.7.1；闭源 `lazer.netease` 未在工作树，自有 `sulafat.netease`（仅 `manifest.json` + `entry.lua`）随源码入库。
 - [x] **Linux/Flatpak 数据目录**：`data_dir()` 在非 Windows 增加 `XDG_DATA_HOME` / `$HOME/.local/share/lilt` 回退，避免 Flatpak 只读 `/app` 下回退相对路径不可写；本地 Rust 单元测试与 `cargo fmt --all --check` 通过。
@@ -169,7 +169,7 @@
 
 ### D. 发行工程
 
-- [ ] MSI 安装器：`bern package` 在当前中文路径工作区因 makecab DDF 编码失败，绕过编码后 `msi_pack` 报 `MsiOpenDatabaseW` 1631；需要在 ASCII 构建目录/干净环境复查后才能提供 MSI。
+- [ ] MSI 安装器：Windows 现通过 Bern 原生 `setup.exe`（`lilt/Bern.toml` 的 `installer = "exe"`）交付；MSI（默认 `installer = "msi"`）此前在当前中文路径工作区因 makecab DDF 编码失败，绕过编码后 `msi_pack` 报 `MsiOpenDatabaseW` 1631，需要在 ASCII 构建目录/干净环境复查后才能提供 MSI。
 - [ ] 在另一台干净 Windows 机器解压运行（当前仅在开发机隔离数据目录+夹具库冒烟）；Win10 2004+ 单独验证。
 - [ ] 代码签名与 SmartScreen；版本号策略与更新器。
 - [ ] 将页面/冒烟测试进一步自动化（当前脚本覆盖扫描、播放进度、暂停/继续、Lua 开关+清单、截图；侧栏切页、收藏、歌单、队列、动态色板与重启持久化目前手工或 CLI 验证）。
