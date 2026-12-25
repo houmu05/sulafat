@@ -6,6 +6,14 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-25 v0.3.1 发布、首页/关于页描述移除与检查更新（已完成；发布边界见内）
+
+- [x] **v0.3.1 发布**：`lilt/Bern.toml` 应用版本 `0.3.0` → `0.3.1`（`fab7c3e`）；删除首页底部面板的“单二进制 Rust 引擎 + Bern 原生界面…”描述行（`7c0e037`，保留“{platform} 原生测试版 / 版本”行）；tag `v0.3.1` 已重指到 `7c0e037`（首次误指 `fab7c3e`，远端旧 tag 已删）。CI「Multi-platform beta packages」首次 run 51766582416 success；重指后 run 51768771281 进行中，完成后以 `--clobber` 覆盖 release 资产。**含本轮竖屏 UI 与存储改动**（`5c25781` 是 tag 祖先，已用 `git merge-base` 与 tag 树内容核实）。
+- [x] **关于页清理**：删除“Sulafat（天琴）是本地优先的音乐播放器：Rust 引擎负责…”与“测试版边界：…”两段描述（用户要求；工程口径本来就在 AGENTS/TODO，README 不受影响）。
+- [x] **检查更新（新命令 `check_update`）**：协议 Snapshot 新增 `update_note`、Commands 新增 `check_update(current)`（core 委托齐全）；后端走后台线程 GET `https://api.github.com/repos/houmu05/sulafat/releases?per_page=15`（用列表端点因既有发布均为 prerelease，`/releases/latest` 会 404），跳过 draft、按版本序取最新（`compare_release_versions`：数值核心 + 预发布后缀，stable > pre-release），结果写入 `update_note`（发现新版/已最新/当前更新/失败摘要）。传输复用 `lilt-lua` 新增的 `app_https_get`（同一 WinHTTP 策略层：HTTPS-only、host 白名单 `api.github.com`、DNS 公网预检、禁重定向、2 MiB 响应上限；非 Windows 报“传输不可用”）。关于页新增 `about_check_update` 按钮（icon `arrow.clockwise`）+ `update_note` 文本行。**无自动下载安装**。
+- [x] **本地验证**：`cargo fmt --all --check`；测试 **66 passed / 2 ignored**（backend 7→9：新增版本比较与 release 选取两测，纯离线 JSON）；`bern check` windows/android 均 **23 components / 1 window**。
+- [~] **验证边界**：检查更新的真实 GitHub 请求**未在运行中的应用里端到端验证**（仅离线单测 + 编译）；Android/Linux 上该按钮会显示传输不可用摘要；`update_pending` 并发防护未实测。v0.3.1 的三平台包尚未在真机/新装环境复验（尤其 Android 竖屏）。
+
 ## 2026-12-25 Android 竖屏 UI（compact 布局）与共享存储扫描硬编码（工作树；未打新包）
 
 - [x] **响应式断点**：`lilt/Bern.toml` 新增 `[layouts] compact_below = 900`。手机竖屏/横屏（宽度 <900 dp）走 compact 触摸布局；Windows 窗口 `min_width = 1360`、Linux 桌面同理不会低于 900，桌面渲染路径不变；Android 忽略声明窗口宽度、按真实屏幕宽度选择布局。
