@@ -415,9 +415,10 @@ jobs:
           shopt -s nullglob
           ASSETS=(Sulafat-*.exe Sulafat-*.msi Sulafat-*.zip *.tar.gz *.deb *.flatpak *.apk SHA256SUMS.txt)
           for sha in *.sha256; do ASSETS+=("$sha"); done
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "$REPO" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md
+            gh release upload "$TAG" -R "$REPO" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" --target "${{ github.sha }}" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md "${ASSETS[@]}"
+            gh release create "$TAG" -R "$REPO" --target "${{ github.sha }}" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md "${ASSETS[@]}"
           fi
