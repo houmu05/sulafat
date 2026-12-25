@@ -189,3 +189,38 @@
 - 最终构建验收：`cargo fmt --all --check` 通过；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` 为 **62 passed / 2 ignored live**；`bern check --target windows` 为 **19 components / 1 window**；`bern build --target windows --release` 通过。
 
 未做：全量个人曲库回归、100%/125%/150% 独立缩放矩阵、真实网易云歌词/账号在此次 UI 测试中的回归，以及新发行包。本次只验证 Windows 原生构建和上述隔离数据夹具。
+
+## 9. Android 竖屏布局（2026-12-25，工作树；未打新包）
+
+### 9.1 设计判断
+
+- 此前 Android 只有桌面外壳：侧栏 + 三列底栏 + 队列抽屉在竖屏宽度下不可用（侧栏吃宽度、表格列溢出、控件目标过小）。本轮用 Bern 响应式能力解决，而不是做第二套界面：`Bern.toml` 新增 `[layouts] compact_below = 900`，手机竖/横屏（<900 dp）自动走 compact 分支；Windows `min_width = 1360`、Linux 桌面不会低于断点，**桌面渲染路径不变**。
+- 竖屏范式取移动端音乐 App 共识：底部 5 tab 导航（首页/搜索/音乐库/歌单/设置，专辑与艺术家折叠进“音乐库”tab、歌单详情折叠进“歌单”tab，不增设 tab）；播放条常驻 tab 上方（迷你条，非全宽底栏）；正在播放页是独立全幅舞台页（从迷你条封面进入）；队列用原生 `BottomSheet` 而不是抽屉。
+- 触摸优先：tab/迷你条按钮 ≥30 px 高、图标+短标签；列表行在 compact 下把“艺术家/专辑”独立列折叠为标题下第二行（`艺术家 · 专辑`，超宽截断），避免横向列；专辑卡 `Grid(min_width: 190/260)` 在 Compose 上按屏宽自然降为 1–2 列，无需分支。
+- 保持跨端同一动作语义：compact 的迷你条/播放页/设置仍调用与桌面完全相同的命令（`toggle_pause`、`next_track`、`set_volume`、`cycle_mode` 等），expanded 路径的控件 id 全部保留，自动化脚本不受影响。
+
+### 9.2 结构与关键 id
+
+```text
+Adaptive(root_shell)
+├─ expanded  侧栏 + 页面/正在播放 + 底栏 + 队列抽屉（原有）
+└─ compact   Column
+   ├─ page ScrollView（NowPlaying 时是 now_page 全幅舞台）
+   ├─ mini_bar   mini_open_now(封面→正在播放) mini_prev mini_play/pause mini_next mini_queue
+   ├─ tab_bar    tab_home tab_search tab_library tab_playlist tab_settings（各 _on 高亮变体，accent 底色）
+   └─ queue_sheet BottomSheet(detents: large, drag_indicator:)  复用 queue_sort_*/queue_play_row/queue_up/queue_down/queue_remove
+```
+
+- 各页 compact 变体：`home_hero`（118 封面两列 + 全宽播放）、`daily_row`/`recent_row`/`track_row`/`online_track_row`/`playlist_track_row`（两行折叠）、`library_header`/`library_controls_row`（分类与排序分行）、`album_hero`（132 封面窄栏 + 按钮行）、`playlist_hero_row`（操作按钮 `Flow` 换行）、`now_layout`（单列 280 封面、28 px 标题、控件/进度同列、新增 `now_queue`，歌词活动行 24/33、其余 19/27）、设置 `appearance_mode_row`/`settings_volume_row`/`settings_mode_row`/`storage_scan_row`（堆叠式）。
+- BottomSheet 关闭：scrim 点击或系统返回手势，动作 `draft.queue_open.set(false)`；`queue_open` 是 session draft，不写快照。
+
+### 9.3 存储与权限 UI（关联改动）
+
+- 设置→存储文案去硬编码：平台名来自快照 `platform_label`（如 `Android arm64` / `Windows x64`），路径来自运行时 `data_dir`；Android 额外显示“共享存储权限”块，`grant_storage_btn`（“前往授权”）跳系统所有文件访问页，已授权时按钮禁用并说明。
+- 扫描输入框在 compact 下全宽、按钮分行；未授权扫 `/storage/` 返回 `storage_denied` 提示而不是空扫描。
+
+### 9.4 验证边界（诚实记录）
+
+- 已验证：`cargo fmt --all --check`；测试 **64 passed / 2 ignored**（backend 新增 `library_folder` 往返与 `platform_label` 两测）；`bern check` windows 与 android 均 **23 components / 1 window**（DSL 语法、id 唯一性、属性合法性在 check 期校验）。
+- **未验证**：本机无 adb 设备，compact 布局没有真机/模拟器实拍；Windows 端宽度恒 ≥1360，expanded 实拍只证明桌面路径无回归。APK 构建（`bern package --target android`）与 Windows release 本轮未重跑。tab 触达区域、BottomSheet 拖拽手感、系统返回关闭、授权跳转回流都待真机确认。
+
