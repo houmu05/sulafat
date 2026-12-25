@@ -6,7 +6,7 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
-## 2026-12-25 响应式布局、曲目交互、歌词跟随与文案清理（工作树；未打新包）
+## 2026-12-25 v0.3.2-beta.2 发布：响应式布局、曲目交互、歌词跟随与文案清理（已完成）
 
 - [x] **窗口与断点**：`lilt/Bern.toml` `[layouts]` 为 `compact_below = 900`、`medium_below = 1360`；主窗口 `min_width: 900`、`min_height: 640`（150% 缩放的 1920×1080=1280 逻辑宽落在 medium 而非被迫溢出）。`root_shell` 新增 `Layout(size: medium)` → `medium_shell`（80 px `nav_rail` 图标导航 + 页面区 + `player_bar`；队列在 medium 仍用 `queue_sheet`），expanded ≥1360 沿用侧栏 + 队列侧栏。
 - [x] **窄屏布局修复**：`library_page`/`album_detail_page` 表头与 `track_row`/`online_track_row`/`playlist_track_row` 改为按 `window.expanded` 显示固定列，compact/medium 用弹性两行并去掉 300 宽硬编码；`mini_bar` 去掉 `mini_prev`、封面+标题合成 `width: fill` 按钮；设置总览 `Grid(min_width: 280)`；账户行、Cookie 输入、共享存储权限、插件目录、插件总开关、关于更新行新增 compact 堆叠；`plugin_consent_modal` 宽度 540→420，允许联网行改纵向（**真机仍需确认**）。
@@ -20,7 +20,8 @@
 - [x] **拖拽排序**：队列抽屉/队列底板/歌单曲目改用 `Reorderable`（`move_buttons: false`），移除 `queue_up`/`queue_down`/`playlist_up`/`playlist_down`；后端新增 `reorder_queue(from,to)`（保持当前曲目身份与播放不重启）与 `reorder_playlist(id,from,to)`；`QueueRow.id` 改为基于曲目 id 的稳定键。
 - [x] **视觉与文案**：歌单列表图标块改为 `music.note.list`；移除首页底部空“原生测试版”卡片；眉题改为中文（本地曲库/查找音乐/我的歌单/偏好设置/专辑色调/接下来播放等）；搜索、账户、存储、插件页与后端状态文案移除“Lua 网关”“LILT_DATA_DIR”“128 kbps”等开发者用语，账户/插件/控制台提示改写为普通用户语言。
 - [x] **验证**：`cargo fmt --all --check`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **72 passed / 2 ignored**（backend 13、lua 50、domain 4、core 2、audio 3）；`bern check --target windows` / `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过（EXIT=0，产物 `lilt/target/bern/windows/Lilt/lilt.exe`）。
-- [~] **未验证/边界**：未做 Windows/Android 原生点击、实拍或真机竖屏复核；隔离 GUI 冒烟本轮在当前会话未启动成功（CLI 未读到状态），新队列/歌单/拖拽/歌词/窄屏布局与 420 授权弹窗、Reorderable 拖拽手感均待实机确认；未重建发行包/APK；旧 TODO 项的“9 行歌词窗口”已被全量歌词 + 跟随滚动取代。
+- [x] **发布**：提交 `6f2cf73`，tag `v0.3.2-beta.2` 已推送；CI run **51792379697** success（prepare / windows-x64 / linux x86_64 / linux arm64 / android / release）；Release <https://github.com/houmu05/sulafat/releases/tag/v0.3.2-beta.2>（prerelease，19 资产）。`docs/BETA-RELEASE.md` 改写为 beta.2 验收记录，beta.1 归档到 `docs/BETA-RELEASE-0.3.2-beta.1.md`。
+- [~] **未验证/边界**：未做 Windows/Android 原生点击、实拍或真机竖屏复核；隔离 GUI 冒烟本轮在当前会话未启动成功（CLI 未读到状态），新队列/歌单/拖拽/歌词/窄屏布局与 420 授权弹窗、Reorderable 拖拽手感均待实机确认；旧 TODO 项的“9 行歌词窗口”已被全量歌词 + 跟随滚动取代。
 
 ## 2026-12-25 发布 v0.3.2-beta.1 测试版（已完成）
 

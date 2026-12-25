@@ -21,11 +21,19 @@
 ## 2. 自动化与构建
 
 - 本地：`cargo fmt --all --check` 通过；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **72 passed / 2 ignored**（backend 13、lua 50、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过（EXIT=0，产物 `lilt/target/bern/windows/Lilt/lilt.exe`）。
-- CI「Multi-platform beta packages」run **PENDING**（tag `v0.3.2-beta.2`）：待三平台打包完成后回填结果与资产大小。
+- CI「Multi-platform beta packages」run **51792379697**（tag `v0.3.2-beta.2`）**success**：prepare、windows-x64、linux x86_64/arm64、android、release 全部成功；含 Rust 单测、`bern check`、三平台打包、Windows staged CLI `--help` 冒烟、Android `libc++_shared.so` DT_NEEDED 闭包检查与 APK release 签名指纹校验。
 
-## 3. 发行产物
+## 3. 发行产物（19 个资产）
 
-待 CI 完成后回填（预期 19 个资产：Windows setup/zip、Linux x86_64/arm64 的 tar.gz/deb/flatpak、Android arm64 APK，及 `.sha256` 与 `SHA256SUMS.txt`）。
+| 文件 | 大小（字节） |
+| --- | --- |
+| Sulafat-0.3.2-beta.2-windows-x64.zip | 6,274,632 |
+| Sulafat-0.3.2-beta.2-windows-x64-setup.exe | 4,799,488 |
+| Sulafat-0.3.2-beta.2-android-arm64.apk | 10,538,505 |
+| Sulafat-0.3.2-beta.2-linux-x86_64.tar.gz / .deb / .flatpak | 6,084,567 / 4,925,934 / 4,370,504 |
+| Sulafat-0.3.2-beta.2-linux-arm64.tar.gz / .deb / .flatpak | 5,709,105 / 4,638,932 / 3,877,664 |
+
+每个文件另附 `.sha256`，另有汇总 `SHA256SUMS.txt`。
 
 ## 4. 已知限制 / 未验证
 
