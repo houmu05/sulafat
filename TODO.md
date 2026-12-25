@@ -10,7 +10,8 @@
 
 - [x] **跨平台预检**：本地 `bern check --target linux`（gtk-linux）与 `bern check --target android`（compose-android）均通过（19 components / 1 window）；确认 `lilt/Cargo.lock` 为 crates.io 标准源且随 glue 复制，`bern` 系锁在 0.7.1；闭源 `lazer.netease` 未在工作树，自有 `sulafat.netease`（仅 `manifest.json` + `entry.lua`）随源码入库。
 - [x] **Linux/Flatpak 数据目录**：`data_dir()` 在非 Windows 增加 `XDG_DATA_HOME` / `$HOME/.local/share/lilt` 回退，避免 Flatpak 只读 `/app` 下回退相对路径不可写；本地 Rust 单元测试与 `cargo fmt --all --check` 通过。
-- [~] **GitHub 仓库与 CI 工作流**：公开仓库 `houmu05/sulafat`；workflow `.github/workflows/multiplatform-beta.yml` 构建 Windows x64（脚本 ZIP + 冒烟）、Linux x86_64/arm64（tar.gz + deb + GNOME 48 Flatpak，x86_64 与 aarch64 各一）、Android arm64 APK（debug 签名侧载版），最后汇总 `SHA256SUMS.txt` 发布 GitHub 预发布。实际 CI 运行结果待构建完成后回填。
+- [x] **GitHub 仓库与 CI 工作流**：公开仓库 `houmu05/sulafat`；workflow `.github/workflows/multiplatform-beta.yml` 构建 Windows x64（setup.exe + ZIP + CLI `--help` 冒烟）、Linux x86_64/arm64（tar.gz + deb + GNOME 48 Flatpak，x86_64 与 aarch64 各一）、Android arm64 APK（debug 签名侧载版），最后汇总 `SHA256SUMS.txt` 并发布 GitHub 预发布。**2026-12-25 run 51736064361（attempt 2，88a7971）全绿**：已发布 `v0.3.0-beta.4`（prerelease；19 个资产 = 9 个包文件 + `SHA256SUMS.txt` + 9 个单文件 `.sha256`）。Windows job 首次 attempt 在 Rust 单测下载时遇到 runner 的 `static.crates.io` DNS 瞬断，failed-job 重跑后通过。
+- [x] **CI Bern 版本错配（window_drag E0063）**：`9a61947` 的 cargo wrapper 斜杠剥离让 `lilt/target/bern/**` 的 sed pin 失效，GTK glue 解析 `bern-gtk 0.7.3`（0.7.2 起 `ButtonProps`/`ContentButtonProps` 新增必填 `window_drag`）而 CLI 0.7.1 生成的 `ui.rs` 不写它 → Linux GTK 73 个 E0063（run 51732723179）；**不是 Android**（Android 走 Compose，run 51733237422 起 Android job 均成功）。`bb7d770` 修复 pin 后日志确认解析 `bern-gtk 0.7.1`。另 `cd upload` 后 gh 无 git 仓库导致 release job 失败，`7e81410` 加 `GH_REPO`、`88a7971` 加 `-R "$REPO"` 后 release 成功。详见 AGENTS.md §6.1a。
 
 ## ADR-001 2026-12-25：Phase 1 Backend 所有权核对（SQLite 项已移除）
 

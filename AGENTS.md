@@ -197,7 +197,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta
 
 ### 6.1a 跨平台 GitHub Actions 构建（2026-12-25 起）
 
-- 公开仓库：`https://github.com/houmu05/sulafat`。工作流：`.github/workflows/multiplatform-beta.yml`（`workflow_dispatch` 传 `version`，默认 `0.3.0-beta.4`；或推 `v*` tag 触发）。`release` job 汇总各平台产物生成 `SHA256SUMS.txt` 并创建/更新 GitHub 预发布 `v<version>`。
+- 公开仓库：`https://github.com/houmu05/sulafat`。工作流：`.github/workflows/multiplatform-beta.yml`（`workflow_dispatch` 传 `version`，默认 `0.3.0-beta.4`；或推 `v*` tag 触发）。`release` job 汇总各平台产物生成 `SHA256SUMS.txt` 并创建/更新 GitHub 预发布 `v<version>`。**2026-12-25 run 51736064361（attempt 2，88a7971）全绿并发布 `v0.3.0-beta.4`：19 个资产、prerelease。**
+- **Bern CLI 与 glue 依赖必须同版本锁定**：CLI 固定 0.7.1，但 GTK glue 的 Cargo.toml 写 `^0.7.1`，未钉住时 Cargo 会解析到 0.7.3。Bern 0.7.2 给 `ButtonProps`/`ContentButtonProps` 增加必填 `window_drag`，与 0.7.1 CLI 生成的 `ui.rs` 不匹配 → 73 个 E0063（仅 GTK；Android 走 Compose）。CI 用 PATH 前置的 cargo wrapper 把 `lilt/target/bern/**` glue Cargo.toml 的 `^0.7.1` / `"0.7.1"` sed 成 `=0.7.1`。**不要改写 `--manifest-path` 里的斜杠**：`9a61947` 的 `M="${M//\//}"` 曾让 `*/target/bern/*` case 不匹配、pin 失效（`bb7d770` 删除后恢复；成功日志可见 `Adding bern-gtk v0.7.1`）。升级 Bern 时必须 CLI、`BERN_VERSION`、glue 依赖一起改。
+- **release job 的 gh 需要显式仓库**：脚本 `cd upload` 后没有 `.git`，`gh release ...` 会 `fatal: not a git repository`。现在同时有 job 级 `GH_REPO: ${{ github.repository }}`（提交 7e81410）与 `gh release view/edit/upload/create -R "$REPO"`（88a7971）。
+- Windows job 可能在 `cargo test` 首次下载时遇到 runner 的 `static.crates.io` DNS 瞬断（`[6] Could not resolve hostname`，不是代码错误）；`gh run rerun <id> --failed` 重跑即可。
 - 工具链：CI 从 `AimesSoft/Bern` release `v0.7.1` 下载预编译 CLI（Windows zip / Linux x86_64 与 aarch64 tar.gz），Rust `1.100.1`（`lilt/rust-toolchain.toml`）。glue 工程复制 `lilt/Cargo.lock`，`bern` 系依赖锁在 0.7.1。
 - 产物：
   - Windows x64：沿用 `scripts/build-windows-beta.ps1`（单元测试 + `bern check` + release 构建 + 隔离冒烟 + ZIP）。
