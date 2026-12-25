@@ -6,6 +6,14 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-25 发布 v0.3.2-beta.1 测试版（已完成）
+
+- [x] **版本与提交**：`lilt/Bern.toml` 应用版本 `0.3.1` → `0.3.2`；提交 `b391f75`（`chore(release): prepare v0.3.2-beta.1 plugin manager and consent`），main 合并远程 `e4b4998` 后为 `387f718`（树与 tag 一致）。
+- [x] **Tag 与 CI**：tag `v0.3.2-beta.1` 已推送；CI「Multi-platform beta packages」run **51787155283** success（prepare / windows-x64 / linux x86_64 / linux arm64 / android / release）。
+- [x] **GitHub Release**：<https://github.com/houmu05/sulafat/releases/tag/v0.3.2-beta.1>，prerelease，19 个资产（Windows setup/zip、Linux x86_64/arm64 的 tar.gz/deb/flatpak、Android arm64 APK 及各 `.sha256`、`SHA256SUMS.txt`）；Android release keystore 已解码并通过证书指纹守卫。
+- [x] **文档**：`docs/BETA-RELEASE.md` 改写为 0.3.2-beta.1 验收记录，0.3.1 记录归档到 `docs/BETA-RELEASE-0.3.1.md`。
+- [~] **边界**：CI 构建产物未在 Windows/Android 真机实拍验收；在线音质 VIP/SVIP 提升与其他插件操作仍未真实联调。
+
 ## 2026-12-25 重新授权入口、插件仓库上传 GitHub 与使用声明（工作树；未打新包）
 
 - [x] **拒绝后重新授权入口**：`PluginRow` 新增 `network` / `network_allowed`；后端 `plugin_network_info` 缓存原始 manifest 的白名单/meta/存储信息；`lilt-backend`/`lilt-core`/协议新增 `open_plugin_consent(id)`。设置→Lua 插件卡片在声明网络时显示 `plugin_network_btn_manage`（已允许→“网络权限”）或 `plugin_network_btn_regrant`（未授权/已拒绝→“重新授权”）按钮，点击重新弹出 `plugin_consent_modal` 并以已保存选择初始化开关，关闭后再次持久化并应用到运行时。
