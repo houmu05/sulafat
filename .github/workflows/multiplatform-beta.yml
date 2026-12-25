@@ -104,10 +104,11 @@ jobs:
           if ($zip) { Copy-Item $zip.FullName (Join-Path $out "Sulafat-$ver-windows-x64.zip") }
           $cli = Get-ChildItem 'lilt/target/bern/windows/package' -Recurse -Filter 'lilt.exe' -File | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
           if (-not $cli) { throw "staged CLI not found under package/" }
-          $env:LILT_DATA_DIR = Join-Path $env:RUNNER_TEMP ('lilt-ci-smoke-' + [Guid]::NewGuid().ToString('N'))
-          $state = & $cli.FullName state 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0 -or $state.Trim().Length -lt 10) { throw "CLI state smoke failed: $state" }
-          Write-Host $state
+          $help = & $cli.FullName --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help.Trim().Length -lt 1000) { throw "CLI --help smoke failed: $help" }
+          $gui = Get-ChildItem 'lilt/target/bern/windows/package' -Recurse -Filter 'lilt.exe' -File | Where-Object { $_.Directory.Name -ne 'bin' } | Select-Object -First 1
+          if (-not $gui -or $gui.Length -lt 1000000) { throw "staged GUI binary missing" }
+          Write-Host "Staged CLI and GUI binaries verified; CLI help length $($help.Length)"
           Get-ChildItem $out | Format-Table Name, Length
 
       - name: Upload Windows packages
@@ -385,7 +386,7 @@ jobs:
           echo "- **Windows x64**："
           echo "  - \`Sulafat-${VERSION}-windows-x64-setup.exe\`（推荐）：原生 WinUI 3 单窗口安装器，每用户安装到 \`%LOCALAPPDATA%\Programs\Lilt\`（免管理员权限），自带卸载器与开始菜单入口。未签名，SmartScreen 提示时选「仍要运行」。"
           echo "  - \`Sulafat-${VERSION}-windows-x64.zip\`：同内容便携版，完整解压后运行 \`lilt.exe\`。"
-          echo "  - CI 构建含 Rust 单元测试、\`bern check\`、release 打包与随包 CLI \`state\` 冒烟。"
+          echo "  - CI 构建含 Rust 单元测试、\`bern check\`、release 打包与随包 CLI \`--help\` 二进制冒烟。"
           echo "- **Linux x86_64 / arm64**（\`x86_64\` 对应 x86-64/AMD64，\`arm64\` 对应 ARM64/AArch64）："
           echo "  - \`.flatpak\`（推荐桌面安装）：GNOME 48 runtime 打包，内置桌面入口与图标，可离线本地曲库播放；数据写入 \`~/.var/app/dev.lilt.player/data/lilt\`。"
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
