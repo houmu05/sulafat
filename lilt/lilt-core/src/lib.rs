@@ -143,6 +143,9 @@ delegate_commands! {
     fn remove_queue_at(position: i64);
     fn move_queue_at(position: i64, delta: i64);
     fn reorder_queue(from: i64, to: i64);
+    fn reorder_queue_page(from: i64, to: i64);
+    fn queue_previous_page();
+    fn queue_next_page();
     fn reorder_playlist(id: String, from: i64, to: i64);
     fn toggle_pause();
     fn next_track();
@@ -153,6 +156,7 @@ delegate_commands! {
     fn set_lua(enabled: bool);
     fn reload_plugins();
     fn set_plugin_enabled(id: String, enabled: bool);
+    fn uninstall_plugin(id: String);
     fn set_plugin_consent_allow(allow: bool);
     fn confirm_plugin_consent();
     fn open_plugin_consent(id: String);
@@ -169,6 +173,7 @@ delegate_commands! {
     fn online_logout();
     fn refresh_online_session();
     fn check_update(current: String);
+    fn export_error_log(current: String);
 }
 
 #[cfg(test)]

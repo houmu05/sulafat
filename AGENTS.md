@@ -4,6 +4,40 @@
 > [`README.md`](README.md) 只保留给人类看的项目介绍与特点，不往里面写工程实现、测试边界或版本验证摘要。
 > 任务清单、进度与验证记录写在 [`TODO.md`](TODO.md)；逐版验收记录写在 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md) 及其归档中。
 
+## 0. 每轮更新记录与更改 ID 约定
+
+- **每轮更新都必须在本文件顶部写一个 `## YYYY-MM-DD ...` 记录块，并在 `TODO.md` 同步。**
+- 记录块必须分别列出**修复的问题**与**新增的功能**，每项带稳定更改 ID，格式固定：
+  - 修复：`[FIX-NNN] 问题 → 修复内容（影响范围；验证口径）`
+  - 新增功能：`[FEAT-NNN] 功能 → 实现内容（影响范围；验证口径）`
+- `FIX-NNN` 与 `FEAT-NNN` 各自从 `001` 起全局递增、**不复用、不重排**；同一条更改只使用一个编号；验证口径必须如实区分“原生实测 / 仅单测与编译 / 未验证”，不得把未验证写成已完成。
+- 历史轮次记录只追加，不改旧编号的含义。
+
+## 2026-12-26 插件卸载、队列分页/内存修复、专辑聚类与分页、缩略图调度、导出错误日志
+
+**新增功能**
+- [FEAT-001] Lua 插件卸载 → 设置 → Lua 插件卡片新增 `plugin_uninstall` 按钮与确认 Alert（`plugin_uninstall_cancel/confirm`）；协议命令 `uninstall_plugin(id)`；后端删除插件目录与 `plugin_data/<id>`、清理 `disabled_plugins`/`plugin_network_grants`、重扫插件并刷新商店行，`Snapshot.plugin_note` 显示结果。原生实测：隔离实例经真实控件卸载 `lazer.netease`，目录与 `plugin_data` 均被移除，列表/提示刷新正确。
+- [FEAT-002] 导出错误日志 → 设置 → 关于新增 `about_export_log`；协议命令 `export_error_log(current)` 写入 `data_dir/logs/sulafat-diagnostic-<unix>.log`，内容含版本、平台、曲库/队列/插件/播放/存储摘要与插件日志尾部，自动脱敏 Cookie/Token/Authorization/MUSIC_U/CSRF、URL、账号与个人路径。原生实测导出成功，日志检查无用户名/路径/URL/凭据泄漏；离线单测覆盖脱敏器。
+- [FEAT-003] 音乐库专辑/艺术家分页 → 每页 30 张卡片，新增 `lib_albums_prev/next`、`lib_artists_prev/next`，`next_page/previous_page` 支持卡片页；状态栏显示“共 N 张 · 第 x / y 页”。原生实测：1060 张专辑 36 页，第二页可翻且内容切换正确。
+- [FEAT-004] “此刻的色调”迁入外观偏好 → 从设置总览移除 hero 卡片，放入设置 → 外观子页顶部（封面、当前专辑、随封面换色说明）。原生截图确认：总览不再显示，外观页显示。
+- [FEAT-005] 封面两级持久化缩略图与有界调度 → 后台 2 个解码 Worker 生成 `covers/thumbs/384/<hash>.png`（列表 384px，适配 150% DPI 卡片）与 `covers/thumbs/768/<hash>.png`（详情/正在播放 768px）；列表页只调度 384 档，详情/当前曲才调度 768 档；当前页优先级 0、相邻页优先级 1，切页 `retain` 取消非当前/相邻任务，按 `hash@side` 去重，原图不再进入列表 UI。原生实测：1584 首曲库专辑页 30 张封面全部加载、内存约 96–120 MB（修复前 60 张原图解码约 2 GB 卡死）；扫描 2 秒（缩略图按需后台生成）。
+
+**修复**
+- [FIX-001] 曲库默认排序不是 A-Z → 默认 `SortKey::Title`；新增 `sort_rank`，字母（含拼音）在前、数字/符号开头次之、未知项置后；歌名/歌手/队列排序、专辑/艺术家卡片排序统一应用。离线单测覆盖。
+- [FIX-002] 打开大播放队列导致 528–700 MB 内存/卡死 → 根因为队列抽屉一次性创建 3000+ 原生控件；队列面板与 compact 底部抽屉改为每页 50 首分页（`queue_page_label`/`queue_has_prev/next`、`queue_previous_page`/`queue_next_page`、`reorder_queue_page`），播放切歌自动定位当前页。原生实测：1584 首队列打开内存私有约 108 MB（此前 664 MB），挂载控件 140 个（此前 3206），翻页位置正确。
+- [FIX-003] 同一专辑因曲目歌手不同被拆成多张 → 专辑聚类改为按专辑名分组后按 `album_artist` 一致、共享封面 hash、或歌手署名共享有效姓名 token 合并（`AlbumCluster`/`artist_tokens`），同名但无关联的不同艺术家专辑仍分开；`resolve_album` 优先按当前曲目定位所属聚类。原生实测：曲库专辑数 1305 → 1060，“愛 Love U (feat. 雨衣)”合并为 1 张 2 首（显示“群星”）。
+- [FIX-004] 专辑页加载卡顿、空白与内存暴涨 → 列表只加载 384px 持久化缩略图、详情/正在播放只用 768px 缩略图，封面解码移出扫描线程并限制为 2 个后台 Worker（内存峰值有界），按当前页/相邻页优先级调度并取消过期任务；`set_palette_for_cover` 也改用 768px 缩略图。原生实测见 FEAT-005。
+- [FIX-005] 专辑/艺术家页点击翻页无效 → `current_page_count`/`show_current_page` 按当前页类型计算总页数并重建视图（此前 `next_page/previous_page` 只看 `filtered`）。
+- [FIX-006] 专辑卡片图片请求重复与不可见区域预解码 → 同封面 hash 的去重队列、切页保留集合、仅当前+相邻页调度；测试口径：原生隔离实例实测首屏加载 122 个缩略图文件（约两页两级），未见 60 张同时解码。
+- [FIX-007] 缩略图过小导致列表封面模糊 → 列表缩略图 160→384px、详情/正在播放 320→768px（匹配 150% DPI 的 190dp 卡片），并按需分档生成（列表页只生成 384，进入详情/播放当前曲才生成 768）；原生实测真实曲库专辑网格封面清晰、页面内存约 96–120 MB。
+- [FIX-008] 同一专辑仍被拆成多张 → 专辑聚类改为：专辑标题相同且不是“曲名=专辑名”的单曲（且非“未知专辑”）时按专辑标题归并；单曲/未知专辑按 album_artist、全部封面 hash 集合、歌手 token 与紧凑歌手名相似匹配，并用多命中合并避免桥接失败；原生实测真实曲库专辑数 1060 → 1043，剩余同名分组仅“未知专辑 / Alone / 不负韶光 / 囚笼”（均为曲名=专辑名的独立单曲或未知项）；单元测试更新并新增多曲 OST 合并用例。
+
+**本轮验证基线**：`cargo fmt --all --check` 通过；离线测试 **92 passed / 2 ignored**（backend 32、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过；隔离实例原生实测（结果见各条）；新构建已复制到本机安装目录 `%LOCALAPPDATA%\\Programs\\Lilt` 并运行，真实曲库 1584 首启动后私有内存约 87 MB、默认排序 `Title`、专辑 1043 张 / 35 页。**Android 端仅编译校验，未真机验证；未重建发行包。**
+
+**未完成/待用户决定（不在本轮更改计数内）**
+- 外观 DPI 缩放：Bern 0.7.1 没有运行时 UI 缩放/字号缩放 API，系统 DPI 已由 Windows PerMonitorV2 与 Android density 自动跟随；需用户决定是否接受仅“跟随系统”或采用分页/重载方案。
+- 播放引擎报告已于对话中给出（本机 Symphonia 解码 + rubato 重采样 + cpal 输出；在线插件解析后经同一引擎播放），等待用户决定是否更换。
+
 ## 1. 硬约束与文档职责
 
 - **唯一正式主线是 `lilt/`**：Rust 引擎 + Bern 0.7.1 生成的原生界面（WinUI 3 / XAML Islands），交付为不携带 Node.js、Chromium 或 WebView 的原生单二进制应用。

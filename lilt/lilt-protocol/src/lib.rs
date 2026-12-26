@@ -423,6 +423,11 @@ pub mod lilt {
         pub page_label: String,
         #[content]
         pub queue_count: String,
+        /// Current page of the playback queue (rendered at most 50 rows at a time).
+        #[content]
+        pub queue_page_label: String,
+        pub queue_has_prev: bool,
+        pub queue_has_next: bool,
         #[content]
         pub lyric_source: String,
         #[content]
@@ -480,6 +485,9 @@ pub mod lilt {
         #[content]
         pub plugin_store_status: String,
         pub plugin_store_busy: bool,
+        /// One-shot result line for plugin management actions (for example an uninstall).
+        #[content]
+        pub plugin_note: String,
         #[content]
         pub online_status: String,
         /// Whether the enabled online gateway reports a signed-in account.
@@ -506,6 +514,9 @@ pub mod lilt {
         /// newest release comparison or a failure summary).
         #[content]
         pub update_note: String,
+        /// Result line for the About page diagnostic log export (path or error).
+        #[content]
+        pub log_export_note: String,
         /// Monotonic backend revision this snapshot was built from.
         ///
         /// The CLI's outer `revision` is Bern's own publication counter; this
@@ -587,6 +598,11 @@ pub mod lilt {
         fn move_queue_at(&mut self, position: i64, delta: i64) -> Result<(), CommandError>;
         /// Move a queue item from one zero-based index to another.
         fn reorder_queue(&mut self, from: i64, to: i64) -> Result<(), CommandError>;
+        /// Move an item inside the currently rendered queue page; indices are
+        /// page-local and the backend adds the page offset.
+        fn reorder_queue_page(&mut self, from: i64, to: i64) -> Result<(), CommandError>;
+        fn queue_previous_page(&mut self) -> Result<(), CommandError>;
+        fn queue_next_page(&mut self) -> Result<(), CommandError>;
         /// Move a playlist item from one zero-based index to another.
         fn reorder_playlist(&mut self, id: String, from: i64, to: i64) -> Result<(), CommandError>;
         fn toggle_pause(&mut self) -> Result<(), CommandError>;
@@ -602,6 +618,8 @@ pub mod lilt {
         fn reload_plugins(&mut self) -> Result<(), CommandError>;
         /// Enable or disable one installed plugin without removing its files.
         fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
+        /// Remove an installed plugin folder and its isolated plugin data, then rescan.
+        fn uninstall_plugin(&mut self, id: String) -> Result<(), CommandError>;
         /// Change the "allow network access" switch inside the consent prompt
         /// without saving the decision yet.
         fn set_plugin_consent_allow(&mut self, allow: bool) -> Result<(), CommandError>;
@@ -648,5 +666,8 @@ pub mod lilt {
         /// compare it with `current` (the running app version). The outcome
         /// lands in `update_note`; no installer or auto-update is performed.
         fn check_update(&mut self, current: String) -> Result<(), CommandError>;
+        /// Write a redacted diagnostic log (no cookies, tokens, URLs, account
+        /// names or personal paths) under the app logs directory.
+        fn export_error_log(&mut self, current: String) -> Result<(), CommandError>;
     }
 }

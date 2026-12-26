@@ -26,15 +26,20 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const PAGE_SIZE: usize = 50;
+const QUEUE_PAGE_SIZE: usize = 50;
+const THUMB_GRID_SIDE: u32 = 384;
+const THUMB_DETAIL_SIDE: u32 = 768;
+const THUMB_WORKERS: usize = 2;
 const MAX_ALBUM_CARDS: usize = 12;
-const MAX_LIBRARY_ALBUMS: usize = 60;
-const MAX_LIBRARY_ARTISTS: usize = 60;
+const LIBRARY_CARD_PAGE_SIZE: usize = 30;
 const MAX_SEARCH_CARDS: usize = 12;
 const MAX_RECENT: usize = 50;
 const MAX_RECENT_CARDS: usize = 6;
@@ -58,6 +63,7 @@ struct IndexedTrack {
     meta: String,
     track_no: u32,
     year: Option<u32>,
+    album_artist: String,
 }
 
 struct ScannedTrack {
@@ -68,6 +74,7 @@ struct ScannedTrack {
     meta: String,
     track_no: u32,
     year: Option<u32>,
+    album_artist: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -221,6 +228,146 @@ struct Persist {
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
+struct ThumbJob {
+    dedupe_key: String,
+    key: String,
+    cover: PathBuf,
+    side: u32,
+    priority: u8,
+    seq: u64,
+}
+
+struct ThumbQueueState {
+    jobs: Vec<ThumbJob>,
+    pending: HashSet<String>,
+    next_seq: u64,
+}
+
+/// Bounded, prioritized thumbnail scheduler: at most two workers decode
+/// covers; visible-page jobs run first, adjacent-page jobs preload, and
+/// switching pages cancels jobs for regions that are no longer adjacent.
+struct ThumbQueue {
+    state: Mutex<ThumbQueueState>,
+    ready: Condvar,
+}
+
+impl Default for ThumbQueue {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ThumbQueueState {
+                jobs: Vec::new(),
+                pending: HashSet::new(),
+                next_seq: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+impl ThumbQueue {
+    /// Queue one thumbnail tier unless it is already pending. Returns true when
+    /// a new job was added.
+    fn enqueue(&self, key: String, side: u32, cover: PathBuf, priority: u8) -> bool {
+        let dedupe_key = format!("{key}@{side}");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending.contains(&dedupe_key) {
+            return false;
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.pending.insert(dedupe_key.clone());
+        state.jobs.push(ThumbJob {
+            dedupe_key,
+            key,
+            cover,
+            side,
+            priority,
+            seq,
+        });
+        self.ready.notify_one();
+        true
+    }
+
+    /// Keep only jobs for the given keys (current page, adjacent pages and the
+    /// current track) and drop everything else waiting in the queue.
+    fn retain(&self, active: &HashSet<String>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = state.jobs.len();
+        state.jobs.retain(|job| active.contains(&job.key));
+        state.pending = state.jobs.iter().map(|job| job.key.clone()).collect();
+        state.jobs.len() != before
+    }
+
+    fn pop(&self) -> ThumbJob {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if !state.jobs.is_empty() {
+                let index = state
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, job)| (job.priority, job.seq))
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+                return state.jobs.remove(index);
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn finish(&self, key: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending.remove(key);
+    }
+}
+
+struct ThumbDone {
+    dedupe_key: String,
+}
+
+struct ThumbPlan {
+    active: HashSet<String>,
+    jobs: Vec<(String, PathBuf, u32, u8)>,
+}
+
+impl ThumbPlan {
+    fn new() -> Self {
+        Self {
+            active: HashSet::new(),
+            jobs: Vec::new(),
+        }
+    }
+
+    fn add_track(&mut self, track: &IndexedTrack, side: u32, priority: u8) {
+        let Some(cover) = &track.cover else {
+            return;
+        };
+        let Some(key) = cover_hash(cover) else {
+            return;
+        };
+        let dedupe_key = format!("{key}@{side}");
+        self.active.insert(dedupe_key);
+        if !thumb_file_exists(&key, side) {
+            self.jobs.push((key, cover.clone(), side, priority));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PluginNetworkInfo {
     meta: String,
@@ -243,7 +390,11 @@ pub struct Backend {
     filtered: Vec<usize>,
     by_id: HashMap<String, usize>,
     queue: Queue,
+    queue_page: usize,
     page: usize,
+    thumb_queue: Option<Arc<ThumbQueue>>,
+    thumb_rx: Receiver<ThumbDone>,
+    thumb_scheduled: bool,
     page_history: Vec<Page>,
     query: String,
     audio: Option<AudioHandle>,
@@ -358,6 +509,246 @@ fn resolve_data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".lilt-data")
+}
+
+/// Sort bucket for the library: letters first A–Z (including romanised Han),
+/// then number/symbol-prefixed names, then unknown/empty entries.
+fn sort_rank(text: &str) -> u8 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_unknown_label(trimmed) {
+        return 2;
+    }
+    match trimmed.chars().find(|c| c.is_alphanumeric()) {
+        Some(c) if c.is_alphabetic() => 0,
+        Some(_) => 1,
+        None => 2,
+    }
+}
+
+fn starts_with_ascii_ci(bytes: &[u8], at: usize, needle: &[u8]) -> bool {
+    bytes.len() >= at + needle.len() && bytes[at..at + needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn redact_windows_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let drive = i + 3 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (i + 2 < bytes.len() && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/'))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if drive {
+            i += 3;
+            while i < bytes.len() {
+                let ch = text[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | '<' | '>' | ')' | '}' | ']' | ',' | ';')
+                    || matches!(ch, '，' | '。' | '；' | '：' | '、' | '（' | '）')
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            out.push_str("<REDACTED_PATH>");
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_user_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = ["/home/", "/Users/", "/storage/emulated/0/"]
+            .iter()
+            .find(|marker| starts_with_ascii_ci(bytes, i, marker.as_bytes()));
+        if let Some(marker) = matched {
+            i += marker.len();
+            while i < bytes.len() {
+                let ch = text[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | '<' | '>' | ')' | '}' | ']' | ',' | ';')
+                    || matches!(ch, '，' | '。' | '；' | '：' | '、')
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            out.push_str("<REDACTED_PATH>");
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_urls(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = ["https://", "http://", "file://"]
+            .iter()
+            .find(|marker| starts_with_ascii_ci(bytes, i, marker.as_bytes()));
+        if let Some(marker) = matched {
+            i += marker.len();
+            while i < bytes.len() {
+                let ch = text[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | '<' | '>' | ')' | '}' | ']' | '，' | '。' | '；'
+                    )
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            out.push_str("<REDACTED_URL>");
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_secret_values(text: &str) -> String {
+    const MARKERS: &[&str] = &[
+        "set-cookie",
+        "cookie",
+        "music_u",
+        "music_a",
+        "__csrf",
+        "csrf",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "bearer",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "session",
+        "api_key",
+        "apikey",
+    ];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let found = if boundary {
+            MARKERS
+                .iter()
+                .find(|marker| starts_with_ascii_ci(bytes, i, marker.as_bytes()))
+        } else {
+            None
+        };
+        if let Some(marker) = found {
+            let mut j = i + marker.len();
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let is_bearer = marker.eq_ignore_ascii_case("bearer");
+            let separator = j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':');
+            if separator || is_bearer {
+                let sep_char = if separator { Some(bytes[j]) } else { None };
+                let colon_header = sep_char == Some(b':');
+                if separator {
+                    j += 1;
+                }
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    j += 1;
+                }
+                while j < bytes.len() {
+                    let ch = text[j..].chars().next().unwrap();
+                    if ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' {
+                        break;
+                    }
+                    if colon_header {
+                        if ch == '&' || ch == ';' {
+                            break;
+                        }
+                    } else if ch.is_whitespace()
+                        || matches!(ch, '&' | ';' | ',' | '}' | ']' | ')' | '，' | '。' | '；')
+                    {
+                        break;
+                    }
+                    j += ch.len_utf8();
+                }
+                out.push_str(marker);
+                if let Some(sep) = sep_char {
+                    out.push(sep as char);
+                }
+                out.push_str("<REDACTED>");
+                i = j;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_diagnostic_text(input: &str, roots: &[String]) -> String {
+    let mut text = redact_windows_paths(input);
+    text = redact_user_paths(&text);
+    let mut ordered: Vec<String> = roots
+        .iter()
+        .filter(|root| !root.trim().is_empty())
+        .cloned()
+        .collect();
+    ordered.sort_by_key(|root| std::cmp::Reverse(root.len()));
+    for root in ordered {
+        let trimmed = root.trim_end_matches(['\\', '/']);
+        if trimmed.len() < 2 {
+            continue;
+        }
+        for variant in [
+            trimmed.to_string(),
+            trimmed.replace('\\', "/"),
+            trimmed.replace('/', "\\"),
+        ] {
+            if variant.len() >= 2 {
+                text = text.replace(&variant, "<REDACTED_PATH>");
+            }
+        }
+    }
+    text = redact_urls(&text);
+    redact_secret_values(&text)
+}
+
+fn is_unknown_label(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "未知曲目"
+            | "未知歌曲"
+            | "未知标题"
+            | "未知艺术家"
+            | "未知专辑"
+            | "unknown"
+            | "unknown artist"
+            | "unknown album"
+            | "unknown title"
+            | "untitled"
+    )
 }
 
 fn platform_label() -> String {
@@ -867,6 +1258,52 @@ fn install_store_entry(entry: &StoreEntry) -> Result<(String, String), String> {
     result
 }
 
+/// Direct child folders of `root` that belong to plugin `id` (by manifest id
+/// or, as a fallback for invalid manifests, by folder name).
+fn plugin_folders_for(root: &Path, id: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let folder_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if folder_name.starts_with('.') {
+            continue;
+        }
+        let manifest_id = fs::read_to_string(path.join("manifest.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(|item| item.as_str())
+                    .map(str::to_string)
+            });
+        if manifest_id.as_deref() == Some(id) || folder_name == id {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn safe_plugin_data_component(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 fn installed_plugins_on_disk() -> HashMap<String, String> {
     let mut installed = HashMap::new();
     let Ok(entries) = fs::read_dir(plugins_dir()) else {
@@ -1061,6 +1498,7 @@ impl Default for Backend {
         let (store_tx, store_rx) = mpsc::channel();
         let (lyric_tx, lyric_rx) = mpsc::channel();
         let (online_task_tx, online_task_rx) = mpsc::channel();
+        let (_thumb_tx, thumb_rx) = mpsc::channel();
         Self {
             state: Snapshot {
                 tracks: Vec::new(),
@@ -1083,7 +1521,7 @@ impl Default for Backend {
                 can_go_back: false,
                 library_tab: LibraryTab::Tracks,
                 search_tab: SearchTab::All,
-                sort_key: SortKey::Added,
+                sort_key: SortKey::Title,
                 settings_section: SettingsSection::Overview,
                 has_tracks: false,
                 has_albums: false,
@@ -1132,6 +1570,9 @@ impl Default for Backend {
                 library_count: "曲库为空".into(),
                 page_label: "第 1 / 1 页".into(),
                 queue_count: "0 首".into(),
+                queue_page_label: "第 1 / 1 页".into(),
+                queue_has_prev: false,
+                queue_has_next: false,
                 lyric_source: String::new(),
                 lyric_note: "本地文件中没有找到逐行歌词。".into(),
                 current_lyric_id: String::new(),
@@ -1160,6 +1601,7 @@ impl Default for Backend {
                 plugin_dir: plugins_dir().display().to_string(),
                 plugin_store_status: "尚未加载插件商店。点“刷新”获取可用插件。".into(),
                 plugin_store_busy: false,
+                plugin_note: String::new(),
                 online_tracks: Vec::new(),
                 has_online_tracks: false,
                 online_status: "尚未搜索在线来源。".into(),
@@ -1171,13 +1613,18 @@ impl Default for Backend {
                 storage_android: cfg!(target_os = "android"),
                 storage_allowed: true,
                 update_note: String::new(),
+                log_export_note: String::new(),
                 backend_revision: 0,
             },
             library: Vec::new(),
             filtered: Vec::new(),
             by_id: HashMap::new(),
             queue: Queue::default(),
+            queue_page: 0,
             page: 0,
+            thumb_queue: None,
+            thumb_rx,
+            thumb_scheduled: false,
             page_history: Vec::new(),
             query: String::new(),
             audio: None,
@@ -1345,6 +1792,7 @@ impl Backend {
         if let Some(key) = self.persist.online_quality.as_deref() {
             self.state.online_quality = online_quality_from_key(key);
         }
+        self.start_thumb_workers();
         let (audio_tx, audio_events) = mpsc::channel();
         self.audio_events = audio_events;
         match AudioHandle::start(audio_tx, self.wake.clone()) {
@@ -1440,6 +1888,7 @@ impl Backend {
                     meta: item.meta,
                     track_no: item.track_no,
                     year: item.year,
+                    album_artist: item.album_artist,
                 }
             })
             .collect();
@@ -1486,42 +1935,59 @@ impl Backend {
     }
 
     fn album_entries(&self) -> Vec<(String, Vec<usize>, AlbumCard)> {
-        let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, item) in self.library.iter().enumerate() {
-            groups
-                .entry((
-                    item.track.display_album().to_string(),
-                    item.track.display_artist().to_string(),
-                ))
+            buckets
+                .entry(lilt_domain::normalize(item.track.display_album()))
                 .or_default()
                 .push(index);
         }
         let mut entries: Vec<(String, Vec<usize>, AlbumCard)> = Vec::new();
-        for ((title, artist), indices) in groups {
-            let first = &self.library[indices[0]];
-            let cover_index = indices
-                .iter()
-                .copied()
-                .find(|i| self.library[*i].cover.is_some());
-            let has_cover = cover_index.is_some();
-            let cover = cover_index
-                .and_then(|i| self.library[i].cover.as_ref())
-                .map(MediaSource::file)
-                .unwrap_or_else(|| MediaSource::new(""));
-            let sort_key = format!("{} {}", first.fields.album_sort, first.fields.artist_sort);
-            let id = album_key(&title, &artist);
-            let card = AlbumCard {
-                id,
-                title,
-                artist,
-                count: format!("{} 首", indices.len()),
-                cover,
-                has_cover,
+        for (title_key, indices) in buckets {
+            let title = self.library[indices[0]].track.display_album().to_string();
+            let generic_album = is_unknown_label(&title);
+            let all_title_tracks = indices.iter().all(|&index| {
+                lilt_domain::normalize(&self.library[index].track.title) == title_key
+            });
+            // A real album/OST/compilation is identified by its album title;
+            // only single releases (where every track title equals the album
+            // title) and the generic "unknown album" bucket need artist/cover
+            // similarity to avoid conflating unrelated songs.
+            let groups: Vec<Vec<usize>> = if !generic_album && !all_title_tracks {
+                vec![indices]
+            } else {
+                cluster_same_title(&self.library, &indices)
             };
-            entries.push((sort_key, indices, card));
+            for indices in groups {
+                let first = &self.library[indices[0]];
+                let artist = album_group_artist(&indices, &self.library);
+                let cover_index = indices
+                    .iter()
+                    .copied()
+                    .find(|i| display_cover(&self.library[*i], THUMB_GRID_SIDE).is_some());
+                let has_cover = cover_index.is_some();
+                let cover = cover_index
+                    .and_then(|i| display_cover(&self.library[i], THUMB_GRID_SIDE))
+                    .map(|path| MediaSource::file(&path))
+                    .unwrap_or_else(|| MediaSource::new(""));
+                let sort_key = format!("{} {}", first.fields.album_sort, first.fields.artist_sort);
+                let id = album_key(&title, &artist);
+                let card = AlbumCard {
+                    id,
+                    title: title.clone(),
+                    artist,
+                    count: format!("{} 首", indices.len()),
+                    cover,
+                    has_cover,
+                };
+                entries.push((sort_key, indices, card));
+            }
         }
         entries.sort_by(|a, b| {
-            a.0.cmp(&b.0)
+            sort_rank(&a.2.title)
+                .cmp(&sort_rank(&b.2.title))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| sort_rank(&a.2.artist).cmp(&sort_rank(&b.2.artist)))
                 .then_with(|| a.2.artist.cmp(&b.2.artist))
                 .then_with(|| a.2.title.cmp(&b.2.title))
         });
@@ -1542,13 +2008,15 @@ impl Backend {
         }
         if title_matches.len() > 1 {
             if let Some(track) = self.queue.current() {
-                let current_title = track.display_album();
-                let current_artist = track.display_artist();
-                if current_title == album {
-                    if let Some((_, indices, card)) = entries.iter().find(|(_, _, card)| {
-                        card.title == current_title && card.artist == current_artist
-                    }) {
-                        return Ok((card.id.clone(), indices.clone()));
+                if track.display_album() == album {
+                    if let Some(index) = self.by_id.get(&track.id) {
+                        if let Some((_, indices, card)) =
+                            entries.iter().find(|(_, indices, card)| {
+                                card.title == album && indices.contains(index)
+                            })
+                        {
+                            return Ok((card.id.clone(), indices.clone()));
+                        }
                     }
                 }
             }
@@ -1573,15 +2041,15 @@ impl Backend {
             let cover_index = indices
                 .iter()
                 .copied()
-                .find(|i| self.library[*i].cover.is_some());
+                .find(|i| display_cover(&self.library[*i], THUMB_GRID_SIDE).is_some());
             let mut albums: HashSet<String> = HashSet::new();
             for index in &indices {
                 albums.insert(self.library[*index].track.display_album().to_string());
             }
             let has_cover = cover_index.is_some();
             let cover = cover_index
-                .and_then(|i| self.library[i].cover.as_ref())
-                .map(MediaSource::file)
+                .and_then(|i| display_cover(&self.library[i], THUMB_GRID_SIDE))
+                .map(|path| MediaSource::file(&path))
                 .unwrap_or_else(|| MediaSource::new(""));
             let sort_key = search_fields(&name, "", "").artist_sort;
             entries.push((
@@ -1597,7 +2065,12 @@ impl Backend {
                 },
             ));
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by(|a, b| {
+            sort_rank(&a.2.name)
+                .cmp(&sort_rank(&b.2.name))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        });
         entries
     }
 
@@ -1619,15 +2092,13 @@ impl Backend {
                     .added_at(&ib.track.id)
                     .cmp(&self.added_at(&ia.track.id))
                     .then_with(|| ia.fields.title_sort.cmp(&ib.fields.title_sort)),
-                SortKey::Title => ia
-                    .fields
-                    .title_sort
-                    .cmp(&ib.fields.title_sort)
+                SortKey::Title => sort_rank(&ia.track.title)
+                    .cmp(&sort_rank(&ib.track.title))
+                    .then_with(|| ia.fields.title_sort.cmp(&ib.fields.title_sort))
                     .then_with(|| ia.fields.artist_sort.cmp(&ib.fields.artist_sort)),
-                SortKey::Artist => ia
-                    .fields
-                    .artist_sort
-                    .cmp(&ib.fields.artist_sort)
+                SortKey::Artist => sort_rank(&ia.track.display_artist())
+                    .cmp(&sort_rank(&ib.track.display_artist()))
+                    .then_with(|| ia.fields.artist_sort.cmp(&ib.fields.artist_sort))
                     .then_with(|| ia.fields.title_sort.cmp(&ib.fields.title_sort)),
                 SortKey::FavoriteTime => self
                     .favorite_time(&ib.track.id)
@@ -1635,6 +2106,35 @@ impl Backend {
                     .then_with(|| ia.fields.title_sort.cmp(&ib.fields.title_sort)),
             }
         });
+    }
+
+    fn current_page_count(&self) -> usize {
+        match self.state.page {
+            Page::Library if self.state.library_tab == LibraryTab::Albums => self
+                .album_entries()
+                .len()
+                .div_ceil(LIBRARY_CARD_PAGE_SIZE)
+                .max(1),
+            Page::Library if self.state.library_tab == LibraryTab::Artists => self
+                .artist_entries()
+                .len()
+                .div_ceil(LIBRARY_CARD_PAGE_SIZE)
+                .max(1),
+            _ => self.filtered.len().div_ceil(PAGE_SIZE).max(1),
+        }
+    }
+
+    fn show_current_page(&mut self) {
+        if self.state.page == Page::Library
+            && matches!(
+                self.state.library_tab,
+                LibraryTab::Albums | LibraryTab::Artists
+            )
+        {
+            self.rebuild_view();
+        } else {
+            self.refresh_rows_from_filtered();
+        }
     }
 
     fn refresh_rows_from_filtered(&mut self) {
@@ -1690,6 +2190,7 @@ impl Backend {
     }
 
     fn rebuild_view(&mut self) {
+        self.thumb_scheduled = false;
         self.update_library_summary();
         match self.state.page {
             Page::Home => self.build_home(),
@@ -1701,6 +2202,11 @@ impl Backend {
             Page::PlaylistDetail => self.build_playlist_detail(),
             Page::NowPlaying | Page::Settings => {}
         }
+        if !self.thumb_scheduled {
+            let mut plan = ThumbPlan::new();
+            self.add_current_to_thumb_plan(&mut plan);
+            self.apply_thumb_plan(plan);
+        }
         self.refresh_playlist_rows();
         self.refresh_queue_rows();
     }
@@ -1709,6 +2215,8 @@ impl Backend {
         self.clear_list_state();
         self.filtered.clear();
         let entries = self.album_entries();
+        let mut plan = ThumbPlan::new();
+        self.add_current_to_thumb_plan(&mut plan);
         self.state.has_albums = !entries.is_empty();
         let hero_index = entries
             .iter()
@@ -1717,12 +2225,20 @@ impl Backend {
             .map(|(index, _)| index);
         if let Some(index) = hero_index {
             let card = &entries[index].2;
+            let hero_cover = entries[index]
+                .1
+                .iter()
+                .copied()
+                .find_map(|track| display_cover(&self.library[track], THUMB_DETAIL_SIDE));
+            self.plan_indices_cover(&entries[index].1, THUMB_DETAIL_SIDE, 0, &mut plan);
             self.state.hero_album = card.id.clone();
             self.state.hero_title = card.title.clone();
             self.state.hero_artist = card.artist.clone();
             self.state.hero_note = format!("本地专辑 · 收录 {} · 原生播放", card.count);
-            self.state.has_hero_cover = card.has_cover;
-            self.state.hero_cover = card.cover.clone();
+            self.state.has_hero_cover = hero_cover.is_some();
+            self.state.hero_cover = hero_cover
+                .map(|path| MediaSource::file(&path))
+                .unwrap_or_else(|| MediaSource::new(""));
         } else {
             self.state.hero_album.clear();
             self.state.hero_title = "Sulafat".into();
@@ -1731,11 +2247,15 @@ impl Backend {
             self.state.has_hero_cover = false;
             self.state.hero_cover = MediaSource::new("");
         }
+        for (_, indices, _) in entries.iter().take(MAX_ALBUM_CARDS) {
+            self.plan_indices_cover(indices, THUMB_GRID_SIDE, 0, &mut plan);
+        }
         self.state.albums = entries
             .into_iter()
             .take(MAX_ALBUM_CARDS)
             .map(|(_, _, card)| card)
             .collect();
+        self.apply_thumb_plan(plan);
 
         // Recently played: the distinct ids persisted by load_current.
         let recent_plan: Vec<usize> = self
@@ -1816,32 +2336,90 @@ impl Backend {
                 };
             }
             LibraryTab::Albums => {
-                self.state.albums = self
-                    .album_entries()
+                let entries = self.album_entries();
+                let total = entries.len();
+                let pages = total.div_ceil(LIBRARY_CARD_PAGE_SIZE).max(1);
+                self.page = self.page.min(pages - 1);
+                let start = self.page * LIBRARY_CARD_PAGE_SIZE;
+                let end = (start + LIBRARY_CARD_PAGE_SIZE).min(total);
+                let mut plan = ThumbPlan::new();
+                self.add_current_to_thumb_plan(&mut plan);
+                for page in [self.page.saturating_sub(1), self.page, self.page + 1] {
+                    if page >= pages || (page != self.page && page > self.page + 1) {
+                        continue;
+                    }
+                    let priority = if page == self.page { 0 } else { 1 };
+                    let page_start = page * LIBRARY_CARD_PAGE_SIZE;
+                    let page_end = (page_start + LIBRARY_CARD_PAGE_SIZE).min(total);
+                    for (_, indices, _) in
+                        entries.iter().skip(page_start).take(page_end - page_start)
+                    {
+                        self.plan_indices_cover(indices, THUMB_GRID_SIDE, priority, &mut plan);
+                    }
+                }
+                self.state.albums = entries
                     .into_iter()
-                    .take(MAX_LIBRARY_ALBUMS)
+                    .skip(start)
+                    .take(end - start)
                     .map(|(_, _, card)| card)
                     .collect();
                 self.state.has_albums = !self.state.albums.is_empty();
-                self.state.status = format!(
-                    "专辑 · 共 {} 张，显示前 {} 张 · 点开查看曲目",
-                    self.album_entries().len(),
-                    self.state.albums.len()
-                );
+                self.state.has_prev = self.page > 0;
+                self.state.has_next = self.page + 1 < pages;
+                self.state.page_label = format!("第 {} / {} 页", self.page + 1, pages);
+                self.state.status = if total == 0 {
+                    "专辑 · 还没有专辑".into()
+                } else {
+                    format!(
+                        "专辑 · 共 {total} 张 · 第 {} / {} 页 · 点开查看曲目",
+                        self.page + 1,
+                        pages
+                    )
+                };
+                self.apply_thumb_plan(plan);
             }
             LibraryTab::Artists => {
-                self.state.artists = self
-                    .artist_entries()
+                let entries = self.artist_entries();
+                let total = entries.len();
+                let pages = total.div_ceil(LIBRARY_CARD_PAGE_SIZE).max(1);
+                self.page = self.page.min(pages - 1);
+                let start = self.page * LIBRARY_CARD_PAGE_SIZE;
+                let end = (start + LIBRARY_CARD_PAGE_SIZE).min(total);
+                let mut plan = ThumbPlan::new();
+                self.add_current_to_thumb_plan(&mut plan);
+                for page in [self.page.saturating_sub(1), self.page, self.page + 1] {
+                    if page >= pages || (page != self.page && page > self.page + 1) {
+                        continue;
+                    }
+                    let priority = if page == self.page { 0 } else { 1 };
+                    let page_start = page * LIBRARY_CARD_PAGE_SIZE;
+                    let page_end = (page_start + LIBRARY_CARD_PAGE_SIZE).min(total);
+                    for (_, indices, _) in
+                        entries.iter().skip(page_start).take(page_end - page_start)
+                    {
+                        self.plan_indices_cover(indices, THUMB_GRID_SIDE, priority, &mut plan);
+                    }
+                }
+                self.state.artists = entries
                     .into_iter()
-                    .take(MAX_LIBRARY_ARTISTS)
+                    .skip(start)
+                    .take(end - start)
                     .map(|(_, _, row)| row)
                     .collect();
                 self.state.has_artists = !self.state.artists.is_empty();
-                self.state.status = format!(
-                    "艺术家 · 共 {} 位，显示前 {} 位",
-                    self.artist_entries().len(),
-                    self.state.artists.len()
-                );
+                self.state.has_prev = self.page > 0;
+                self.state.has_next = self.page + 1 < pages;
+                self.state.page_label = format!("第 {} / {} 页", self.page + 1, pages);
+                self.state.status = if total == 0 {
+                    "艺术家 · 还没有艺术家".into()
+                } else {
+                    format!(
+                        "艺术家 · 共 {total} 位 · 第 {} / {} 页",
+                        self.page + 1,
+                        pages
+                    )
+                };
+                self.apply_thumb_plan(plan);
             }
         }
     }
@@ -1861,7 +2439,9 @@ impl Backend {
         self.filtered = indices;
         self.refresh_rows_from_filtered();
 
-        let albums: Vec<AlbumCard> = self
+        let mut plan = ThumbPlan::new();
+        self.add_current_to_thumb_plan(&mut plan);
+        let album_entries: Vec<(Vec<usize>, AlbumCard)> = self
             .album_entries()
             .into_iter()
             .filter(|(_, indices, card)| {
@@ -1875,12 +2455,16 @@ impl Backend {
                 }
             })
             .take(MAX_SEARCH_CARDS)
-            .map(|(_, _, card)| card)
+            .map(|(_, indices, card)| (indices, card))
             .collect();
+        for (indices, _) in &album_entries {
+            self.plan_indices_cover(indices, THUMB_GRID_SIDE, 0, &mut plan);
+        }
+        let albums: Vec<AlbumCard> = album_entries.into_iter().map(|(_, card)| card).collect();
         self.state.has_albums = !albums.is_empty();
         self.state.albums = albums;
 
-        let artists: Vec<ArtistRow> = self
+        let artist_entries: Vec<(Vec<usize>, ArtistRow)> = self
             .artist_entries()
             .into_iter()
             .filter(|(_, _, row)| {
@@ -1891,10 +2475,15 @@ impl Backend {
                 terms.iter().all(|term| haystack.contains(term))
             })
             .take(MAX_SEARCH_CARDS)
-            .map(|(_, _, row)| row)
+            .map(|(_, indices, row)| (indices, row))
             .collect();
+        for (indices, _) in &artist_entries {
+            self.plan_indices_cover(indices, THUMB_GRID_SIDE, 0, &mut plan);
+        }
+        let artists: Vec<ArtistRow> = artist_entries.into_iter().map(|(_, row)| row).collect();
         self.state.has_artists = !artists.is_empty();
         self.state.artists = artists;
+        self.apply_thumb_plan(plan);
 
         let searchable_gateways: Vec<(String, String)> = self
             .searchable_gateway_indexes()
@@ -1976,8 +2565,17 @@ impl Backend {
         self.state.detail_title = card.title.clone();
         self.state.detail_artist = card.artist.clone();
         self.state.detail_count = card.count.clone();
-        self.state.detail_has_cover = card.has_cover;
-        self.state.detail_cover = card.cover.clone();
+        let detail_cover = indices
+            .iter()
+            .copied()
+            .find_map(|track| display_cover(&self.library[track], THUMB_DETAIL_SIDE));
+        self.state.detail_has_cover = detail_cover.is_some();
+        self.state.detail_cover = detail_cover
+            .map(|path| MediaSource::file(&path))
+            .unwrap_or_else(|| MediaSource::new(""));
+        let mut plan = ThumbPlan::new();
+        self.add_current_to_thumb_plan(&mut plan);
+        self.plan_indices_cover(&indices, THUMB_DETAIL_SIDE, 0, &mut plan);
         let mut sorted = indices.clone();
         sorted.sort_by(|&a, &b| {
             let ia = &self.library[a];
@@ -2003,6 +2601,7 @@ impl Backend {
         self.filtered = sorted;
         self.refresh_detail_rows();
         self.state.status = format!("专辑 · {}", self.state.detail_title);
+        self.apply_thumb_plan(plan);
     }
 
     fn build_artist_detail(&mut self) {
@@ -2029,18 +2628,25 @@ impl Backend {
         self.state.artist_name = self.selected_artist.clone();
         self.state.artist_meta = format!("{} 首歌曲 · {} 张专辑", indices.len(), albums.len());
         // Albums by this artist, shown as cards above the songs.
-        let album_cards: Vec<AlbumCard> = self
+        let album_entries: Vec<(Vec<usize>, AlbumCard)> = self
             .album_entries()
             .into_iter()
             .filter(|(_, _, card)| card.artist == self.selected_artist)
             .take(MAX_ALBUM_CARDS)
-            .map(|(_, _, card)| card)
+            .map(|(_, indices, card)| (indices, card))
             .collect();
+        let mut plan = ThumbPlan::new();
+        self.add_current_to_thumb_plan(&mut plan);
+        for (track_indices, _) in &album_entries {
+            self.plan_indices_cover(track_indices, THUMB_GRID_SIDE, 0, &mut plan);
+        }
+        let album_cards: Vec<AlbumCard> = album_entries.into_iter().map(|(_, card)| card).collect();
         self.state.has_albums = !album_cards.is_empty();
         self.state.albums = album_cards;
         self.filtered = indices;
         self.refresh_detail_rows();
         self.state.status = format!("艺术家 · {}", self.state.artist_name);
+        self.apply_thumb_plan(plan);
     }
 
     fn refresh_playlist_rows(&mut self) {
@@ -2097,39 +2703,115 @@ impl Backend {
     }
 
     fn refresh_queue_rows(&mut self) {
-        let items = self.queue.items().to_vec();
+        let items = self.queue.items();
+        let total = items.len();
+        let pages = total.div_ceil(QUEUE_PAGE_SIZE).max(1);
+        self.queue_page = self.queue_page.min(pages - 1);
+        let start = self.queue_page * QUEUE_PAGE_SIZE;
+        let end = (start + QUEUE_PAGE_SIZE).min(total);
         let current = self.queue.current_index();
         let mut seen: HashMap<String, usize> = HashMap::new();
-        let rows: Vec<QueueRow> = items
-            .iter()
-            .enumerate()
-            .map(|(index, track)| {
-                let occurrence = seen.entry(track.id.clone()).or_insert(0);
-                let id = if *occurrence == 0 {
-                    format!("q-{}", track.id)
-                } else {
-                    format!("q-{}#{}", track.id, occurrence)
-                };
-                *occurrence += 1;
-                QueueRow {
-                    id,
-                    index_label: format!("{:02}", index + 1),
-                    title: track.title.clone(),
-                    artist: track.display_artist().into(),
-                    duration: format_duration(track.duration_ms),
-                    position: index as i64,
-                    active: Some(index) == current,
-                }
-            })
-            .collect();
-        self.state.has_queue = !rows.is_empty();
-        self.state.queue_count = format!("{} 首", rows.len());
+        let mut rows: Vec<QueueRow> = Vec::new();
+        for (index, track) in items.iter().enumerate() {
+            let occurrence = seen.entry(track.id.clone()).or_insert(0);
+            let id = if *occurrence == 0 {
+                format!("q-{}", track.id)
+            } else {
+                format!("q-{}#{}", track.id, occurrence)
+            };
+            *occurrence += 1;
+            if index < start || index >= end {
+                continue;
+            }
+            rows.push(QueueRow {
+                id,
+                index_label: format!("{:02}", index + 1),
+                title: track.title.clone(),
+                artist: track.display_artist().into(),
+                duration: format_duration(track.duration_ms),
+                position: index as i64,
+                active: Some(index) == current,
+            });
+        }
+        self.state.has_queue = total > 0;
+        self.state.queue_count = format!("{} 首", total);
+        self.state.queue_page_label = format!("第 {} / {} 页", self.queue_page + 1, pages);
+        self.state.queue_has_prev = self.queue_page > 0;
+        self.state.queue_has_next = self.queue_page + 1 < pages;
         self.state.queue_rows = rows;
     }
 
     // -----------------------------------------------------------------------
     // Playback and lyrics
     // -----------------------------------------------------------------------
+
+    fn start_thumb_workers(&mut self) {
+        let queue = Arc::new(ThumbQueue::default());
+        let (tx, rx) = mpsc::channel::<ThumbDone>();
+        self.thumb_rx = rx;
+        let wake = self.wake.clone();
+        for worker in 0..THUMB_WORKERS {
+            let queue = Arc::clone(&queue);
+            let tx = tx.clone();
+            let wake = wake.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("lilt-thumb-{worker}"))
+                .spawn(move || {
+                    loop {
+                        let job = queue.pop();
+                        let _ = generate_cover_thumb(&job.cover, &job.key, job.side);
+                        let _ = tx.send(ThumbDone {
+                            dedupe_key: job.dedupe_key.clone(),
+                        });
+                        queue.finish(&job.dedupe_key);
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                break;
+            }
+        }
+        self.thumb_queue = Some(queue);
+    }
+
+    fn apply_thumb_plan(&mut self, plan: ThumbPlan) {
+        self.thumb_scheduled = true;
+        let Some(queue) = &self.thumb_queue else {
+            return;
+        };
+        queue.retain(&plan.active);
+        for (key, cover, side, priority) in plan.jobs {
+            queue.enqueue(key, side, cover, priority);
+        }
+    }
+
+    fn plan_indices_cover(&self, indices: &[usize], side: u32, priority: u8, plan: &mut ThumbPlan) {
+        if let Some(&index) = indices
+            .iter()
+            .find(|&&index| self.library[index].cover.is_some())
+        {
+            plan.add_track(&self.library[index], side, priority);
+        }
+    }
+
+    fn refresh_current_local_cover(&mut self) {
+        let Some(index) = self.by_id.get(&self.state.current_id).copied() else {
+            return;
+        };
+        if let Some(path) = display_cover(&self.library[index], THUMB_DETAIL_SIDE) {
+            self.state.has_cover = true;
+            self.state.cover = MediaSource::file(&path);
+            self.set_palette_for_cover(Some(&path));
+        }
+    }
+
+    fn add_current_to_thumb_plan(&self, plan: &mut ThumbPlan) {
+        if let Some(index) = self.by_id.get(&self.state.current_id).copied() {
+            plan.add_track(&self.library[index], THUMB_DETAIL_SIDE, 0);
+        }
+    }
 
     fn set_palette_for_cover(&mut self, cover: Option<&Path>) {
         let accent = cover
@@ -2151,6 +2833,9 @@ impl Backend {
         let Some(track) = self.queue.current().cloned() else {
             return Ok(());
         };
+        if let Some(index) = self.queue.current_index() {
+            self.queue_page = index / QUEUE_PAGE_SIZE;
+        }
         // Replaying the same online track must keep its in-flight cover/lyrics
         // worker valid; switching to any other track cancels it.
         let same_online_track =
@@ -2211,11 +2896,18 @@ impl Backend {
         self.save_persist();
         if let Some(index) = self.by_id.get(&track.id).copied() {
             let item = &self.library[index];
+            if let Some(cover) = display_cover(item, THUMB_DETAIL_SIDE) {
+                self.state.has_cover = true;
+                self.state.cover = MediaSource::file(&cover);
+                cover_path = Some(cover);
+            }
             if let Some(cover) = &item.cover {
-                if cover.is_file() {
-                    self.state.has_cover = true;
-                    self.state.cover = MediaSource::file(cover);
-                    cover_path = Some(cover.clone());
+                if let Some(key) = cover_hash(cover) {
+                    if !thumb_file_exists(&key, THUMB_DETAIL_SIDE) {
+                        if let Some(queue) = &self.thumb_queue {
+                            queue.enqueue(key, THUMB_DETAIL_SIDE, cover.clone(), 0);
+                        }
+                    }
                 }
             }
             self.state.current_meta = item.meta.clone();
@@ -3032,6 +3724,7 @@ impl Backend {
     }
 
     fn scan_plugins(&mut self) {
+        self.state.plugin_note.clear();
         self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
         self.online_play_generation = self.online_play_generation.wrapping_add(1);
         let dir = plugins_dir();
@@ -3266,6 +3959,152 @@ impl Backend {
             .collect();
         self.state.has_plugin_store = !rows.is_empty();
         self.state.plugin_store = rows;
+    }
+
+    fn build_diagnostic_log(&self, current: &str) -> String {
+        let mut roots: Vec<String> = Vec::new();
+        for var in ["USERPROFILE", "HOME"] {
+            if let Some(value) = std::env::var_os(var) {
+                let text = value.to_string_lossy().to_string();
+                if !text.trim().is_empty() {
+                    roots.push(text);
+                }
+            }
+        }
+        let data = data_dir().display().to_string();
+        roots.push(data.clone());
+        roots.push(self.state.folder.clone());
+        roots.push(self.state.plugin_dir.clone());
+        let clean = |value: &str| sanitize_diagnostic_text(value, &roots);
+        let tail_chars = |value: &str, limit: usize| -> String {
+            let count = value.chars().count();
+            if count <= limit {
+                value.to_string()
+            } else {
+                value.chars().skip(count - limit).collect()
+            }
+        };
+        let mut out = String::new();
+        out.push_str("# Sulafat / 天琴 diagnostic log (sensitive values redacted)\n");
+        out.push_str(&format!("exported_at_unix: {}\n", now_secs()));
+        out.push_str(&format!("app_version: {}\n", clean(current)));
+        out.push_str(&format!(
+            "platform: {}\n",
+            clean(&self.state.platform_label)
+        ));
+        out.push_str(&format!("data_dir: {}\n", clean(&data)));
+        out.push_str(&format!(
+            "appearance: {}\n",
+            appearance_key(&self.state.appearance)
+        ));
+        out.push_str(&format!(
+            "online_quality: {}\n",
+            online_quality_key(&self.state.online_quality)
+        ));
+        out.push_str(&format!("backend_revision: {}\n", self.revision));
+        out.push_str(&format!(
+            "library_tracks: {} · albums: {} · artists: {}\n",
+            self.library.len(),
+            self.album_entries().len(),
+            self.artist_entries().len()
+        ));
+        out.push_str(&format!(
+            "queue_items: {} · queue_page: {} · filtered_rows: {} · playlists: {}\n",
+            self.queue.len(),
+            self.queue_page + 1,
+            self.filtered.len(),
+            self.persist.playlists.len()
+        ));
+        out.push_str(&format!(
+            "page: {:?} · library_tab: {:?} · settings_section: {:?}\n",
+            self.state.page, self.state.library_tab, self.state.settings_section
+        ));
+        out.push_str(&format!(
+            "playing: {} · paused: {} · progress: {} · position: {} · duration: {}\n",
+            self.state.playing,
+            !self.state.playing && self.state.has_current,
+            self.state.progress,
+            self.state.position_label,
+            self.state.duration_label
+        ));
+        out.push_str(&format!(
+            "volume: {} · mode: {} · scanning: {} · has_lyrics: {} · lyric_source: {}\n",
+            self.state.volume,
+            self.state.mode_label,
+            self.state.scanning,
+            self.state.has_lyrics,
+            clean(&self.state.lyric_source)
+        ));
+        out.push_str(&format!(
+            "lua_enabled: {} · plugins: {} · plugin_store_busy: {} · consent_pending: {}\n",
+            self.lua_enabled,
+            self.state.plugins.len(),
+            self.state.plugin_store_busy,
+            self.state.plugin_consent_pending
+        ));
+        out.push_str(&format!(
+            "storage_android: {} · storage_allowed: {} · online_logged_in: {}\n",
+            self.state.storage_android, self.state.storage_allowed, self.state.online_logged_in
+        ));
+        if let Some(error) = &self.audio_error {
+            out.push_str(&format!("audio_error: {}\n", clean(error)));
+        }
+        for (label, value) in [
+            ("status", self.state.status.as_str()),
+            ("feedback", self.state.feedback.as_str()),
+            ("online_status", self.state.online_status.as_str()),
+            ("online_provider", self.state.online_provider.as_str()),
+            ("lyric_note", self.state.lyric_note.as_str()),
+            ("update_note", self.state.update_note.as_str()),
+            ("plugin_note", self.state.plugin_note.as_str()),
+            (
+                "plugin_store_status",
+                self.state.plugin_store_status.as_str(),
+            ),
+            ("lua_status", self.state.lua_status.as_str()),
+            ("lua_console_note", self.state.lua_console_note.as_str()),
+        ] {
+            if !value.trim().is_empty() {
+                out.push_str(&format!("{label}: {}\n", clean(value)));
+            }
+        }
+        if !self.state.query.trim().is_empty() {
+            out.push_str("query: <redacted>\n");
+        }
+        if !self.state.online_account.trim().is_empty() {
+            out.push_str("online_account: <redacted>\n");
+        }
+        out.push_str("\n[plugins]\n");
+        if self.state.plugins.is_empty() {
+            out.push_str("(none)\n");
+        }
+        for row in &self.state.plugins {
+            out.push_str(&format!(
+                "- {} v{} ok={} enabled={} network={} network_allowed={} status={}\n",
+                clean(&row.id),
+                clean(&row.version),
+                row.ok,
+                row.enabled,
+                row.network,
+                row.network_allowed,
+                clean(&row.status)
+            ));
+        }
+        out.push_str("\n[lua_console_output]\n");
+        if self.state.lua_console_output.trim().is_empty() {
+            out.push_str("(empty)\n");
+        } else {
+            out.push_str(&clean(&tail_chars(&self.state.lua_console_output, 4_000)));
+            out.push('\n');
+        }
+        out.push_str("\n[plugin_logs_tail]\n");
+        if self.state.lua_console_logs.trim().is_empty() {
+            out.push_str("(empty)\n");
+        } else {
+            out.push_str(&clean(&tail_chars(&self.state.lua_console_logs, 8_000)));
+            out.push('\n');
+        }
+        out
     }
 
     fn drain_plugin_logs(&mut self) {
@@ -3917,6 +4756,226 @@ fn describe_permissions(permissions: &lilt_lua::Permissions) -> String {
     }
 }
 
+/// Album identity: tracks from one album often carry different per-track
+/// artists (compilations, collaborations). Prefer the album-artist tag, then
+/// the embedded cover (content-hash filename), and only fall back to the
+/// track artist when neither exists so two unrelated same-title albums stay
+/// separate.
+/// Only served thumbnails or tiny originals reach the UI: a multi-megapixel
+/// embedded cover is never decoded just to paint a grid cell.
+fn display_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
+    let cover = item.cover.as_ref()?;
+    let thumb = thumb_path_for(cover, side)?;
+    thumb.is_file().then_some(thumb)
+}
+
+struct AlbumCluster {
+    album_artists: HashSet<String>,
+    cover_keys: HashSet<String>,
+    artist_tokens: HashSet<String>,
+    compact_artists: HashSet<String>,
+    indices: Vec<usize>,
+}
+
+fn cluster_matches(
+    cluster: &AlbumCluster,
+    album_artist: &str,
+    cover_key: Option<&str>,
+    tokens: &HashSet<String>,
+    compact: &str,
+) -> bool {
+    if !album_artist.is_empty() && cluster.album_artists.contains(album_artist) {
+        return true;
+    }
+    if let Some(cover) = cover_key {
+        if cluster.cover_keys.contains(cover) {
+            return true;
+        }
+    }
+    if !tokens.is_disjoint(&cluster.artist_tokens) {
+        return true;
+    }
+    !compact.is_empty()
+        && cluster
+            .compact_artists
+            .iter()
+            .any(|existing| artists_similar_compact(existing, compact))
+}
+
+fn artist_compact(text: &str) -> String {
+    lilt_domain::normalize(text)
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    ',' | '，'
+                        | '、'
+                        | '/'
+                        | '&'
+                        | ';'
+                        | '；'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '·'
+                        | '×'
+                        | '.'
+                        | '\''
+                        | '’'
+                        | '-'
+                        | '_'
+                )
+        })
+        .collect()
+}
+
+fn artists_similar_compact(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let (shorter, longer) = if left.chars().count() <= right.chars().count() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    shorter.chars().count() >= 4 && longer.contains(shorter)
+}
+
+/// Similarity clustering for single releases and the generic unknown-album
+/// bucket: merge when album-artist, cover hash, artist name tokens or compact
+/// artist names overlap; multi-matches merge all touched clusters.
+fn cluster_same_title(library: &[IndexedTrack], indices: &[usize]) -> Vec<Vec<usize>> {
+    let mut clusters: Vec<AlbumCluster> = Vec::new();
+    for &index in indices {
+        let item = &library[index];
+        let album_artist = lilt_domain::normalize(&item.album_artist);
+        let cover_key = item
+            .cover
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_ascii_lowercase());
+        let tokens = artist_tokens(item.track.display_artist());
+        let compact = artist_compact(item.track.display_artist());
+        let mut matches: Vec<usize> = clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, cluster)| {
+                cluster_matches(
+                    cluster,
+                    &album_artist,
+                    cover_key.as_deref(),
+                    &tokens,
+                    &compact,
+                )
+            })
+            .map(|(position, _)| position)
+            .collect();
+        if matches.is_empty() {
+            let mut cluster = AlbumCluster {
+                album_artists: HashSet::new(),
+                cover_keys: HashSet::new(),
+                artist_tokens: HashSet::new(),
+                compact_artists: HashSet::new(),
+                indices: Vec::new(),
+            };
+            cluster
+                .album_artists
+                .extend((!album_artist.is_empty()).then(|| album_artist.clone()));
+            cluster.cover_keys.extend(cover_key);
+            cluster.artist_tokens.extend(tokens);
+            cluster
+                .compact_artists
+                .extend((!compact.is_empty()).then(|| compact));
+            cluster.indices.push(index);
+            clusters.push(cluster);
+            continue;
+        }
+        let target = matches[0];
+        for &other in matches.iter().skip(1).rev() {
+            let merged = clusters.remove(other);
+            let cluster = &mut clusters[target];
+            cluster.album_artists.extend(merged.album_artists);
+            cluster.cover_keys.extend(merged.cover_keys);
+            cluster.artist_tokens.extend(merged.artist_tokens);
+            cluster.compact_artists.extend(merged.compact_artists);
+            cluster.indices.extend(merged.indices);
+        }
+        let cluster = &mut clusters[target];
+        cluster
+            .album_artists
+            .extend((!album_artist.is_empty()).then(|| album_artist.clone()));
+        cluster.cover_keys.extend(cover_key);
+        cluster.artist_tokens.extend(tokens);
+        cluster
+            .compact_artists
+            .extend((!compact.is_empty()).then(|| compact));
+        cluster.indices.push(index);
+    }
+    clusters
+        .into_iter()
+        .map(|cluster| cluster.indices)
+        .collect()
+}
+
+fn artist_tokens(text: &str) -> HashSet<String> {
+    let normalized = lilt_domain::normalize(text);
+    let mut out = HashSet::new();
+    for raw in normalized.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | '，' | '、' | '/' | '&' | ';' | '；' | '(' | ')' | '（' | '）' | '·' | '×'
+            )
+    }) {
+        let token = raw.trim_matches(|ch: char| matches!(ch, '.' | '-' | '_' | '\''));
+        if token.chars().count() < 2 {
+            continue;
+        }
+        if matches!(
+            token,
+            "artist"
+                | "artists"
+                | "various"
+                | "various artists"
+                | "unknown"
+                | "unknown artist"
+                | "群星"
+                | "未知艺术家"
+                | "feat"
+                | "ft"
+                | "and"
+                | "the"
+        ) {
+            continue;
+        }
+        out.insert(token.to_string());
+    }
+    out
+}
+
+fn album_group_artist(indices: &[usize], library: &[IndexedTrack]) -> String {
+    if let Some(album_artist) = indices.iter().find_map(|&i| {
+        let value = library[i].album_artist.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }) {
+        return album_artist;
+    }
+    let mut artists: Vec<&str> = indices
+        .iter()
+        .map(|&i| library[i].track.display_artist())
+        .collect();
+    artists.sort_unstable();
+    artists.dedup();
+    if artists.len() == 1 {
+        artists[0].to_string()
+    } else {
+        "群星".into()
+    }
+}
+
 fn album_key(title: &str, artist: &str) -> String {
     format!("{title}\u{1f}{artist}")
 }
@@ -4124,6 +5183,17 @@ impl lilt::Engine for Backend {
         while let Ok(result) = self.online_task_rx.try_recv() {
             self.handle_online_task(result);
         }
+        let mut thumbs_ready = false;
+        while let Ok(done) = self.thumb_rx.try_recv() {
+            if let Some(queue) = &self.thumb_queue {
+                queue.finish(&done.dedupe_key);
+            }
+            thumbs_ready = true;
+        }
+        if thumbs_ready {
+            self.refresh_current_local_cover();
+            self.rebuild_view();
+        }
         if self.state.has_current {
             let position = self.publish_progress();
             self.sync_lyrics(position);
@@ -4269,6 +5339,24 @@ impl lilt::Commands for Backend {
         }
     }
 
+    fn export_error_log(&mut self, current: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let dir = data_dir().join("logs");
+        if let Err(error) = fs::create_dir_all(&dir) {
+            self.state.log_export_note = format!("导出错误日志失败：无法创建日志目录（{error}）");
+            return Err(CommandError::new("log_export_failed", error.to_string()));
+        }
+        let stamp = now_secs();
+        let path = dir.join(format!("sulafat-diagnostic-{stamp}.log"));
+        let content = self.build_diagnostic_log(&current);
+        if let Err(error) = fs::write(&path, content) {
+            self.state.log_export_note = format!("导出错误日志失败：{error}");
+            return Err(CommandError::new("log_export_failed", error.to_string()));
+        }
+        self.state.log_export_note = format!("已导出错误日志（已脱敏）：{}", path.display());
+        Ok(())
+    }
+
     fn search(&mut self, query: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.query = query;
@@ -4306,10 +5394,10 @@ impl lilt::Commands for Backend {
 
     fn next_page(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let pages = self.filtered.len().div_ceil(PAGE_SIZE).max(1);
+        let pages = self.current_page_count();
         if self.page + 1 < pages {
             self.page += 1;
-            self.refresh_rows_from_filtered();
+            self.show_current_page();
         }
         Ok(())
     }
@@ -4318,7 +5406,7 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         if self.page > 0 {
             self.page -= 1;
-            self.refresh_rows_from_filtered();
+            self.show_current_page();
         }
         Ok(())
     }
@@ -4710,11 +5798,21 @@ impl lilt::Commands for Backend {
         let mut tagged: Vec<(usize, Track)> =
             self.queue.items().iter().cloned().enumerate().collect();
         match key {
-            SortKey::Title => tagged.sort_by_key(|(_, track)| {
-                search_fields(&track.title, &track.artist, &track.album).title_sort
+            SortKey::Title => tagged.sort_by(|(_, a), (_, b)| {
+                let fa = search_fields(&a.title, &a.artist, &a.album);
+                let fb = search_fields(&b.title, &b.artist, &b.album);
+                sort_rank(&a.title)
+                    .cmp(&sort_rank(&b.title))
+                    .then_with(|| fa.title_sort.cmp(&fb.title_sort))
+                    .then_with(|| fa.artist_sort.cmp(&fb.artist_sort))
             }),
-            SortKey::Artist => tagged.sort_by_key(|(_, track)| {
-                search_fields(&track.title, &track.artist, &track.album).artist_sort
+            SortKey::Artist => tagged.sort_by(|(_, a), (_, b)| {
+                let fa = search_fields(&a.title, &a.artist, &a.album);
+                let fb = search_fields(&b.title, &b.artist, &b.album);
+                sort_rank(a.display_artist())
+                    .cmp(&sort_rank(b.display_artist()))
+                    .then_with(|| fa.artist_sort.cmp(&fb.artist_sort))
+                    .then_with(|| fa.title_sort.cmp(&fb.title_sort))
             }),
             SortKey::Added => {
                 tagged.sort_by(|(_, a), (_, b)| self.added_at(&b.id).cmp(&self.added_at(&a.id)))
@@ -4728,6 +5826,7 @@ impl lilt::Commands for Backend {
             .unwrap_or(0);
         let items: Vec<Track> = tagged.into_iter().map(|(_, track)| track).collect();
         self.queue.replace(items, start);
+        self.queue_page = start / QUEUE_PAGE_SIZE;
         self.refresh_queue_rows();
         Ok(())
     }
@@ -4847,6 +5946,33 @@ impl lilt::Commands for Backend {
             self.queue.stop();
         }
         self.refresh_queue_rows();
+        Ok(())
+    }
+
+    fn reorder_queue_page(&mut self, from: i64, to: i64) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let offset = (self.queue_page * QUEUE_PAGE_SIZE) as i64;
+        let from = from + offset;
+        let to = to + offset;
+        <Backend as lilt::Commands>::reorder_queue(self, from, to)
+    }
+
+    fn queue_previous_page(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if self.queue_page > 0 {
+            self.queue_page -= 1;
+            self.refresh_queue_rows();
+        }
+        Ok(())
+    }
+
+    fn queue_next_page(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let pages = self.queue.len().div_ceil(QUEUE_PAGE_SIZE).max(1);
+        if self.queue_page + 1 < pages {
+            self.queue_page += 1;
+            self.refresh_queue_rows();
+        }
         Ok(())
     }
 
@@ -5035,6 +6161,75 @@ impl lilt::Commands for Backend {
         if self.lua_enabled {
             self.scan_plugins();
         }
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn uninstall_plugin(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err(CommandError::new("plugin_id_missing", "缺少插件 ID"));
+        }
+        if id.contains(['/', '\\']) || id == "." || id == ".." || id.contains("..") {
+            return Err(CommandError::new("plugin_id_invalid", "插件 ID 不合法"));
+        }
+        if self.store_pending {
+            self.state.plugin_note = "插件商店任务正在进行中，请稍候再卸载。".into();
+            return Err(CommandError::new(
+                "plugin_busy",
+                "插件商店任务正在进行中，请稍候再卸载",
+            ));
+        }
+        let root = plugins_dir();
+        let folders = plugin_folders_for(&root, &id);
+        if folders.is_empty() {
+            self.state.plugin_note = format!("未找到插件 {id}，可能已经卸载。");
+            return Err(CommandError::new("plugin_missing", "未找到这个插件"));
+        }
+        let name = self
+            .state
+            .plugins
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.name.clone())
+            .unwrap_or_else(|| id.clone());
+        self.plugin_runtimes.clear();
+        self.plugin_provider_info.clear();
+        for folder in &folders {
+            if let Err(error) = fs::remove_dir_all(folder) {
+                let message = format!("无法删除插件文件 {}：{error}", folder.display());
+                if self.lua_enabled {
+                    self.scan_plugins();
+                }
+                self.state.plugin_note = format!("卸载 {name} 失败：{message}");
+                return Err(CommandError::new("plugin_uninstall_failed", message));
+            }
+        }
+        if safe_plugin_data_component(&id) {
+            let data = data_dir().join("plugin_data").join(&id);
+            if data.is_dir() {
+                let _ = fs::remove_dir_all(&data);
+            }
+        }
+        let mut changed = false;
+        let before = self.persist.disabled_plugins.len();
+        self.persist.disabled_plugins.retain(|item| item != &id);
+        if self.persist.disabled_plugins.len() != before {
+            changed = true;
+        }
+        if self.persist.plugin_network_grants.remove(&id).is_some() {
+            changed = true;
+        }
+        if changed {
+            self.save_persist();
+        }
+        self.online_play_generation = self.online_play_generation.wrapping_add(1);
+        if self.lua_enabled {
+            self.scan_plugins();
+        }
+        self.refresh_store_rows();
+        self.state.plugin_note = format!("已卸载插件 {name}（{id}），并清除其插件数据。");
         self.rebuild_view();
         Ok(())
     }
@@ -5330,7 +6525,7 @@ impl lilt::Commands for Backend {
 // ---------------------------------------------------------------------------
 
 fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
-    let mut tracks = Vec::new();
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -5350,9 +6545,42 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
         if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
             continue;
         }
-        tracks.push(scan_one(path, &ext));
+        files.push((path.to_path_buf(), ext));
     }
-    Ok(tracks)
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(4)
+        .clamp(1, 4)
+        .min(files.len().max(1));
+    if workers <= 1 {
+        return Ok(files
+            .iter()
+            .map(|(path, ext)| scan_one(path, ext))
+            .collect());
+    }
+    let chunk_size = files.len().div_ceil(workers);
+    let mut parts: Vec<Vec<(usize, ScannedTrack)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (chunk_index, chunk) in files.chunks(chunk_size).enumerate() {
+            let base = chunk_index * chunk_size;
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (path, ext))| (base + offset, scan_one(path, ext)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                parts.push(part);
+            }
+        }
+    });
+    let mut indexed: Vec<(usize, ScannedTrack)> = parts.into_iter().flatten().collect();
+    indexed.sort_by_key(|(index, _)| *index);
+    Ok(indexed.into_iter().map(|(_, track)| track).collect())
 }
 
 fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
@@ -5383,6 +6611,7 @@ fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
         meta: ext.to_ascii_uppercase(),
         track_no: 0,
         year: None,
+        album_artist: String::new(),
     };
     let Ok(tagged) = Probe::open(path).and_then(|probe| probe.read().map_err(Into::into)) else {
         return scanned;
@@ -5416,6 +6645,12 @@ fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
     if let Some(album) = tag.album() {
         scanned.track.album = album.into_owned();
     }
+    if let Some(album_artist) = tag.get_string(&lofty::tag::ItemKey::AlbumArtist) {
+        let album_artist = album_artist.trim();
+        if !album_artist.is_empty() {
+            scanned.album_artist = album_artist.to_string();
+        }
+    }
     scanned.track_no = tag.track().unwrap_or(0);
     scanned.year = tag.year();
 
@@ -5446,6 +6681,31 @@ fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
     scanned
 }
 
+static NEXT_TMP_FILE: AtomicU64 = AtomicU64::new(0);
+
+fn write_file_atomic(path: &Path, data: &[u8]) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!(
+        "{}.tmp-{}-{nonce}",
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("tmp"),
+        std::process::id()
+    ));
+    if fs::write(&temp, data).is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    if fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return path.is_file();
+    }
+    true
+}
+
 fn cache_cover(data: &[u8]) -> Option<PathBuf> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     data.hash(&mut hasher);
@@ -5466,10 +6726,124 @@ fn cache_cover(data: &[u8]) -> Option<PathBuf> {
         return None;
     }
     let path = dir.join(format!("{hash}.{ext}"));
-    if !path.is_file() && fs::write(&path, data).is_err() {
+    if !write_file_atomic(&path, data) {
         return None;
     }
     Some(path)
+}
+
+fn cover_hash(cover: &Path) -> Option<String> {
+    cover
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+}
+
+fn thumb_path_for(cover: &Path, side: u32) -> Option<PathBuf> {
+    let key = cover_hash(cover)?;
+    Some(
+        data_dir()
+            .join("covers")
+            .join("thumbs")
+            .join(side.to_string())
+            .join(format!("{key}.png")),
+    )
+}
+
+fn thumb_file_exists(key: &str, side: u32) -> bool {
+    data_dir()
+        .join("covers")
+        .join("thumbs")
+        .join(side.to_string())
+        .join(format!("{key}.png"))
+        .is_file()
+}
+
+fn encode_png_rgb(width: usize, height: usize, pixels: &[u8]) -> Option<Vec<u8>> {
+    let mut encoded: Vec<u8> = Vec::new();
+    let mut encoder = png::Encoder::new(&mut encoded, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(pixels).ok()?;
+    writer.finish().ok()?;
+    Some(encoded)
+}
+
+/// Background worker entry: decode one original cover and persist one tier
+/// (`384` for grid cards, `768` for detail/now-playing) as a PNG file.
+fn generate_cover_thumb(cover_path: &Path, key: &str, side: u32) -> bool {
+    let path = data_dir()
+        .join("covers")
+        .join("thumbs")
+        .join(side.to_string())
+        .join(format!("{key}.png"));
+    if path.is_file() {
+        return true;
+    }
+    let Ok(data) = fs::read(cover_path) else {
+        return false;
+    };
+    let is_png = data.starts_with(&[0x89, b'P', b'N', b'G']);
+    let is_jpeg = data.starts_with(&[0xFF, 0xD8]);
+    if !is_png && !is_jpeg {
+        return false;
+    }
+    let decoded = if is_png {
+        decode_png(&data)
+    } else {
+        decode_jpeg(&data)
+    };
+    let Some((pixels, width, height)) = decoded else {
+        return false;
+    };
+    if width == 0 || height == 0 || pixels.len() < width * height * 3 {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let (out_w, out_h, resized) = resize_rgb(&pixels, width, height, side as usize);
+    let Some(encoded) = encode_png_rgb(out_w, out_h, &resized) else {
+        return false;
+    };
+    write_file_atomic(&path, &encoded)
+}
+
+fn resize_rgb(src: &[u8], sw: usize, sh: usize, max_side: usize) -> (usize, usize, Vec<u8>) {
+    let longest = sw.max(sh);
+    if longest <= max_side || longest == 0 {
+        return (sw, sh, src.to_vec());
+    }
+    let scale = max_side as f64 / longest as f64;
+    let tw = ((sw as f64 * scale).round() as usize).max(1);
+    let th = ((sh as f64 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; tw * th * 3];
+    for y in 0..th {
+        let sy = ((y as f64 + 0.5) * sh as f64 / th as f64 - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f64;
+        for x in 0..tw {
+            let sx = ((x as f64 + 0.5) * sw as f64 / tw as f64 - 0.5).clamp(0.0, (sw - 1) as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f64;
+            let dst = (y * tw + x) * 3;
+            for c in 0..3 {
+                let top = src[(y0 * sw + x0) * 3 + c] as f64 * (1.0 - fx)
+                    + src[(y0 * sw + x1) * 3 + c] as f64 * fx;
+                let bottom = src[(y1 * sw + x0) * 3 + c] as f64 * (1.0 - fx)
+                    + src[(y1 * sw + x1) * 3 + c] as f64 * fx;
+                out[dst + c] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (tw, th, out)
 }
 
 fn read_sidecar_lrc(audio: &Path) -> Option<Vec<LyricEntry>> {
@@ -6264,6 +7638,7 @@ mod tests {
             meta: String::new(),
             track_no: 1,
             year: None,
+            album_artist: String::new(),
         }
     }
 
@@ -6347,15 +7722,15 @@ mod tests {
     }
 
     #[test]
-    fn albums_with_the_same_title_but_different_artists_stay_separate() {
+    fn single_releases_with_same_title_and_unrelated_artists_stay_separate() {
         let mut backend = Backend::default();
         backend.initialized = true;
-        let mut first = test_track("1", "One");
+        let mut first = test_track("1", "Alone");
         first.artist = "Artist A".into();
-        first.album = "Same".into();
-        let mut second = test_track("2", "Two");
+        first.album = "Alone".into();
+        let mut second = test_track("2", "Alone");
         second.artist = "Artist B".into();
-        second.album = "Same".into();
+        second.album = "Alone".into();
         backend.library = vec![test_indexed(first), test_indexed(second)];
         backend.by_id = backend
             .library
@@ -6367,19 +7742,45 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(
             backend
-                .resolve_album(&album_key("Same", "Artist A"))
+                .resolve_album(&album_key("Alone", "Artist A"))
                 .unwrap()
                 .1,
             vec![0]
         );
         assert_eq!(
             backend
-                .resolve_album(&album_key("Same", "Artist B"))
+                .resolve_album(&album_key("Alone", "Artist B"))
                 .unwrap()
                 .1,
             vec![1]
         );
-        assert!(backend.resolve_album("Same").is_err());
+        assert!(backend.resolve_album("Alone").is_err());
+    }
+
+    #[test]
+    fn multi_track_album_with_same_title_merges_disjoint_artists_and_covers() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut first = test_track("1", "Opening");
+        first.artist = "Composer A".into();
+        first.album = "Game OST".into();
+        let mut second = test_track("2", "Battle Theme");
+        second.artist = "Singer B".into();
+        second.album = "Game OST".into();
+        let mut third = test_track("3", "Ending");
+        third.artist = "Band C".into();
+        third.album = "Game OST".into();
+        let mut first = test_indexed(first);
+        let mut second = test_indexed(second);
+        let mut third = test_indexed(third);
+        first.cover = Some(PathBuf::from("covers/one.jpg"));
+        second.cover = Some(PathBuf::from("covers/two.jpg"));
+        third.cover = Some(PathBuf::from("covers/three.jpg"));
+        backend.library = vec![first, second, third];
+        let entries = backend.album_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].2.title, "Game OST");
+        assert_eq!(entries[0].2.count, "3 首");
     }
 
     #[test]
@@ -6400,6 +7801,172 @@ mod tests {
             .unwrap_err();
         assert!(error.message.contains("在线歌曲"));
         assert!(backend.persist.playlists[0].tracks.is_empty());
+    }
+
+    #[test]
+    fn default_library_sort_is_az_with_numbers_and_unknown_last() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        assert!(matches!(backend.state.sort_key, SortKey::Title));
+        let mut tracks = vec![
+            test_track("num", "3AM"),
+            test_track("unknown", "未知曲目"),
+            test_track("z", "Zebra"),
+            test_track("a", "Apple"),
+        ];
+        tracks[0].artist = "1 Artist".into();
+        tracks[1].artist = "未知艺术家".into();
+        tracks[2].artist = "Zeta".into();
+        tracks[3].artist = "Alpha".into();
+        backend.library = tracks.into_iter().map(test_indexed).collect();
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        let mut by_title: Vec<usize> = (0..backend.library.len()).collect();
+        backend.sort_indices(&mut by_title, SortKey::Title);
+        let titles: Vec<&str> = by_title
+            .iter()
+            .map(|&i| backend.library[i].track.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Apple", "Zebra", "3AM", "未知曲目"]);
+        let mut by_artist: Vec<usize> = (0..backend.library.len()).collect();
+        backend.sort_indices(&mut by_artist, SortKey::Artist);
+        let artists: Vec<&str> = by_artist
+            .iter()
+            .map(|&i| backend.library[i].track.display_artist())
+            .collect();
+        assert_eq!(artists, vec!["Alpha", "Zeta", "1 Artist", "未知艺术家"]);
+        let albums = backend.album_entries();
+        assert_eq!(albums.last().unwrap().2.title, "Album");
+    }
+
+    #[test]
+    fn queue_pages_render_fifty_rows_and_reorder_within_the_page() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let items: Vec<Track> = (0..120)
+            .map(|i| test_track(&format!("t{i}"), &format!("T{i:03}")))
+            .collect();
+        backend.queue.replace(items, 55);
+        backend.refresh_queue_rows();
+        assert_eq!(backend.state.queue_rows.len(), 50);
+        assert_eq!(backend.state.queue_rows[0].position, 0);
+        assert_eq!(backend.state.queue_rows[0].index_label, "01");
+        assert_eq!(backend.state.queue_page_label, "第 1 / 3 页");
+        assert!(!backend.state.queue_has_prev && backend.state.queue_has_next);
+        <Backend as lilt::Commands>::queue_next_page(&mut backend).unwrap();
+        assert_eq!(backend.state.queue_rows.len(), 50);
+        assert_eq!(backend.state.queue_rows[0].position, 50);
+        assert_eq!(backend.state.queue_rows[0].index_label, "51");
+        assert_eq!(backend.state.queue_page_label, "第 2 / 3 页");
+        assert!(backend.state.queue_has_prev && backend.state.queue_has_next);
+        <Backend as lilt::Commands>::reorder_queue_page(&mut backend, 0, 1).unwrap();
+        assert_eq!(backend.queue.items()[50].id, "t51");
+        assert_eq!(backend.queue.items()[51].id, "t50");
+        assert_eq!(
+            backend.queue.current().unwrap().id,
+            "t55",
+            "the playing item keeps playing after a page reorder"
+        );
+        <Backend as lilt::Commands>::queue_next_page(&mut backend).unwrap();
+        assert_eq!(backend.state.queue_rows.len(), 20);
+        assert_eq!(backend.state.queue_page_label, "第 3 / 3 页");
+        assert!(!backend.state.queue_has_next);
+        <Backend as lilt::Commands>::queue_next_page(&mut backend).unwrap();
+        assert_eq!(backend.state.queue_page_label, "第 3 / 3 页");
+    }
+
+    #[test]
+    fn same_album_with_per_track_artists_and_shared_cover_merges() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut first = test_track("1", "One");
+        first.artist = "Artist A".into();
+        first.album = "Compilation".into();
+        let mut second = test_track("2", "Two");
+        second.artist = "Artist B".into();
+        second.album = "Compilation".into();
+        let mut first = test_indexed(first);
+        let mut second = test_indexed(second);
+        first.cover = Some(PathBuf::from("covers/shared.jpg"));
+        second.cover = Some(PathBuf::from("covers/shared.jpg"));
+        backend.library = vec![first, second];
+        let entries = backend.album_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].2.title, "Compilation");
+        assert_eq!(entries[0].2.artist, "群星");
+        assert_eq!(entries[0].2.count, "2 首");
+    }
+
+    #[test]
+    fn collaborative_album_with_different_covers_and_shared_artist_token_merges() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut first = test_track("1", "One");
+        first.artist = "雨良 Amala,雨衣".into();
+        first.album = "愛 Love U".into();
+        let mut second = test_track("2", "Two");
+        second.artist = "雨良 雨衣".into();
+        second.album = "愛 Love U".into();
+        let mut first = test_indexed(first);
+        let mut second = test_indexed(second);
+        first.cover = Some(PathBuf::from("covers/a.jpg"));
+        second.cover = Some(PathBuf::from("covers/b.jpg"));
+        backend.library = vec![first, second];
+        let entries = backend.album_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].2.artist, "群星");
+        assert_eq!(entries[0].2.count, "2 首");
+    }
+
+    #[test]
+    fn diagnostic_sanitizer_redacts_paths_urls_and_secrets() {
+        let input = "path C:\\Users\\alice\\Music\\a.flac url https://example.com/x?token=abc cookie: MUSIC_U=secret; __csrf=xyz token=abc Authorization: Bearer xyz /home/bob/song";
+        let roots = vec!["C:\\Users\\alice".to_string()];
+        let output = sanitize_diagnostic_text(input, &roots);
+        for leaked in ["alice", "bob", "secret", "abc", "xyz", "example.com"] {
+            assert!(!output.contains(leaked), "{leaked} leaked in {output}");
+        }
+        assert!(output.contains("<REDACTED_PATH>"));
+        assert!(output.contains("<REDACTED_URL>"));
+    }
+
+    #[test]
+    fn plugin_folder_lookup_matches_manifest_or_folder_and_skips_hidden() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-plugins-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let good = dir.join("folder.name");
+        let backup = dir.join(".backup-x");
+        let other = dir.join("other");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            good.join("manifest.json"),
+            r#"{"id":"sample.plugin","name":"Sample"}"#,
+        )
+        .unwrap();
+        fs::write(
+            backup.join("manifest.json"),
+            r#"{"id":"sample.plugin","name":"Sample"}"#,
+        )
+        .unwrap();
+        fs::write(other.join("manifest.json"), r#"{"id":"other.plugin"}"#).unwrap();
+        assert_eq!(
+            plugin_folders_for(&dir, "sample.plugin"),
+            vec![good.clone()]
+        );
+        assert_eq!(plugin_folders_for(&dir, "folder.name"), vec![good]);
+        assert!(plugin_folders_for(&dir, "missing").is_empty());
+        assert!(safe_plugin_data_component("sample.plugin"));
+        assert!(!safe_plugin_data_component("../escape"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

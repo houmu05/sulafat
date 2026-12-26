@@ -226,6 +226,8 @@ pub struct LiltDraft {
     pub playlist_target: String,
     /// Playlist id waiting for delete confirmation.
     pub delete_playlist_id: String,
+    /// Plugin id waiting for uninstall confirmation.
+    pub plugin_uninstall_id: String,
     /// Zero-based drag indices written by the queue and playlist reorder lists.
     pub queue_from: i64,
     pub queue_to: i64,
@@ -817,8 +819,13 @@ pub fn queue_sheet(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
                                     } => app.play_queue_at(row.position)
                                     IconButton(id: queue_remove, icon: "minus", label: tr! { "zh-Hans" => "从队列移除", "en" => "Remove from queue" }, prominence: plain) => app.remove_queue_at(row.position)
                                 }
-                            } => app.reorder_queue(draft.queue_from, draft.queue_to)
+                            } => app.reorder_queue_page(draft.queue_from, draft.queue_to)
                         }
+                    }
+                    Row(gap: 8, align: center) {
+                        Button(id: queue_prev_page, label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }, icon: "chevron.left", enabled: app.queue_has_prev) => app.queue_previous_page()
+                        Text(content: app.queue_page_label, style: caption, emphasis: secondary)
+                        Button(id: queue_next_page, label: tr! { "zh-Hans" => "下一页", "en" => "Next" }, icon: "chevron.right", enabled: app.queue_has_next) => app.queue_next_page()
                     }
                 } else {
                     Column(gap: 6, padding_y: 18) {
@@ -1247,9 +1254,16 @@ pub fn library_page(app: lilt::Client) -> impl View {
             }
             if app.library_tab == LibraryTab::Albums {
                 if app.has_albums {
-                    Grid(min_width: 190, gap: 16) {
-                        ForEach(items: app.albums, key: id) |album| {
-                            album_card(app: app, album: album)
+                    Column(gap: 12) {
+                        Grid(min_width: 190, gap: 16) {
+                            ForEach(items: app.albums, key: id) |album| {
+                                album_card(app: app, album: album)
+                            }
+                        }
+                        Row(gap: 10, align: center) {
+                            Button(id: lib_albums_prev, label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }, icon: "chevron.left", enabled: app.has_prev) => app.previous_page()
+                            Text(content: app.page_label, style: caption, emphasis: secondary)
+                            Button(id: lib_albums_next, label: tr! { "zh-Hans" => "下一页", "en" => "Next" }, icon: "chevron.right", enabled: app.has_next) => app.next_page()
                         }
                     }
                 } else {
@@ -1263,9 +1277,16 @@ pub fn library_page(app: lilt::Client) -> impl View {
             }
             if app.library_tab == LibraryTab::Artists {
                 if app.has_artists {
-                    Grid(min_width: 260, gap: 12) {
-                        ForEach(items: app.artists, key: id) |artist| {
-                            artist_card(app: app, artist: artist)
+                    Column(gap: 12) {
+                        Grid(min_width: 260, gap: 12) {
+                            ForEach(items: app.artists, key: id) |artist| {
+                                artist_card(app: app, artist: artist)
+                            }
+                        }
+                        Row(gap: 10, align: center) {
+                            Button(id: lib_artists_prev, label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }, icon: "chevron.left", enabled: app.has_prev) => app.previous_page()
+                            Text(content: app.page_label, style: caption, emphasis: secondary)
+                            Button(id: lib_artists_next, label: tr! { "zh-Hans" => "下一页", "en" => "Next" }, icon: "chevron.right", enabled: app.has_next) => app.next_page()
                         }
                     }
                 } else {
@@ -2173,30 +2194,6 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
             }
             if app.settings_section == SettingsSection::Overview {
                 Text(content: tr! { "zh-Hans" => "把播放器调成你的样子：外观、声音、来源与曲库。", "en" => "Tune the player to your taste: appearance, sound, sources and library." }, style: body, emphasis: secondary)
-                Stack(variant: hero) {
-                    Row(gap: 18, padding: 20, align: center) {
-                        if app.has_cover {
-                            Image(source: app.cover, label: app.current_album, width: 72, height: 72, fit: cover, corner: 16)
-                        } else {
-                            Stack(variant: swatch, width: 72, height: 72) {
-                                Row(gap: 0, align: center) { Spacer }
-                            }
-                        }
-                        Column(gap: 4) {
-                            Text(content: tr! { "zh-Hans" => "专辑色调", "en" => "ALBUM PALETTE" }, style: caption, color: accent, bold: true)
-                            Text(content: tr! { "zh-Hans" => "此刻的色调", "en" => "The colour right now" }, style: headline, bold: true)
-                            if app.has_current {
-                                Text(content: tr! { "zh-Hans" => "封面变色，整座播放器跟着换装。当前：{album}", "en" => "The cover changes colour and the whole player follows. Now playing: {album}"; album: app.current_album }, style: body, emphasis: secondary, lines: 1)
-                            } else {
-                                Text(content: tr! { "zh-Hans" => "点一首带封面的歌，按钮、进度条与高亮会一起换色。", "en" => "Play a track with album art and the buttons, progress and highlights will follow its colour." }, style: body, emphasis: secondary, lines: 1)
-                            }
-                        }
-                        Spacer
-                        if !window.compact {
-                            Button(id: settings_quick_appearance, label: tr! { "zh-Hans" => "调整外观", "en" => "Adjust appearance" }, icon: "paintpalette") => app.set_settings_section(SettingsSection::Appearance)
-                        }
-                    }
-                }
                 Text(content: tr! { "zh-Hans" => "浏览设置", "en" => "Browse settings" }, style: caption, emphasis: secondary)
                 Grid(min_width: 280, gap: 14) {
                     Button(id: settings_appearance_btn, label: tr! { "zh-Hans" => "外观", "en" => "Appearance" }, variant: settingscard, width: fill) {
@@ -2296,6 +2293,27 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                     Column(gap: 4) {
                         Text(content: tr! { "zh-Hans" => "外观与主题", "en" => "Appearance and theme" }, style: title, bold: true)
                         Text(content: tr! { "zh-Hans" => "默认跟随系统；也可以为 Sulafat 单独固定浅色或深色。", "en" => "Follow the system by default, or pin Sulafat to light or dark on its own." }, style: body, emphasis: secondary)
+                    }
+                    Stack(variant: hero) {
+                        Row(gap: 18, padding: 20, align: center) {
+                            if app.has_cover {
+                                Image(source: app.cover, label: app.current_album, width: 72, height: 72, fit: cover, corner: 16)
+                            } else {
+                                Stack(variant: swatch, width: 72, height: 72) {
+                                    Row(gap: 0, align: center) { Spacer }
+                                }
+                            }
+                            Column(gap: 4) {
+                                Text(content: tr! { "zh-Hans" => "专辑色调", "en" => "ALBUM PALETTE" }, style: caption, color: accent, bold: true)
+                                Text(content: tr! { "zh-Hans" => "此刻的色调", "en" => "The colour right now" }, style: headline, bold: true)
+                                if app.has_current {
+                                    Text(content: tr! { "zh-Hans" => "封面变色，整座播放器跟着换装。当前：{album}", "en" => "The cover changes colour and the whole player follows. Now playing: {album}"; album: app.current_album }, style: body, emphasis: secondary, lines: 1)
+                                } else {
+                                    Text(content: tr! { "zh-Hans" => "点一首带封面的歌，按钮、进度条与高亮会一起换色。", "en" => "Play a track with album art and the buttons, progress and highlights will follow its colour." }, style: body, emphasis: secondary, lines: 1)
+                                }
+                            }
+                            Spacer
+                        }
                     }
                     Text(content: tr! { "zh-Hans" => "显示", "en" => "Display" }, style: caption, emphasis: secondary)
                     Stack(variant: panel) {
@@ -2465,6 +2483,9 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Column(gap: 2) {
                                     Text(content: tr! { "zh-Hans" => "插件管理", "en" => "Plugin manager" }, style: title, bold: true)
                                     Text(content: app.plugin_count, style: body, emphasis: secondary)
+                                    if app.plugin_note != "" {
+                                        Text(content: app.plugin_note, style: caption, color: accent, lines: 2)
+                                    }
                                 }
                                 Spacer
                                 Text(content: tr! { "zh-Hans" => "插件总开关", "en" => "Plugin master switch" }, style: caption, emphasis: secondary)
@@ -2476,6 +2497,9 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Column(gap: 2) {
                                     Text(content: tr! { "zh-Hans" => "插件管理", "en" => "Plugin manager" }, style: title, bold: true)
                                     Text(content: app.plugin_count, style: body, emphasis: secondary)
+                                    if app.plugin_note != "" {
+                                        Text(content: app.plugin_note, style: caption, color: accent, lines: 2)
+                                    }
                                 }
                                 Row(gap: 8, align: center) {
                                     Text(content: tr! { "zh-Hans" => "插件总开关", "en" => "Plugin master switch" }, style: caption, emphasis: secondary)
@@ -2527,38 +2551,50 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                     if app.has_plugins {
                         Column(gap: 10) {
                             ForEach(items: app.plugins, key: id) |plugin| {
-                                Stack(variant: note) {
-                                    Row(gap: 14, padding: 16, align: center) {
-                                        Stack(variant: icon_tile, width: 40, height: 40) {
-                                            Column(width: 40, height: 40, align: center, padding_y: 9) {
-                                                Label(title: plugin.name, icon: "puzzlepiece.extension", display: icon, color: on_accent)
-                                            }
-                                        }
-                                        Column(gap: 2) {
-                                            Text(content: plugin.name, style: headline, bold: true)
-                                            Text(content: tr! { "zh-Hans" => "{id} · Lua · v{version}", "en" => "{id} · Lua · v{version}"; id: plugin.id, version: plugin.version }, style: caption, emphasis: secondary)
-                                            Text(content: plugin.permissions, style: caption, emphasis: secondary)
-                                            if plugin.network {
-                                                Row(gap: 8, align: center) {
-                                                    if plugin.network_allowed {
-                                                        Button(id: plugin_network_btn_manage, label: tr! { "zh-Hans" => "网络权限", "en" => "Network access" }, icon: "globe") => app.open_plugin_consent(plugin.id)
-                                                    } else {
-                                                        Text(content: tr! { "zh-Hans" => "网络访问未授权", "en" => "Network access denied" }, style: caption, emphasis: secondary)
-                                                        Button(id: plugin_network_btn_regrant, label: tr! { "zh-Hans" => "重新授权", "en" => "Re-authorize" }, icon: "globe", prominence: prominent) => app.open_plugin_consent(plugin.id)
-                                                    }
+                                Column(gap: 10) {
+                                    if draft.plugin_uninstall_id == plugin.id {
+                                        Alert(
+                                            title: tr! { "zh-Hans" => "卸载这个插件？", "en" => "Uninstall this plugin?" },
+                                            message: tr! { "zh-Hans" => "将删除“{name}”的插件文件及其本地数据（登录状态、设置与缓存），无法撤销。本地音乐文件不受影响。", "en" => "“{name}”, its plugin files and its local data (sign-in state, settings and cache) will be removed. This cannot be undone; local music files are untouched."; name: plugin.name }
+                                        ) {
+                                            AlertAction(id: plugin_uninstall_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.plugin_uninstall_id.set("")
+                                            AlertAction(id: plugin_uninstall_confirm, label: tr! { "zh-Hans" => "卸载", "en" => "Uninstall" }, role: destructive) => app.uninstall_plugin(plugin.id)
+                                        } => draft.plugin_uninstall_id.set("")
+                                    }
+                                    Stack(variant: note) {
+                                        Row(gap: 14, padding: 16, align: center) {
+                                            Stack(variant: icon_tile, width: 40, height: 40) {
+                                                Column(width: 40, height: 40, align: center, padding_y: 9) {
+                                                    Label(title: plugin.name, icon: "puzzlepiece.extension", display: icon, color: on_accent)
                                                 }
                                             }
-                                            if !plugin.ok {
-                                                Text(content: plugin.status, style: caption, color: status.error)
-                                            } else if !plugin.enabled {
-                                                Text(content: tr! { "zh-Hans" => "已禁用", "en" => "Disabled" }, style: caption, emphasis: secondary)
+                                            Column(gap: 2) {
+                                                Text(content: plugin.name, style: headline, bold: true)
+                                                Text(content: tr! { "zh-Hans" => "{id} · Lua · v{version}", "en" => "{id} · Lua · v{version}"; id: plugin.id, version: plugin.version }, style: caption, emphasis: secondary)
+                                                Text(content: plugin.permissions, style: caption, emphasis: secondary)
+                                                if plugin.network {
+                                                    Row(gap: 8, align: center) {
+                                                        if plugin.network_allowed {
+                                                            Button(id: plugin_network_btn_manage, label: tr! { "zh-Hans" => "网络权限", "en" => "Network access" }, icon: "globe") => app.open_plugin_consent(plugin.id)
+                                                        } else {
+                                                            Text(content: tr! { "zh-Hans" => "网络访问未授权", "en" => "Network access denied" }, style: caption, emphasis: secondary)
+                                                            Button(id: plugin_network_btn_regrant, label: tr! { "zh-Hans" => "重新授权", "en" => "Re-authorize" }, icon: "globe", prominence: prominent) => app.open_plugin_consent(plugin.id)
+                                                        }
+                                                    }
+                                                }
+                                                if !plugin.ok {
+                                                    Text(content: plugin.status, style: caption, color: status.error)
+                                                } else if !plugin.enabled {
+                                                    Text(content: tr! { "zh-Hans" => "已禁用", "en" => "Disabled" }, style: caption, emphasis: secondary)
+                                                }
+                                                if plugin.description != "" {
+                                                    Text(content: plugin.description, style: caption, emphasis: secondary, lines: 1)
+                                                }
                                             }
-                                            if plugin.description != "" {
-                                                Text(content: plugin.description, style: caption, emphasis: secondary, lines: 1)
-                                            }
+                                            Spacer
+                                            IconButton(id: plugin_uninstall, icon: "trash", label: tr! { "zh-Hans" => "卸载插件", "en" => "Uninstall plugin" }, color: status.error, prominence: plain, enabled: !app.plugin_store_busy) => draft.plugin_uninstall_id.set(plugin.id)
+                                            Switch(id: plugin_toggle, label: plugin.name, label_hidden: true, checked: plugin.enabled) => app.set_plugin_enabled(plugin.id, plugin.enabled)
                                         }
-                                        Spacer
-                                        Switch(id: plugin_toggle, label: plugin.name, label_hidden: true, checked: plugin.enabled) => app.set_plugin_enabled(plugin.id, plugin.enabled)
                                     }
                                 }
                             }
@@ -2928,6 +2964,22 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 }
                             }
                         }
+                        Divider
+                        Text(content: tr! { "zh-Hans" => "导出错误日志会生成一份诊断文本（版本、平台、曲库与插件状态、播放与存储摘要），并自动移除 Cookie、令牌、账号信息、URL 与个人路径。", "en" => "Exporting an error log writes a diagnostic summary (version, platform, library and plugin state, playback and storage) with cookies, tokens, account details, URLs and personal paths redacted." }, style: caption, emphasis: secondary)
+                        Adaptive(id: about_export_log_row) {
+                            Layout(size: expanded) {
+                                Row(gap: 10, align: center) {
+                                    Button(id: about_export_log, label: tr! { "zh-Hans" => "导出错误日志", "en" => "Export error log" }, icon: "doc") => app.export_error_log(window.app_version)
+                                    Text(content: app.log_export_note, style: caption, emphasis: secondary)
+                                }
+                            }
+                            Layout(size: compact) {
+                                Column(gap: 8) {
+                                    Button(id: about_export_log, label: tr! { "zh-Hans" => "导出错误日志", "en" => "Export error log" }, icon: "doc") => app.export_error_log(window.app_version)
+                                    Text(content: app.log_export_note, style: caption, emphasis: secondary)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3080,7 +3132,12 @@ pub fn queue_panel(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
                                 } => app.play_queue_at(row.position)
                                 IconButton(id: queue_remove, icon: "minus", label: tr! { "zh-Hans" => "从队列移除", "en" => "Remove from queue" }, prominence: plain) => app.remove_queue_at(row.position)
                             }
-                        } => app.reorder_queue(draft.queue_from, draft.queue_to)
+                        } => app.reorder_queue_page(draft.queue_from, draft.queue_to)
+                    }
+                    Row(gap: 8, align: center) {
+                        Button(id: queue_prev_page, label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }, icon: "chevron.left", enabled: app.queue_has_prev) => app.queue_previous_page()
+                        Text(content: app.queue_page_label, style: caption, emphasis: secondary)
+                        Button(id: queue_next_page, label: tr! { "zh-Hans" => "下一页", "en" => "Next" }, icon: "chevron.right", enabled: app.queue_has_next) => app.queue_next_page()
                     }
                 } else {
                     Column(gap: 6, padding_y: 18) {
