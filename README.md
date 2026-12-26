@@ -40,6 +40,28 @@ Sulafat（天琴）是一款**本地优先的桌面音乐播放器**。它用 Ru
 - 单一原生应用：Rust 引擎驱动 Bern 生成的原生界面，不依赖额外安装浏览器或 Node.js。
 - 浅色/深色双外观与系统字体；界面覆盖首页、搜索、音乐库、专辑与艺术家详情、歌单、正在播放、播放队列与设置。
 
+## 鸣谢
+
+Sulafat 是在两个优秀的开源项目启发下做出来的。没有它们，就没有 Sulafat。
+
+### [Lazer](https://github.com/Sunrise-codes/Lazer)
+
+一个用 Flutter 手写的跨平台音乐客户端（Windows · macOS · Linux · Android · iOS · Web）。
+Sulafat 从它身上学到很多，
+感谢 Lazer 的每一位作者与贡献者。
+
+### [Enji](https://github.com/MCDFsteve/Enji)
+
+一个用 Rust 写的第三方网易云音乐客户端，Windows / macOS / Linux / Android / iOS 全平台都能跑。
+感谢 Enji 的每一位作者与贡献者。
+
+### 还有
+
+- 感谢 Sulafat 所依赖的每一个开源库的作者与维护者——本项目只是站在你们的肩上。
+- 感谢所有提 issue、PR 和给反馈的用户，你们塑造了 Sulafat。
+
+> 说明：Sulafat 与 Lazer、Enji 无隶属或官方关联，此处仅作为灵感来源致谢。
+> 
 ## 许可证
 
 除非另有说明，Sulafat / 天琴的原创代码与文档采用 **GPL-3.0-or-later**（GNU 通用公共许可证第 3 版。完整条款见 [LICENSE](LICENSE)。
