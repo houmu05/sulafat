@@ -1,45 +1,51 @@
-# Sulafat / 天琴 0.3.2-beta.2 — 多平台原生测试版验证记录
+# Sulafat / 天琴 0.3.4-rc1 — 多平台原生测试版验证记录
 
-- 发行标签：`v0.3.2-beta.2`
-- 应用版本：`0.3.2`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
+- 发行标签：`v0.3.4-rc1`
+- 应用版本：`0.3.4`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
 - 平台：Windows x64、Linux x86_64/arm64、Android arm64（GitHub Actions 三平台 CI 构建）
 - 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.1
-- 发布：2026-12-25（Asia/Shanghai），GitHub Release “Sulafat 0.3.2-beta.2 (multi-platform beta)”（prerelease）
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.3.2-beta.2>
-- 上一份 0.3.2-beta.1 记录：[BETA-RELEASE-0.3.2-beta.1.md](BETA-RELEASE-0.3.2-beta.1.md)
+- 发布：2026-12-26（Asia/Shanghai），GitHub Release “Sulafat 0.3.4-rc1 (multi-platform beta)”（prerelease）
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.3.4-rc1>
+- 上一份验收记录：[BETA-RELEASE-0.3.2-beta.2.md](BETA-RELEASE-0.3.2-beta.2.md)
 
-## 1. 相对 0.3.2-beta.1 的新增
+## 1. 本轮变更（更改 ID）
 
-- **响应式布局与窄屏修复**：桌面窗口 `min_width` 1360 → 900、`min_height` 640；`[layouts]` 为 `compact_below = 900`、`medium_below = 1360`，900–1359 宽度使用 80 px 图标导航栏的 `medium_shell` 并可用 `queue_sheet`，expanded ≥1360 沿用侧栏。曲目表头/行按 `window.expanded` 切换固定列与两行窄屏内容，去掉 300 宽硬编码；迷你播放条去掉“上一首”并改为弹性标题；设置总览 `Grid(min_width: 280)`，账户、Cookie 输入、共享存储权限、插件目录/总开关、关于更新行在 compact 堆叠；授权弹窗收窄到 420 且联网开关行改纵向。
-- **正在播放与底栏**：expanded 正在播放改为左侧 280 宽可滚动信息列 + 右侧弹性歌词列（打开队列后仍可容纳），新增 medium 单列布局；底栏左右各 200 宽、中间控制列弹性，进度条随窗口变长。
-- **曲目交互**：曲目行增加正在播放图标与 accent 高亮、收藏按钮、`ellipsis` 菜单（加入播放队列、加入歌单…，歌单选择通过弹窗完成）；后端新增 `add_to_queue`、`add_track_to_playlist`、`reorder_queue`、`reorder_playlist`；歌单删除改为 `Alert` 二次确认；搜索框、音乐文件夹输入与 Lua 控制台去掉 `submit: clear`，回车后保留输入。
-- **拖拽排序**：队列抽屉、队列底板与歌单曲目改用 `Reorderable(move_buttons: false)`，移除行内上移/下移按钮。
-- **歌词跟随与点击跳转**：后端返回全量歌词并写 `LyricLine.progress` / `Snapshot.current_lyric_id` / `lyric_scroll_tick`；正在播放页歌词随当前行 `ScrollView(scroll_to:)` 滚动，点击歌词行调用 `seek(progress)`。
-- **图标与文案**：顺序播放图标改 `line.3.horizontal` 与队列图标区分；歌单列表图标块补上图标、移除首页底部空“原生测试版”卡片；中文眉题改为中文，界面与后端状态文案移除“Lua 网关”“LILT_DATA_DIR”“128 kbps”等开发者用语。
-- **延续上一版**：Lua 插件管理/网络授权/Lua 控制台、在线音质选择、关于页检查更新、插件独立仓库与 GPL-3.0-or-later 均保留。
+### 新增功能
+
+- `[FEAT-001]` **Lua 插件卸载**：设置 → Lua 插件卡片新增 `plugin_uninstall` 按钮与确认 Alert；协议命令 `uninstall_plugin(id)`；后端删除插件目录与 `plugin_data/<id>`、清理 `disabled_plugins` / `plugin_network_grants`、重扫插件并刷新商店行，`Snapshot.plugin_note` 显示结果。
+- `[FEAT-002]` **导出错误日志**：设置 → 关于新增 `about_export_log`，写入 `data_dir/logs/sulafat-diagnostic-<unix>.log`；内容含版本、平台、曲库/队列/插件/播放/存储摘要与插件日志尾部，自动脱敏 Cookie/Token/Authorization/MUSIC_U/CSRF、URL、账号与个人路径。
+- `[FEAT-003]` **音乐库专辑/艺术家分页**：每页 30 张卡片，新增 `lib_albums_prev/next`、`lib_artists_prev/next`。
+- `[FEAT-004]` **「此刻的色调」迁入外观偏好**：从设置总览移除 hero 卡片，放入设置 → 外观子页顶部。
+- `[FEAT-005]` **两级持久化封面缩略图与有界调度**：后台 2 个解码 Worker 生成 `covers/thumbs/384/<hash>.png`（列表）与 `covers/thumbs/768/<hash>.png`（详情/正在播放）；仅按页调度，当前页优先级 0、相邻页优先级 1，切页取消非当前/相邻任务，按 `hash@side` 去重，原图不再进入列表 UI。
+
+### 修复问题
+
+- `[FIX-001]` **曲库默认排序**：默认 `SortKey::Title`；字母（含拼音）在前、数字/符号开头次之、未知项置后；歌名/歌手/队列/专辑/艺术家排序统一应用。
+- `[FIX-002]` **大队列内存暴涨/卡死**：根因为队列抽屉一次性创建 3000+ 原生控件；队列面板与 compact 底部抽屉改为每页 50 首分页（`queue_previous_page` / `queue_next_page` / `reorder_queue_page`）。隔离实测 1584 首队列打开私有内存约 664 MB → 108 MB，挂载控件 3206 → 140。
+- `[FIX-003]` / `[FIX-008]` **同一专辑被拆成多张**：正辑/OST/合辑按专辑标题归并；单曲与未知专辑按 `album_artist`、全部封面 hash 集合、歌手 token 与紧凑歌手名相似匹配，并用多命中合并避免桥接失败。真实曲库实测专辑 1305 → 1043，剩余同名仅未知专辑与 3 组独立单曲（Alone / 不负韶光 / 囚笼）。
+- `[FIX-004]` / `[FIX-006]` / `[FIX-007]` **专辑页卡顿、内存暴涨与缩略图模糊**：列表加载 384px、详情/正在播放加载 768px 持久化缩略图，2 个有界解码 Worker，按当前/相邻页调度并取消过期任务，同封面请求去重；修复 160px 缩略图在 150% DPI 卡片上放大模糊。隔离实测专辑页私有内存约 96–120 MB（修复前 60 张原图解码约 2 GB 卡死）。
+- `[FIX-005]` **专辑/艺术家翻页无效**：`current_page_count` / `show_current_page` 按当前页类型计算总页数并重建视图。
+
+### 文档约定
+
+- `AGENTS.md` §0 新增**每轮更新记录与更改 ID 约定**：每轮必须列出 `[FIX-NNN]` 与 `[FEAT-NNN]`，编号全局递增不复用。
 
 ## 2. 自动化与构建
 
-- 本地：`cargo fmt --all --check` 通过；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **72 passed / 2 ignored**（backend 13、lua 50、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过（EXIT=0，产物 `lilt/target/bern/windows/Lilt/lilt.exe`）。
-- CI「Multi-platform beta packages」run **51792379697**（tag `v0.3.2-beta.2`）**success**：prepare、windows-x64、linux x86_64/arm64、android、release 全部成功；含 Rust 单测、`bern check`、三平台打包、Windows staged CLI `--help` 冒烟、Android `libc++_shared.so` DT_NEEDED 闭包检查与 APK release 签名指纹校验。
+- 本地：`cargo fmt --all --check` 通过；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **92 passed / 2 ignored**（backend 32、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过。
+- 原生隔离实例（Windows）：1584 首曲库元数据扫描约 2 秒；专辑页 30 张封面全部加载，分页/合并/插件卸载/导出日志/外观页布局均已实拍或控件实测；截图见 `artifacts/native-perf-20261226/`。
+- 本机安装版已更新并启动复核：真实曲库 1584 首、默认排序 `Title`、专辑 1043 张 / 35 页，启动后私有内存约 87–96 MB。
+- CI：待 tag `v0.3.4-rc1` 推送后记录 run 结果与发行资产。
 
-## 3. 发行产物（19 个资产）
+## 3. 发行产物
 
-| 文件 | 大小（字节） |
-| --- | --- |
-| Sulafat-0.3.2-beta.2-windows-x64.zip | 6,274,632 |
-| Sulafat-0.3.2-beta.2-windows-x64-setup.exe | 4,799,488 |
-| Sulafat-0.3.2-beta.2-android-arm64.apk | 10,538,505 |
-| Sulafat-0.3.2-beta.2-linux-x86_64.tar.gz / .deb / .flatpak | 6,084,567 / 4,925,934 / 4,370,504 |
-| Sulafat-0.3.2-beta.2-linux-arm64.tar.gz / .deb / .flatpak | 5,709,105 / 4,638,932 / 3,877,664 |
-
-每个文件另附 `.sha256`，另有汇总 `SHA256SUMS.txt`。
+待 CI 完成后补充（Windows x64 setup/zip、Linux x86_64/arm64 tar.gz/deb/flatpak、Android arm64 APK、各 `.sha256` 与 `SHA256SUMS.txt`）。
 
 ## 4. 已知限制 / 未验证
 
-- **Windows/Android 原生界面未在本轮点击或实拍验收**：响应式布局、窄屏设置行、曲目行高亮/菜单、歌单选择弹窗、删除确认、歌词跟随/点击跳转、Reorderable 拖拽与 420 授权弹窗只通过 `bern check`、单测和 Windows release 构建；需在应用内实际点击确认。
-- **隔离 GUI 冒烟本轮未启动成功**：本地尝试以隔离数据目录启动构建产物时 CLI 未读到引擎状态，因此新增后端命令仅由单元测试/编译与生成的 CLI 帮助验证，未做进程内端到端冒烟。
-- **Android 竖屏 compact/medium 布局**仍只通过编译校验，未在真机实拍；release 签名指纹与 `libc++_shared.so` 闭包由 CI 校验。
-- **在线网络仅 Windows**：Lua `host.http` 仍只有 Windows WinHTTP 实现；Linux/Android 可扫描播放本地音乐，但在线网易云不可用。
-- **网易云插件独立仓库**：`sulafat.netease` 位于 <https://github.com/houmu05/sulafat-plugins>；未验证真实 VIP/SVIP 音质提升与完整联网操作。
+- **外观 DPI 缩放**：Bern 0.7.1 无运行时 UI 缩放/字号缩放 API；系统 DPI 已由 Windows PerMonitorV2 与 Android density 自动跟随，本轮未添加应用内手动 DPI 缩放。
+- **播放引擎**：仍为 Symphonia 解码 + rubato 重采样 + cpal 输出的本机 Rust 引擎；在线曲目由 Lua 插件解析后缓存到 `streams/` 并走同一引擎播放，未更换。
+- **Android 端**：本轮改动仅通过 `bern check --target android`，未做真机/模拟器安装与竖屏实拍。
+- **Linux 端**：本轮未在本地 Linux 环境运行，仅由 CI 构建与检查。
+- **缩略图缓存磁盘占用**：384px PNG 缩略图按页按需生成并持久化在 `covers/thumbs/`，可安全清理后按需重建。
 - Windows `setup.exe` 未做代码签名，SmartScreen 可能提示；本版为预发布测试版。
