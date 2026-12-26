@@ -44,4 +44,4 @@ Sulafat（天琴）是一款**本地优先的桌面音乐播放器**。它用 Ru
 
 除非另有说明，Sulafat / 天琴的原创代码与文档采用 **GPL-3.0-or-later**（GNU 通用公共许可证第 3 版。完整条款见 [LICENSE](LICENSE)。
 
-Bern 运行时、Fluent 图标字体、字体、Windows 运行库等第三方组件保持各自许可，详见 [`licenses/`](licenses/)、[`legacy-desktop/licenses/`](legacy-desktop/licenses/) 以及发行包中的 `THIRD-PARTY-NOTICES.md`。闭源 `lazer.netease` 插件不随项目分发，也不属于本项目许可范围。
+Bern 运行时、Fluent 图标字体、字体、Windows 运行库等第三方组件保持各自许可，详见 [`licenses/`](licenses/)、[`legacy-desktop/licenses/`](legacy-desktop/licenses/) 以及发行包中的 `THIRD-PARTY-NOTICES.md`
