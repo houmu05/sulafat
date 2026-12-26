@@ -35,11 +35,20 @@
 - 本地：`cargo fmt --all --check` 通过；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **92 passed / 2 ignored**（backend 32、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过。
 - 原生隔离实例（Windows）：1584 首曲库元数据扫描约 2 秒；专辑页 30 张封面全部加载，分页/合并/插件卸载/导出日志/外观页布局均已实拍或控件实测；截图见 `artifacts/native-perf-20261226/`。
 - 本机安装版已更新并启动复核：真实曲库 1584 首、默认排序 `Title`、专辑 1043 张 / 35 页，启动后私有内存约 87–96 MB。
-- CI：待 tag `v0.3.4-rc1` 推送后记录 run 结果与发行资产。
+- CI「Multi-platform beta packages」run **51906148680**（tag `v0.3.4-rc1`，提交 `720dfa4`）**success**：prepare、windows-x64、linux x86_64/arm64、android、release 全部成功；含 Rust 单测、`bern check`、三平台打包、Windows staged CLI `--help` 冒烟与 Android release 签名校验。
+- GitHub Release 已发布（prerelease）：<https://github.com/houmu05/sulafat/releases/tag/v0.3.4-rc1>，2026-12-26T06:11:01Z。
 
-## 3. 发行产物
+## 3. 发行产物（19 个资产）
 
-待 CI 完成后补充（Windows x64 setup/zip、Linux x86_64/arm64 tar.gz/deb/flatpak、Android arm64 APK、各 `.sha256` 与 `SHA256SUMS.txt`）。
+| 文件 | 大小（字节） |
+| --- | --- |
+| Sulafat-0.3.4-rc1-windows-x64-setup.exe | 4,984,832 |
+| Sulafat-0.3.4-rc1-windows-x64.zip | 6,546,033 |
+| Sulafat-0.3.4-rc1-android-arm64.apk | 10,852,393 |
+| Sulafat-0.3.4-rc1-linux-x86_64.deb / .flatpak / .tar.gz | 5,112,618 / 4,546,320 / 6,344,497 |
+| Sulafat-0.3.4-rc1-linux-arm64.deb / .flatpak / .tar.gz | 4,821,066 / 4,026,176 / 5,948,287 |
+
+每个文件另附 `.sha256`，另有汇总 `SHA256SUMS.txt`（925 字节）。
 
 ## 4. 已知限制 / 未验证
 

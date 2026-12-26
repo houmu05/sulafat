@@ -34,6 +34,8 @@
 
 **本轮验证基线**：`cargo fmt --all --check` 通过；离线测试 **92 passed / 2 ignored**（backend 32、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`bern build --target windows --release` 通过；隔离实例原生实测（结果见各条）；新构建已复制到本机安装目录 `%LOCALAPPDATA%\\Programs\\Lilt` 并运行，真实曲库 1584 首启动后私有内存约 87 MB、默认排序 `Title`、专辑 1043 张 / 35 页。**Android 端仅编译校验，未真机验证；未重建发行包。**
 
+**发布（2026-12-26）**：`v0.3.4-rc1` tag（提交 `720dfa4`）已推送，CI run **51906148680** 全部成功，GitHub Release「Sulafat 0.3.4-rc1 (multi-platform beta)」prerelease 19 资产已发布（Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK 及 `.sha256`/`SHA256SUMS.txt`）；验收记录见 `docs/BETA-RELEASE.md`，上一份 beta.2 记录归档到 `docs/BETA-RELEASE-0.3.2-beta.2.md`。
+
 **未完成/待用户决定（不在本轮更改计数内）**
 - 外观 DPI 缩放：Bern 0.7.1 没有运行时 UI 缩放/字号缩放 API，系统 DPI 已由 Windows PerMonitorV2 与 Android density 自动跟随；需用户决定是否接受仅“跟随系统”或采用分页/重载方案。
 - 播放引擎报告已于对话中给出（本机 Symphonia 解码 + rubato 重采样 + cpal 输出；在线插件解析后经同一引擎播放），等待用户决定是否更换。
