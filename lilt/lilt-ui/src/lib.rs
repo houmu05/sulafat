@@ -161,6 +161,15 @@ style! {
         hover: background(color(light: "#F6EDE5", dark: "#21212D")),
         pressed: background(color(light: "#EEDFD3", dark: "#2A2A39")),
     }
+    Button.rectile {
+        background: color(light: "#FFFCF8", dark: "#16161D"),
+        foreground: color(light: "#251F1D", dark: "#F3EDE7"),
+        border: border(color(light: "#E7DED5", dark: "#272732"), width: 1),
+        corner: 20,
+        padding: 0,
+        hover: background(color(light: "#F9F1EA", dark: "#1F1F2A")),
+        pressed: background(color(light: "#F1E4DA", dark: "#282836")),
+    }
     Button.ghost {
         background: color(light: "#FFFCF8", dark: "#17171F"),
         foreground: color(light: "#4D4642", dark: "#C9C4D0"),
@@ -1227,86 +1236,184 @@ pub fn home_page(app: lilt::Client) -> impl View {
                 }
                 Button(id: home_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
             }
-            Stack(variant: hero) {
-                Adaptive(id: home_hero) {
-                    Layout(size: expanded) {
-                        Row(gap: 26, padding: 26, align: center) {
-                            if app.has_hero_cover {
-                                Image(source: app.hero_cover, label: app.hero_title, width: 210, height: 210, fit: cover, corner: 18)
-                            } else {
-                                Stack(variant: cover_hero, width: 210, height: 210) {
-                                    Column(width: 210, height: 210, align: center, padding_y: 54, gap: 4) {
-                                        Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: large_title, color: accent, font_size: 72)
-                                        Text(content: tr! { "zh-Hans" => "SULAFAT", "en" => "SULAFAT" }, style: caption, emphasis: secondary)
-                                    }
-                                }
-                            }
-                            Column(gap: 10) {
-                                Text(content: tr! { "zh-Hans" => "推荐 · 本地专辑", "en" => "Recommended · local album" }, style: caption, color: accent)
-                                Text(content: app.hero_title, style: large_title, font_size: 42, bold: true, lines: 1)
-                                Text(content: app.hero_artist, style: headline)
-                                Text(content: app.hero_note, style: caption, emphasis: secondary)
-                                Row(gap: 10, align: center, padding_y: 6) {
-                                    Button(id: hero_play, label: tr! { "zh-Hans" => "播放专辑", "en" => "Play album" }, icon: "play.fill", prominence: prominent, enabled: app.has_albums) => app.play_album(app.hero_album)
-                                    Button(id: hero_open_album, label: tr! { "zh-Hans" => "查看专辑", "en" => "Open album" }, icon: "square.grid.2x2", enabled: app.has_albums) => app.open_album(app.hero_album)
-                                    Button(id: hero_go_now, label: tr! { "zh-Hans" => "正在播放", "en" => "Now playing" }, icon: "play.rectangle", enabled: app.has_current) => app.go(Page::NowPlaying)
-                                }
-                            }
-                            Spacer
-                        }
-                    }
-                    Layout(size: compact) {
-                        Column(gap: 12, padding: 16) {
-                            Row(gap: 14, align: center) {
-                                if app.has_hero_cover {
-                                    Image(source: app.hero_cover, label: app.hero_title, width: 118, height: 118, fit: cover, corner: 14)
-                                } else {
-                                    Stack(variant: cover_well, width: 118, height: 118) {
-                                        Column(width: 118, height: 118, align: center, padding_y: 30, gap: 2) {
-                                            Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title, color: accent, font_size: 40)
-                                            Text(content: tr! { "zh-Hans" => "SULAFAT", "en" => "SULAFAT" }, style: caption, emphasis: secondary)
-                                        }
-                                    }
-                                }
-                                Column(gap: 4) {
-                                    Text(content: tr! { "zh-Hans" => "推荐 · 本地专辑", "en" => "Recommended · local album" }, style: caption, color: accent)
-                                    Text(content: app.hero_title, style: title2, font_size: 26, bold: true, lines: 2)
-                                    Text(content: app.hero_artist, style: body, emphasis: secondary, lines: 1)
-                                }
-                                Spacer
-                            }
-                            Text(content: app.hero_note, style: caption, emphasis: secondary)
-                            Button(id: hero_play, label: tr! { "zh-Hans" => "播放专辑", "en" => "Play album" }, icon: "play.fill", prominence: prominent, width: fill, enabled: app.has_albums) => app.play_album(app.hero_album)
-                            Row(gap: 8, align: center) {
-                                Button(id: hero_open_album, label: tr! { "zh-Hans" => "查看专辑", "en" => "Open album" }, icon: "square.grid.2x2", enabled: app.has_albums) => app.open_album(app.hero_album)
-                                Button(id: hero_go_now, label: tr! { "zh-Hans" => "正在播放", "en" => "Now playing" }, icon: "play.rectangle", enabled: app.has_current) => app.go(Page::NowPlaying)
-                            }
-                        }
-                    }
-                }
-            }
-            // Daily picks
+            // Deterministic daily album recommendations, presented as four
+            // cover-collage cards. Clicking a card plays that whole group.
             Row(gap: 10, align: center) {
                 Column(gap: 1) {
                     Text(content: tr! { "zh-Hans" => "每日推荐", "en" => "Daily picks" }, style: headline, bold: true)
-                    Text(content: tr! { "zh-Hans" => "按当天日期从你的本地曲库挑选，每天换一批", "en" => "Chosen from your local library for today; a new batch each day" }, style: caption, emphasis: secondary)
+                    Text(content: tr! { "zh-Hans" => "按本地播放习惯从曲库选出 8 张专辑，每天自动轮换", "en" => "Eight local albums chosen from your listening habits and rotated each day" }, style: caption, emphasis: secondary)
                 }
                 Spacer
-                Text(content: tr! { "zh-Hans" => "今日精选", "en" => "Today's picks" }, style: caption, emphasis: secondary)
+                Text(content: app.recommend_date, style: caption, emphasis: secondary)
             }
-            if app.has_daily {
-                Stack(variant: panel) {
-                    Column(gap: 0) {
-                        ForEach(items: app.daily, key: id) |track| {
-                            daily_row(app: app, track: track)
-                        }
+            if app.has_recommendations {
+                Grid(min_width: 250, gap: 16) {
+                    if app.has_rec_recent {
+                        Button(id: rec_play_recent, label: tr! { "zh-Hans" => "播放近期常听推荐", "en" => "Play recently played picks" }, variant: rectile, width: fill) {
+                            Column(gap: 0) {
+                                Grid(min_width: 100, gap: 2) {
+                                    ForEach(items: app.recommend_recent, key: id) |album| {
+                                        if album.has_cover {
+                                            Image(source: album.cover, label: album.title, aspect: 1.0, fit: cover, corner: 14)
+                                        } else {
+                                            Stack(variant: cover_well) {
+                                                Row(gap: 0, align: center) {
+                                                    Column(height: 118, align: center, gap: 4, padding_y: 30) {
+                                                        Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title, color: accent, font_size: 34)
+                                                        Text(content: tr! { "zh-Hans" => "本地专辑", "en" => "Local album" }, style: caption, emphasis: secondary)
+                                                    }
+                                                    Spacer
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Column(gap: 3, padding: 12) {
+                                    Row(gap: 8, align: center) {
+                                        Column(gap: 0) {
+                                            Text(content: tr! { "zh-Hans" => "近期常听", "en" => "Recently played" }, style: body, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "根据近期播放行为", "en" => "Based on recent listening" }, style: caption, emphasis: secondary)
+                                        }
+                                        Spacer
+                                        Label(title: tr! { "zh-Hans" => "播放这组", "en" => "Play group" }, icon: "play.fill", display: icon, color: accent)
+                                    }
+                                    ForEach(items: app.recommend_recent, key: id) |album| {
+                                        Row(gap: 8, align: center) {
+                                            Text(content: album.title, style: caption, emphasis: secondary, lines: 1)
+                                            Spacer
+                                            Text(content: album.reason, style: caption, color: accent, lines: 1)
+                                        }
+                                    }
+                                }
+                            }
+                        } => app.play_recommendation_group("recent")
+                    }
+                    if app.has_rec_rediscover {
+                        Button(id: rec_play_rediscover, label: tr! { "zh-Hans" => "播放重温经典推荐", "en" => "Play rediscover picks" }, variant: rectile, width: fill) {
+                            Column(gap: 0) {
+                                Grid(min_width: 100, gap: 2) {
+                                    ForEach(items: app.recommend_rediscover, key: id) |album| {
+                                        if album.has_cover {
+                                            Image(source: album.cover, label: album.title, aspect: 1.0, fit: cover, corner: 14)
+                                        } else {
+                                            Stack(variant: cover_well) {
+                                                Row(gap: 0, align: center) {
+                                                    Column(height: 118, align: center, gap: 4, padding_y: 30) {
+                                                        Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title, color: accent, font_size: 34)
+                                                        Text(content: tr! { "zh-Hans" => "本地专辑", "en" => "Local album" }, style: caption, emphasis: secondary)
+                                                    }
+                                                    Spacer
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Column(gap: 3, padding: 12) {
+                                    Row(gap: 8, align: center) {
+                                        Column(gap: 0) {
+                                            Text(content: tr! { "zh-Hans" => "重温经典", "en" => "Rediscover" }, style: body, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "较长时间没有播放", "en" => "Not played for a while" }, style: caption, emphasis: secondary)
+                                        }
+                                        Spacer
+                                        Label(title: tr! { "zh-Hans" => "播放这组", "en" => "Play group" }, icon: "play.fill", display: icon, color: accent)
+                                    }
+                                    ForEach(items: app.recommend_rediscover, key: id) |album| {
+                                        Row(gap: 8, align: center) {
+                                            Text(content: album.title, style: caption, emphasis: secondary, lines: 1)
+                                            Spacer
+                                            Text(content: album.reason, style: caption, color: accent, lines: 1)
+                                        }
+                                    }
+                                }
+                            }
+                        } => app.play_recommendation_group("rediscover")
+                    }
+                    if app.has_rec_favorite {
+                        Button(id: rec_play_favorite, label: tr! { "zh-Hans" => "播放你的收藏推荐", "en" => "Play favorites picks" }, variant: rectile, width: fill) {
+                            Column(gap: 0) {
+                                Grid(min_width: 100, gap: 2) {
+                                    ForEach(items: app.recommend_favorite, key: id) |album| {
+                                        if album.has_cover {
+                                            Image(source: album.cover, label: album.title, aspect: 1.0, fit: cover, corner: 14)
+                                        } else {
+                                            Stack(variant: cover_well) {
+                                                Row(gap: 0, align: center) {
+                                                    Column(height: 118, align: center, gap: 4, padding_y: 30) {
+                                                        Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title, color: accent, font_size: 34)
+                                                        Text(content: tr! { "zh-Hans" => "本地专辑", "en" => "Local album" }, style: caption, emphasis: secondary)
+                                                    }
+                                                    Spacer
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Column(gap: 3, padding: 12) {
+                                    Row(gap: 8, align: center) {
+                                        Column(gap: 0) {
+                                            Text(content: tr! { "zh-Hans" => "你的收藏", "en" => "Your favorites" }, style: body, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "收藏及高完成度专辑", "en" => "Favorites and fully-heard albums" }, style: caption, emphasis: secondary)
+                                        }
+                                        Spacer
+                                        Label(title: tr! { "zh-Hans" => "播放这组", "en" => "Play group" }, icon: "play.fill", display: icon, color: accent)
+                                    }
+                                    ForEach(items: app.recommend_favorite, key: id) |album| {
+                                        Row(gap: 8, align: center) {
+                                            Text(content: album.title, style: caption, emphasis: secondary, lines: 1)
+                                            Spacer
+                                            Text(content: album.reason, style: caption, color: accent, lines: 1)
+                                        }
+                                    }
+                                }
+                            }
+                        } => app.play_recommendation_group("favorite")
+                    }
+                    if app.has_rec_explore {
+                        Button(id: rec_play_explore, label: tr! { "zh-Hans" => "播放探索发现推荐", "en" => "Play explore picks" }, variant: rectile, width: fill) {
+                            Column(gap: 0) {
+                                Grid(min_width: 100, gap: 2) {
+                                    ForEach(items: app.recommend_explore, key: id) |album| {
+                                        if album.has_cover {
+                                            Image(source: album.cover, label: album.title, aspect: 1.0, fit: cover, corner: 14)
+                                        } else {
+                                            Stack(variant: cover_well) {
+                                                Row(gap: 0, align: center) {
+                                                    Column(height: 118, align: center, gap: 4, padding_y: 30) {
+                                                        Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title, color: accent, font_size: 34)
+                                                        Text(content: tr! { "zh-Hans" => "本地专辑", "en" => "Local album" }, style: caption, emphasis: secondary)
+                                                    }
+                                                    Spacer
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Column(gap: 3, padding: 12) {
+                                    Row(gap: 8, align: center) {
+                                        Column(gap: 0) {
+                                            Text(content: tr! { "zh-Hans" => "探索发现", "en" => "Explore" }, style: body, bold: true)
+                                            Text(content: tr! { "zh-Hans" => "较少播放或尚未探索", "en" => "Rarely played or unexplored" }, style: caption, emphasis: secondary)
+                                        }
+                                        Spacer
+                                        Label(title: tr! { "zh-Hans" => "播放这组", "en" => "Play group" }, icon: "play.fill", display: icon, color: accent)
+                                    }
+                                    ForEach(items: app.recommend_explore, key: id) |album| {
+                                        Row(gap: 8, align: center) {
+                                            Text(content: album.title, style: caption, emphasis: secondary, lines: 1)
+                                            Spacer
+                                            Text(content: album.reason, style: caption, color: accent, lines: 1)
+                                        }
+                                    }
+                                }
+                            }
+                        } => app.play_recommendation_group("explore")
                     }
                 }
             } else {
                 Stack(variant: note) {
                     Column(gap: 4, padding: 14) {
-                        Text(content: tr! { "zh-Hans" => "每日推荐会在扫描本地曲库后出现", "en" => "Daily picks appear after your local library is scanned" }, style: body, bold: true)
-                        Text(content: tr! { "zh-Hans" => "把音乐放进媒体库文件夹后重新扫描，或到设置中指定文件夹。", "en" => "Put music in your library folder and rescan, or choose a folder in Settings." }, style: caption, emphasis: secondary)
+                        Text(content: tr! { "zh-Hans" => "扫描本地曲库后，这里会按听歌习惯每天推荐 8 张专辑", "en" => "Eight daily album picks appear here after your local library is scanned" }, style: body, bold: true)
+                        Text(content: tr! { "zh-Hans" => "推荐只使用本地播放统计与曝光记录，按本地日期每天轮换，不上传、不依赖账户。", "en" => "Picks use only local play stats and exposure history, rotate by local date, and never upload or require an account." }, style: caption, emphasis: secondary)
                     }
                 }
             }
@@ -1330,7 +1437,7 @@ pub fn home_page(app: lilt::Client) -> impl View {
                 Stack(variant: note) {
                     Column(gap: 4, padding: 14) {
                         Text(content: tr! { "zh-Hans" => "还没有最近播放记录", "en" => "No recently played tracks yet" }, style: body, bold: true)
-                        Text(content: tr! { "zh-Hans" => "在曲库或每日推荐中点一首歌开始播放，这里会记住你听过的曲目。", "en" => "Play a song from the library or daily picks and it will show up here." }, style: caption, emphasis: secondary)
+                        Text(content: tr! { "zh-Hans" => "在曲库或今日推荐中播放专辑，这里会记住你听过的曲目。", "en" => "Play an album from the library or today's picks and it will show up here." }, style: caption, emphasis: secondary)
                     }
                 }
             }
@@ -1414,50 +1521,6 @@ pub fn artist_card(app: lilt::Client, artist: lilt::ArtistRow) -> impl View {
                 Text(content: artist.album_count, style: caption, emphasis: secondary)
             }
         } => app.open_artist(artist.name)
-    }
-}
-
-#[component]
-pub fn daily_row(app: lilt::Client, track: lilt::TrackRow) -> impl View {
-    ui! {
-        Button(id: play_daily, label: track.title, variant: trackbtn, width: fill) {
-            Row(gap: 12, align: center, padding_x: 16, padding_y: 9) {
-                Column(width: 34) {
-                    if track.id == app.current_id {
-                        Label(title: tr! { "zh-Hans" => "正在播放", "en" => "Now playing" }, icon: "speaker.wave.2", display: icon, color: accent)
-                    } else {
-                        Text(content: track.index, style: caption, emphasis: secondary)
-                    }
-                }
-                Stack(variant: song_title) {
-                    if !(window.expanded || window.large) {
-                        Column(gap: 1) {
-                            if track.id == app.current_id {
-                                Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
-                            } else {
-                                Text(content: track.title, style: body, bold: true, lines: 1)
-                            }
-                            Text(content: track.artist, style: caption, emphasis: secondary, lines: 1)
-                        }
-                    } else {
-                        Column(width: 380) {
-                            if track.id == app.current_id {
-                                Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
-                            } else {
-                                Text(content: track.title, style: body, bold: true, lines: 1)
-                            }
-                        }
-                    }
-                }
-                if (window.expanded || window.large) {
-                    Column(width: 220) {
-                        Text(content: track.artist, style: body, emphasis: secondary, lines: 1)
-                    }
-                }
-                Spacer
-                Text(content: track.duration, style: caption, emphasis: secondary)
-            }
-        } => app.play_daily(track.id)
     }
 }
 

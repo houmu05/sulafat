@@ -10,13 +10,18 @@ use bern::CommandError;
 use bern::media::MediaSource;
 use lilt_audio::{AudioEvent, AudioHandle};
 use lilt_domain::{
-    PlayMode, Queue, SearchFields, Track, TrackOrigin, format_duration, search_fields,
+    PlayMode, Queue, QueueOrigin, SearchFields, Track, TrackOrigin, format_duration, search_fields,
 };
 use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
     self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, ConsoleTab, LibraryTab, LyricLine,
-    OnlineQuality, OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab,
-    SettingsSection, Snapshot, SortKey, SourceRow, StorePluginRow, TrackRow,
+    OnlineQuality, OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow,
+    RecommendedAlbumRow, SearchTab, SettingsSection, Snapshot, SortKey, SourceRow, StorePluginRow,
+    TrackRow,
+};
+use recommendation::{
+    AlbumCandidate, QueueSignals, RecommendationCategory, RecommendationStore, artist_key,
+    queue_origin_artist_score, queue_origin_base_score,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,6 +38,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
+mod recommendation;
+
 const PAGE_SIZE: usize = 50;
 const QUEUE_PAGE_SIZE: usize = 50;
 const THUMB_GRID_SIDE: u32 = 384;
@@ -43,7 +50,6 @@ const LIBRARY_CARD_PAGE_SIZE: usize = 30;
 const MAX_SEARCH_CARDS: usize = 12;
 const MAX_RECENT: usize = 50;
 const MAX_RECENT_CARDS: usize = 6;
-const MAX_DAILY: usize = 8;
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "wav", "ogg", "oga", "m4a", "aac"];
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
@@ -374,6 +380,20 @@ struct Persist {
     /// favorite sync matching).
     #[serde(default)]
     local_online_links: HashMap<String, LocalOnlineLink>,
+    /// Local playback queue restored across sessions. Online cache-only
+    /// entries are not persisted.
+    #[serde(default)]
+    queue_tracks: Vec<Track>,
+    #[serde(default)]
+    queue_origins: Vec<QueueOrigin>,
+    #[serde(default)]
+    queue_current: Option<usize>,
+    #[serde(default)]
+    play_mode: Option<PlayMode>,
+    /// Unix seconds when the queue was last changed or advanced; drives the
+    /// short-term queue intent decay in recommendations.
+    #[serde(default)]
+    queue_touched_at: u64,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -591,7 +611,8 @@ pub struct Backend {
     selected_artist: String,
     selected_playlist: String,
     recent_plan: Vec<usize>,
-    daily_plan: Vec<usize>,
+    recommendation: RecommendationStore,
+    current_play_completed: bool,
     /// Live Luau VMs owned by the backend. The beta protocol can list and
     /// reload them; future provider UI calls will enter this same collection.
     plugin_runtimes: Vec<PluginRuntime>,
@@ -1546,6 +1567,10 @@ fn persist_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
+fn recommendation_path() -> PathBuf {
+    data_dir().join("recommendation.json")
+}
+
 fn load_persist() -> Persist {
     load_persist_from(&persist_path())
 }
@@ -1708,7 +1733,10 @@ impl Default for Backend {
                 albums: Vec::new(),
                 artists: Vec::new(),
                 recent: Vec::new(),
-                daily: Vec::new(),
+                recommend_recent: Vec::new(),
+                recommend_rediscover: Vec::new(),
+                recommend_favorite: Vec::new(),
+                recommend_explore: Vec::new(),
                 playlists: Vec::new(),
                 queue_rows: Vec::new(),
                 sources: Vec::new(),
@@ -1731,7 +1759,12 @@ impl Default for Backend {
                 has_albums: false,
                 has_artists: false,
                 has_recent: false,
-                has_daily: false,
+                has_recommendations: false,
+                has_rec_recent: false,
+                has_rec_rediscover: false,
+                has_rec_favorite: false,
+                has_rec_explore: false,
+                recommend_date: String::new(),
                 has_playlists: false,
                 has_queue: false,
                 has_current: false,
@@ -1897,7 +1930,8 @@ impl Default for Backend {
             selected_artist: String::new(),
             selected_playlist: String::new(),
             recent_plan: Vec::new(),
-            daily_plan: Vec::new(),
+            recommendation: RecommendationStore::default(),
+            current_play_completed: false,
             plugin_runtimes: Vec::new(),
             plugin_network_info: HashMap::new(),
             plugin_provider_info: HashMap::new(),
@@ -2042,7 +2076,9 @@ impl Backend {
             self.state.feedback = message.clone();
             return Err(CommandError::new("unsupported_file", message));
         }
-        self.queue.replace(tracks, 0);
+        self.queue
+            .replace_with_origin(tracks, QueueOrigin::UserAdded, 0);
+        self.save_queue_state(true);
         self.navigate(Page::NowPlaying);
         self.rebuild_view();
         let result = self.load_current();
@@ -2068,7 +2104,9 @@ impl Backend {
             start_window_watcher(native);
         }
         self.persist = load_persist();
+        self.recommendation = RecommendationStore::load(&recommendation_path());
         self.favorites = self.persist.favorites.iter().cloned().collect();
+        self.restore_queue_from_persist();
         if let Some(folder) = self.persist.library_folder.clone() {
             let legacy_android_path = cfg!(target_os = "android")
                 && !is_saf_url(&folder)
@@ -2148,6 +2186,177 @@ impl Backend {
 
     fn save_persist(&self) {
         save_persist_to(&persist_path(), &self.persist);
+    }
+
+    fn save_recommendation(&self) {
+        self.recommendation.save(&recommendation_path());
+    }
+
+    fn record_current_completion(&mut self) {
+        if self.current_play_completed {
+            return;
+        }
+        let track_id = self.state.current_id.clone();
+        if track_id.is_empty() || !self.by_id.contains_key(&track_id) {
+            return;
+        }
+        self.recommendation.record_completed(&track_id);
+        self.current_play_completed = true;
+        self.save_recommendation();
+    }
+
+    fn maybe_record_listen_completion(&mut self, position_ms: u64) {
+        if self.current_play_completed || !self.state.has_current || self.current_duration_ms == 0 {
+            return;
+        }
+        if position_ms.saturating_mul(10) < self.current_duration_ms.saturating_mul(8) {
+            return;
+        }
+        self.record_current_completion();
+    }
+
+    fn restore_queue_from_persist(&mut self) {
+        let mode = self.persist.play_mode.unwrap_or(PlayMode::RepeatAll);
+        self.queue.set_mode(mode);
+        self.state.mode_label = mode.label().into();
+        self.state.play_mode = match mode {
+            PlayMode::Sequence => PlaybackMode::Sequence,
+            PlayMode::RepeatAll => PlaybackMode::RepeatAll,
+            PlayMode::RepeatOne => PlaybackMode::RepeatOne,
+            PlayMode::Shuffle => PlaybackMode::Shuffle,
+        };
+        if self.persist.queue_tracks.is_empty() {
+            return;
+        }
+        let tracks = self.persist.queue_tracks.clone();
+        let origins = self.persist.queue_origins.clone();
+        let start = self.persist.queue_current.unwrap_or(tracks.len());
+        self.queue.replace_with_origins(tracks, origins, start);
+        self.queue_page = self
+            .queue
+            .current_index()
+            .map(|index| index / QUEUE_PAGE_SIZE)
+            .unwrap_or(0);
+    }
+
+    /// Mirror the local-library part of the queue into persisted state.
+    /// Online cache-only entries are intentionally dropped so they never
+    /// resume across restarts.
+    fn sync_queue_snapshot(&mut self, touch: bool) -> bool {
+        let current = self.queue.current_index();
+        let mut tracks = Vec::new();
+        let mut origins = Vec::new();
+        let mut current_index = None;
+        for (index, (track, origin)) in self
+            .queue
+            .items()
+            .iter()
+            .zip(self.queue.origins().iter().copied())
+            .enumerate()
+        {
+            if !self.by_id.contains_key(&track.id) {
+                continue;
+            }
+            if Some(index) == current {
+                current_index = Some(tracks.len());
+            }
+            tracks.push(track.clone());
+            origins.push(origin);
+        }
+        let queue_changed = self.persist.queue_tracks != tracks
+            || self.persist.queue_origins != origins
+            || self.persist.queue_current != current_index;
+        let touched = if tracks.is_empty() {
+            0
+        } else if touch || queue_changed {
+            now_secs()
+        } else {
+            self.persist.queue_touched_at
+        };
+        let mode = Some(self.queue.mode());
+        let changed = queue_changed
+            || self.persist.play_mode != mode
+            || self.persist.queue_touched_at != touched;
+        if changed {
+            self.persist.queue_tracks = tracks;
+            self.persist.queue_origins = origins;
+            self.persist.queue_current = current_index;
+            self.persist.play_mode = mode;
+            self.persist.queue_touched_at = touched;
+        }
+        changed
+    }
+
+    fn save_queue_state(&mut self, touch: bool) {
+        if self.sync_queue_snapshot(touch) {
+            self.save_persist();
+        }
+    }
+
+    fn build_queue_signals(
+        &self,
+        entries: &[(String, Vec<usize>, AlbumCard)],
+        now_unix: u64,
+    ) -> QueueSignals {
+        let mut signals = QueueSignals::default();
+        if self.queue.is_empty() {
+            return signals;
+        }
+        let mut info: HashMap<&str, (&str, &str)> = HashMap::new();
+        for (_, indices, card) in entries {
+            for &index in indices {
+                info.insert(
+                    self.library[index].track.id.as_str(),
+                    (card.id.as_str(), card.artist.as_str()),
+                );
+            }
+        }
+        if let Some(current) = self.queue.current()
+            && let Some((album_id, _)) = info.get(current.id.as_str())
+        {
+            signals.current_album = Some((*album_id).to_string());
+        }
+        signals.age_secs = now_unix.saturating_sub(self.persist.queue_touched_at);
+        signals.shuffle = self.queue.mode() == PlayMode::Shuffle;
+        let mut album_best: HashMap<&str, f64> = HashMap::new();
+        let mut album_counts: HashMap<&str, usize> = HashMap::new();
+        let mut artist_best: HashMap<String, f64> = HashMap::new();
+        for (track, origin) in self
+            .queue
+            .items()
+            .iter()
+            .zip(self.queue.origins().iter().copied())
+        {
+            let Some(&(album_id, artist)) = info.get(track.id.as_str()) else {
+                continue;
+            };
+            signals.queued_albums.insert(album_id.to_string());
+            *album_counts.entry(album_id).or_insert(0) += 1;
+            let base = queue_origin_base_score(origin);
+            album_best
+                .entry(album_id)
+                .and_modify(|value| *value = value.max(base))
+                .or_insert(base);
+            let artist_score = queue_origin_artist_score(origin);
+            artist_best
+                .entry(artist_key(artist))
+                .and_modify(|value| *value = value.max(artist_score))
+                .or_insert(artist_score);
+        }
+        for (album_id, count) in album_counts {
+            if count >= 2 {
+                album_best
+                    .entry(album_id)
+                    .and_modify(|value| *value = value.max(75.0))
+                    .or_insert(75.0);
+            }
+        }
+        signals.album_scores = album_best
+            .into_iter()
+            .map(|(album_id, score)| (album_id.to_string(), score))
+            .collect();
+        signals.artist_scores = artist_best;
+        signals
     }
 
     fn begin_scan(&mut self, folder: String) -> Result<(), CommandError> {
@@ -2790,6 +2999,50 @@ impl Backend {
         self.refresh_queue_rows();
     }
 
+    fn recommendation_candidates(
+        &self,
+        entries: &[(String, Vec<usize>, AlbumCard)],
+    ) -> Vec<AlbumCandidate> {
+        entries
+            .iter()
+            .map(|(_, indices, card)| {
+                let mut favorite_count = 0usize;
+                let mut added_at_ms = 0u64;
+                let mut play_count = 0u64;
+                let mut completed_count = 0u64;
+                let mut last_played_at = 0u64;
+                for &index in indices {
+                    let track = &self.library[index].track;
+                    if self.favorites.contains(&track.id) {
+                        favorite_count += 1;
+                    }
+                    if let Some(stats) = self.recommendation.track_stats.get(&track.id) {
+                        play_count = play_count.saturating_add(stats.play_count);
+                        completed_count = completed_count.saturating_add(stats.completed_count);
+                        last_played_at = last_played_at.max(stats.last_played_at);
+                    }
+                    if let Some(added) = self.persist.added_at.get(&track.id).copied()
+                        && added > 0
+                        && (added_at_ms == 0 || added < added_at_ms)
+                    {
+                        added_at_ms = added;
+                    }
+                }
+                AlbumCandidate {
+                    album_id: card.id.clone(),
+                    artist: card.artist.clone(),
+                    track_count: indices.len(),
+                    favorite_count,
+                    added_at_ms,
+                    play_count,
+                    completed_count,
+                    last_played_at,
+                    last_exposed_day: self.recommendation.last_exposed_day(&card.id),
+                }
+            })
+            .collect()
+    }
+
     fn build_home(&mut self) {
         self.clear_list_state();
         self.filtered.clear();
@@ -2797,23 +3050,83 @@ impl Backend {
         let mut plan = ThumbPlan::new();
         self.add_current_to_thumb_plan(&mut plan);
         self.state.has_albums = !entries.is_empty();
-        let hero_index = entries
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, indices, _))| indices.len())
-            .map(|(index, _)| index);
-        if let Some(index) = hero_index {
-            let card = &entries[index].2;
-            let hero_cover = entries[index]
-                .1
+
+        let now = now_secs();
+        let (today_date, today_day) = recommendation::local_date_and_day(now);
+        let candidates = self.recommendation_candidates(&entries);
+        let queue_signals = self.build_queue_signals(&entries, now);
+        let (daily_entries, mut recommendation_changed) = self.recommendation.ensure_daily(
+            now,
+            &today_date,
+            today_day,
+            &candidates,
+            &queue_signals,
+        );
+        if !daily_entries.is_empty() {
+            recommendation_changed |=
+                self.recommendation
+                    .record_exposure(&today_date, today_day, &daily_entries);
+        }
+        if recommendation_changed {
+            self.save_recommendation();
+        }
+        self.state.recommend_date = today_date;
+        self.state.has_recommendations = !daily_entries.is_empty();
+        self.state.recommend_recent.clear();
+        self.state.recommend_rediscover.clear();
+        self.state.recommend_favorite.clear();
+        self.state.recommend_explore.clear();
+        for entry in &daily_entries {
+            let Some((_, indices, card)) = entries
+                .iter()
+                .find(|(_, _, card)| card.id == entry.album_id)
+            else {
+                continue;
+            };
+            self.plan_indices_cover(indices, THUMB_GRID_SIDE, 0, &mut plan);
+            let row = RecommendedAlbumRow {
+                id: card.id.clone(),
+                title: card.title.clone(),
+                artist: card.artist.clone(),
+                count: card.count.clone(),
+                category: entry.category.key().to_string(),
+                reason: entry.reason.label().to_string(),
+                cover: card.cover.clone(),
+                has_cover: card.has_cover,
+            };
+            match entry.category {
+                RecommendationCategory::Recent => self.state.recommend_recent.push(row),
+                RecommendationCategory::Rediscover => self.state.recommend_rediscover.push(row),
+                RecommendationCategory::Favorite => self.state.recommend_favorite.push(row),
+                RecommendationCategory::Explore => self.state.recommend_explore.push(row),
+            }
+        }
+        self.state.has_rec_recent = !self.state.recommend_recent.is_empty();
+        self.state.has_rec_rediscover = !self.state.recommend_rediscover.is_empty();
+        self.state.has_rec_favorite = !self.state.recommend_favorite.is_empty();
+        self.state.has_rec_explore = !self.state.recommend_explore.is_empty();
+
+        let hero = daily_entries.first().and_then(|entry| {
+            entries
+                .iter()
+                .find(|(_, _, card)| card.id == entry.album_id)
+                .map(|(_, indices, card)| (entry, indices, card))
+        });
+        if let Some((entry, indices, card)) = hero {
+            let hero_cover = indices
                 .iter()
                 .copied()
                 .find_map(|track| display_cover(&self.library[track], THUMB_DETAIL_SIDE));
-            self.plan_indices_cover(&entries[index].1, THUMB_DETAIL_SIDE, 0, &mut plan);
+            self.plan_indices_cover(indices, THUMB_DETAIL_SIDE, 0, &mut plan);
             self.state.hero_album = card.id.clone();
             self.state.hero_title = card.title.clone();
             self.state.hero_artist = card.artist.clone();
-            self.state.hero_note = format!("本地专辑 · 收录 {} · 原生播放", card.count);
+            self.state.hero_note = format!(
+                "{} · {} · 收录 {} · 原生播放",
+                entry.category.label(),
+                entry.reason.label(),
+                card.count
+            );
             self.state.has_hero_cover = hero_cover.is_some();
             self.state.hero_cover = hero_cover
                 .map(|path| MediaSource::file(&path))
@@ -2822,7 +3135,11 @@ impl Backend {
             self.state.hero_album.clear();
             self.state.hero_title = "Sulafat".into();
             self.state.hero_artist = "天琴 · 音乐播放器".into();
-            self.state.hero_note = "扫描音乐文件夹后，你的专辑会出现在这里。".into();
+            self.state.hero_note = if entries.is_empty() {
+                "扫描音乐文件夹后，你的专辑会出现在这里。".into()
+            } else {
+                "当前没有可推荐的本地专辑。".into()
+            };
             self.state.has_hero_cover = false;
             self.state.hero_cover = MediaSource::new("");
         }
@@ -2853,32 +3170,11 @@ impl Backend {
         self.state.recent = recent_rows;
         self.recent_plan = recent_plan;
 
-        // Daily picks: a stable, date-seeded selection from the local library.
-        let day = now_secs() / 86_400;
-        let mut picks: Vec<usize> = (0..self.library.len()).collect();
-        picks.sort_by_key(|&index| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            day.hash(&mut hasher);
-            self.library[index].track.id.hash(&mut hasher);
-            hasher.finish()
-        });
-        picks.truncate(MAX_DAILY);
-        let daily_rows: Vec<TrackRow> = picks
-            .iter()
-            .enumerate()
-            .map(|(offset, &index)| self.make_row(index, offset))
-            .collect();
-        self.state.has_daily = !daily_rows.is_empty();
-        self.state.daily = daily_rows;
-        self.daily_plan = picks;
         self.state.page_label = "第 1 / 1 页".into();
         self.state.status = if self.library.is_empty() {
             "曲库为空。去设置里选择音乐文件夹，或点“重新扫描”。".into()
         } else {
-            format!(
-                "推荐 · 最近播放 · 每日推荐 · 共 {} 首本地歌曲",
-                self.library.len()
-            )
+            format!("今日推荐 · 最近播放 · 共 {} 首本地歌曲", self.library.len())
         };
     }
 
@@ -3478,6 +3774,7 @@ impl Backend {
         };
         self.base_position_ms = 0;
         self.current_duration_ms = track.duration_ms;
+        self.current_play_completed = false;
         audio
             .load(&audio_path, 0)
             .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
@@ -3518,7 +3815,12 @@ impl Backend {
         self.persist.recent.retain(|id| id != &track.id);
         self.persist.recent.insert(0, track.id.clone());
         self.persist.recent.truncate(MAX_RECENT);
+        self.sync_queue_snapshot(true);
         self.save_persist();
+        if self.by_id.contains_key(&track.id) {
+            self.recommendation.record_play_start(&track.id, now_secs());
+            self.save_recommendation();
+        }
         if let Some(index) = self.by_id.get(&track.id).copied() {
             let item = &self.library[index];
             if let Some(cover) = display_cover(item, THUMB_DETAIL_SIDE) {
@@ -4645,7 +4947,9 @@ impl Backend {
         };
         let playing = audio.playing;
         let resume_ms = audio.resume_ms;
-        self.queue.replace(vec![track], 0);
+        self.queue
+            .replace_with_origin(vec![track], QueueOrigin::AutoQueue, 0);
+        self.save_queue_state(false);
         match self.load_track(playing, false) {
             Ok(()) => {
                 if resume_ms > 0 {
@@ -7834,6 +8138,7 @@ impl lilt::Engine for Backend {
         while let Ok(event) = self.audio_events.try_recv() {
             match event {
                 AudioEvent::Ended => {
+                    self.record_current_completion();
                     if self.queue.next_index(true).is_some() {
                         if let Err(error) = self.load_current() {
                             self.state.feedback = error.message.clone();
@@ -7898,6 +8203,7 @@ impl lilt::Engine for Backend {
         }
         if self.state.has_current {
             let position = self.publish_progress();
+            self.maybe_record_listen_completion(position);
             self.sync_lyrics(position);
         }
     }
@@ -8221,7 +8527,9 @@ impl lilt::Commands for Backend {
                 "所选曲目已不在当前列表中",
             ));
         }
-        self.queue.replace(tracks, 0);
+        self.queue
+            .replace_with_origin(tracks, QueueOrigin::UserAdded, 0);
+        self.save_queue_state(true);
         self.load_current()
     }
 
@@ -8246,7 +8554,9 @@ impl lilt::Commands for Backend {
                     .position(|track| track.id == self.library[local_index].track.id)
                     .unwrap_or(0);
                 if !tracks.is_empty() {
-                    self.queue.replace(tracks, start);
+                    self.queue
+                        .replace_with_origin(tracks, QueueOrigin::UserAdded, start);
+                    self.save_queue_state(true);
                     return self.load_current();
                 }
             } else if let Some(record) = &item.online {
@@ -8260,7 +8570,9 @@ impl lilt::Commands for Backend {
             .map(|index| self.library[*index].track.clone())
             .collect();
         if let Some(start) = tracks.iter().position(|track| track.id == id) {
-            self.queue.replace(tracks, start);
+            self.queue
+                .replace_with_origin(tracks, QueueOrigin::UserAdded, start);
+            self.save_queue_state(true);
             return self.load_current();
         }
         if let Some(record) = self
@@ -8288,10 +8600,13 @@ impl lilt::Commands for Backend {
         };
         let track = self.library[index].track.clone();
         if self.queue.is_empty() {
-            self.queue.replace(vec![track], 0);
+            self.queue
+                .replace_with_origin(vec![track], QueueOrigin::UserAdded, 0);
+            self.save_queue_state(true);
             self.load_current()?;
         } else {
-            self.queue.append(track);
+            self.queue.append_with_origin(track, QueueOrigin::UserAdded);
+            self.save_queue_state(true);
             self.refresh_queue_rows();
             self.state.feedback = "已加入播放队列".into();
         }
@@ -8314,7 +8629,13 @@ impl lilt::Commands for Backend {
         if tracks.is_empty() {
             return Err(CommandError::new("unknown_album", "没有找到这张专辑"));
         }
-        self.queue.replace(tracks, 0);
+        let origin = if self.state.page == Page::Home && album == self.state.hero_album {
+            QueueOrigin::Recommendation
+        } else {
+            QueueOrigin::AlbumPlayback
+        };
+        self.queue.replace_with_origin(tracks, origin, 0);
+        self.save_queue_state(true);
         self.load_current()
     }
 
@@ -8343,7 +8664,13 @@ impl lilt::Commands for Backend {
             .iter()
             .map(|index| self.library[*index].track.clone())
             .collect();
-        self.queue.replace(tracks, 0);
+        let origin = match self.state.page {
+            Page::Album => QueueOrigin::AlbumPlayback,
+            Page::PlaylistDetail => QueueOrigin::PlaylistPlayback,
+            _ => QueueOrigin::UserAdded,
+        };
+        self.queue.replace_with_origin(tracks, origin, 0);
+        self.save_queue_state(true);
         self.load_current()
     }
 
@@ -8357,21 +8684,45 @@ impl lilt::Commands for Backend {
         let Some(start) = tracks.iter().position(|track| track.id == id) else {
             return Err(CommandError::new("no_selection", "最近播放中没有这首歌"));
         };
-        self.queue.replace(tracks, start);
+        self.queue
+            .replace_with_origin(tracks, QueueOrigin::UserAdded, start);
+        self.save_queue_state(true);
         self.load_current()
     }
 
-    fn play_daily(&mut self, id: String) -> Result<(), CommandError> {
+    fn play_recommendation_group(&mut self, category: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let tracks: Vec<Track> = self
-            .daily_plan
-            .iter()
-            .map(|&i| self.library[i].track.clone())
-            .collect();
-        let Some(start) = tracks.iter().position(|track| track.id == id) else {
-            return Err(CommandError::new("no_selection", "每日推荐中没有这首歌"));
+        let rows = match category.as_str() {
+            "recent" => self.state.recommend_recent.clone(),
+            "rediscover" => self.state.recommend_rediscover.clone(),
+            "favorite" => self.state.recommend_favorite.clone(),
+            "explore" => self.state.recommend_explore.clone(),
+            _ => Vec::new(),
         };
-        self.queue.replace(tracks, start);
+        let mut tracks = Vec::new();
+        for row in rows {
+            let Ok((_, mut indices)) = self.resolve_album(&row.id) else {
+                continue;
+            };
+            indices.sort_by(|&a, &b| {
+                let ia = &self.library[a];
+                let ib = &self.library[b];
+                (ia.track_no, ia.fields.title_sort.as_str())
+                    .cmp(&(ib.track_no, ib.fields.title_sort.as_str()))
+            });
+            for index in indices {
+                tracks.push(self.library[index].track.clone());
+            }
+        }
+        if tracks.is_empty() {
+            return Err(CommandError::new(
+                "empty_recommendation",
+                "这一组暂时没有可播放的专辑",
+            ));
+        }
+        self.queue
+            .replace_with_origin(tracks, QueueOrigin::Recommendation, 0);
+        self.save_queue_state(true);
         self.load_current()
     }
 
@@ -8575,7 +8926,9 @@ impl lilt::Commands for Backend {
                 "歌单里还没有可播放的歌曲",
             ));
         }
-        self.queue.replace(tracks, 0);
+        self.queue
+            .replace_with_origin(tracks, QueueOrigin::PlaylistPlayback, 0);
+        self.save_queue_state(true);
         self.load_current()
     }
 
@@ -8690,10 +9043,17 @@ impl lilt::Commands for Backend {
             return Ok(());
         }
         let current = self.queue.current_index();
-        let mut tagged: Vec<(usize, Track)> =
-            self.queue.items().iter().cloned().enumerate().collect();
+        let mut tagged: Vec<(usize, Track, QueueOrigin)> = self
+            .queue
+            .items()
+            .iter()
+            .cloned()
+            .zip(self.queue.origins().iter().copied())
+            .enumerate()
+            .map(|(index, (track, origin))| (index, track, origin))
+            .collect();
         match key {
-            SortKey::Title => tagged.sort_by(|(_, a), (_, b)| {
+            SortKey::Title => tagged.sort_by(|(_, a, _), (_, b, _)| {
                 let fa = search_fields(&a.title, &a.artist, &a.album);
                 let fb = search_fields(&b.title, &b.artist, &b.album);
                 sort_rank(&a.title)
@@ -8701,7 +9061,7 @@ impl lilt::Commands for Backend {
                     .then_with(|| fa.title_sort.cmp(&fb.title_sort))
                     .then_with(|| fa.artist_sort.cmp(&fb.artist_sort))
             }),
-            SortKey::Artist => tagged.sort_by(|(_, a), (_, b)| {
+            SortKey::Artist => tagged.sort_by(|(_, a, _), (_, b, _)| {
                 let fa = search_fields(&a.title, &a.artist, &a.album);
                 let fb = search_fields(&b.title, &b.artist, &b.album);
                 sort_rank(a.display_artist())
@@ -8709,16 +9069,24 @@ impl lilt::Commands for Backend {
                     .then_with(|| fa.artist_sort.cmp(&fb.artist_sort))
                     .then_with(|| fa.title_sort.cmp(&fb.title_sort))
             }),
-            SortKey::Added => tagged.sort_by_key(|(_, a)| std::cmp::Reverse(self.added_at(&a.id))),
-            SortKey::FavoriteTime => tagged.sort_by(|(_, a), (_, b)| {
+            SortKey::Added => {
+                tagged.sort_by_key(|(_, a, _)| std::cmp::Reverse(self.added_at(&a.id)));
+            }
+            SortKey::FavoriteTime => tagged.sort_by(|(_, a, _), (_, b, _)| {
                 self.favorite_time(&b.id).cmp(&self.favorite_time(&a.id))
             }),
         }
         let start = current
-            .and_then(|current| tagged.iter().position(|(index, _)| *index == current))
+            .and_then(|current| tagged.iter().position(|(index, _, _)| *index == current))
             .unwrap_or(0);
-        let items: Vec<Track> = tagged.into_iter().map(|(_, track)| track).collect();
-        self.queue.replace(items, start);
+        let mut items = Vec::with_capacity(tagged.len());
+        let mut origins = Vec::with_capacity(tagged.len());
+        for (_, track, origin) in tagged {
+            items.push(track);
+            origins.push(origin);
+        }
+        self.queue.replace_with_origins(items, origins, start);
+        self.save_queue_state(true);
         self.queue_page = start / QUEUE_PAGE_SIZE;
         self.refresh_queue_rows();
         Ok(())
@@ -8730,6 +9098,7 @@ impl lilt::Commands for Backend {
             return Err(CommandError::new("no_selection", "播放队列中没有这个位置"));
         }
         self.queue.play_index(position as usize);
+        self.save_queue_state(true);
         self.load_current()
     }
 
@@ -8742,8 +9111,9 @@ impl lilt::Commands for Backend {
         let current = self.queue.current_index();
         let was_playing = self.state.playing;
         let mut items = self.queue.items().to_vec();
+        let mut origins = self.queue.origins().to_vec();
         if items.len() == 1 {
-            self.queue.replace(Vec::new(), 0);
+            self.queue.replace_with_origins(Vec::new(), Vec::new(), 0);
             self.queue.stop();
             if let Some(audio) = &self.audio {
                 let _ = audio.stop();
@@ -8752,19 +9122,22 @@ impl lilt::Commands for Backend {
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
             self.state.has_current = false;
             self.state.playing = false;
+            self.save_queue_state(true);
             self.refresh_queue_rows();
             return Ok(());
         }
         items.remove(index);
+        origins.remove(index);
         match current {
             Some(current) if index == current => {
                 if index < items.len() {
-                    self.queue.replace(items, index);
+                    self.queue.replace_with_origins(items, origins, index);
+                    self.save_queue_state(true);
                     self.load_current_with_playback(was_playing)?;
                 } else {
                     // Removing the last (playing or paused) item leaves no next
                     // track; stop instead of jumping back to the previous one.
-                    self.queue.replace(items, current);
+                    self.queue.replace_with_origins(items, origins, current);
                     self.queue.stop();
                     if let Some(audio) = &self.audio {
                         let _ = audio.stop();
@@ -8773,6 +9146,7 @@ impl lilt::Commands for Backend {
                     self.online_play_generation = self.online_play_generation.wrapping_add(1);
                     self.state.has_current = false;
                     self.state.playing = false;
+                    self.save_queue_state(true);
                     self.refresh_queue_rows();
                 }
             }
@@ -8782,13 +9156,15 @@ impl lilt::Commands for Backend {
                 } else {
                     current
                 };
-                self.queue.replace(items, new_current);
+                self.queue.replace_with_origins(items, origins, new_current);
+                self.save_queue_state(true);
                 self.refresh_queue_rows();
             }
             None => {
                 let len = items.len();
-                self.queue.replace(items, len);
+                self.queue.replace_with_origins(items, origins, len);
                 self.queue.stop();
+                self.save_queue_state(true);
                 self.refresh_queue_rows();
             }
         }
@@ -8808,14 +9184,17 @@ impl lilt::Commands for Backend {
         let current = self.queue.current_index();
         let target = target as usize;
         let mut items = self.queue.items().to_vec();
+        let mut origins = self.queue.origins().to_vec();
         items.swap(index, target);
+        origins.swap(index, target);
         let start = match current {
             Some(current) if current == index => target,
             Some(current) if current == target => index,
             Some(current) => current,
             None => items.len(),
         };
-        self.queue.replace(items, start);
+        self.queue.replace_with_origins(items, origins, start);
+        self.save_queue_state(true);
         self.refresh_queue_rows();
         Ok(())
     }
@@ -8827,17 +9206,34 @@ impl lilt::Commands for Backend {
             return Ok(());
         }
         let current = self.queue.current_index();
-        let mut tagged: Vec<(usize, Track)> =
-            self.queue.items().iter().cloned().enumerate().collect();
+        let mut tagged: Vec<(usize, Track, QueueOrigin)> = self
+            .queue
+            .items()
+            .iter()
+            .cloned()
+            .zip(self.queue.origins().iter().copied())
+            .enumerate()
+            .map(|(index, (track, origin))| (index, track, origin))
+            .collect();
         let item = tagged.remove(from as usize);
         tagged.insert(to as usize, item);
-        let start = current
-            .and_then(|current| tagged.iter().position(|(original, _)| *original == current));
-        let items: Vec<Track> = tagged.into_iter().map(|(_, track)| track).collect();
-        self.queue.replace(items, start.unwrap_or(len.max(1)));
+        let start = current.and_then(|current| {
+            tagged
+                .iter()
+                .position(|(original, _, _)| *original == current)
+        });
+        let mut items = Vec::with_capacity(tagged.len());
+        let mut origins = Vec::with_capacity(tagged.len());
+        for (_, track, origin) in tagged {
+            items.push(track);
+            origins.push(origin);
+        }
+        self.queue
+            .replace_with_origins(items, origins, start.unwrap_or(len.max(1)));
         if start.is_none() {
             self.queue.stop();
         }
+        self.save_queue_state(true);
         self.refresh_queue_rows();
         Ok(())
     }
@@ -8918,6 +9314,7 @@ impl lilt::Commands for Backend {
     fn next_track(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
         if self.queue.next_index(false).is_some() {
+            self.save_queue_state(true);
             self.load_current()?;
         }
         Ok(())
@@ -8926,6 +9323,7 @@ impl lilt::Commands for Backend {
     fn previous_track(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
         if self.queue.previous_index().is_some() {
+            self.save_queue_state(true);
             self.load_current()?;
         }
         Ok(())
@@ -8941,6 +9339,7 @@ impl lilt::Commands for Backend {
             PlayMode::RepeatOne => PlaybackMode::RepeatOne,
             PlayMode::Shuffle => PlaybackMode::Shuffle,
         };
+        self.save_queue_state(false);
         Ok(())
     }
 
@@ -11359,6 +11758,174 @@ mod tests {
         assert_eq!(load_persist_from(&path).playlists.len(), 1);
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{ not json");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_persistence_round_trips_and_old_state_defaults_to_empty() {
+        let mut persist = Persist::default();
+        persist.queue_tracks = vec![test_track("a", "A")];
+        persist.queue_origins = vec![QueueOrigin::AlbumPlayback];
+        persist.queue_current = Some(0);
+        persist.play_mode = Some(PlayMode::Shuffle);
+        persist.queue_touched_at = 123;
+        let json = serde_json::to_string(&persist).unwrap();
+        let restored: Persist = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.queue_tracks.len(), 1);
+        assert_eq!(restored.queue_tracks[0].id, "a");
+        assert_eq!(restored.queue_origins, vec![QueueOrigin::AlbumPlayback]);
+        assert_eq!(restored.queue_current, Some(0));
+        assert_eq!(restored.play_mode, Some(PlayMode::Shuffle));
+        assert_eq!(restored.queue_touched_at, 123);
+
+        let legacy: Persist = serde_json::from_str("{}").unwrap();
+        assert!(legacy.queue_tracks.is_empty());
+        assert!(legacy.queue_origins.is_empty());
+        assert_eq!(legacy.queue_current, None);
+        assert_eq!(legacy.play_mode, None);
+        assert_eq!(legacy.queue_touched_at, 0);
+    }
+
+    #[test]
+    fn queue_snapshot_mirrors_local_tracks_and_restores_order_current_and_mode() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.library = vec![
+            test_indexed(test_track("local-a", "A")),
+            test_indexed(test_track("local-b", "B")),
+        ];
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        let mut online = test_track("remote-only", "Remote");
+        online.origin = TrackOrigin::Remote {
+            plugin: "test".into(),
+            provider: "test".into(),
+            item_id: "remote-only".into(),
+        };
+        backend.queue.replace_with_origins(
+            vec![
+                backend.library[0].track.clone(),
+                online,
+                backend.library[1].track.clone(),
+            ],
+            vec![
+                QueueOrigin::UserAdded,
+                QueueOrigin::AutoQueue,
+                QueueOrigin::AlbumPlayback,
+            ],
+            2,
+        );
+        backend.queue.set_mode(PlayMode::Shuffle);
+        assert!(backend.sync_queue_snapshot(true));
+        assert_eq!(
+            backend
+                .persist
+                .queue_tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["local-a", "local-b"]
+        );
+        assert_eq!(
+            backend.persist.queue_origins,
+            vec![QueueOrigin::UserAdded, QueueOrigin::AlbumPlayback]
+        );
+        assert_eq!(backend.persist.queue_current, Some(1));
+        assert_eq!(backend.persist.play_mode, Some(PlayMode::Shuffle));
+        assert!(backend.persist.queue_touched_at > 0);
+
+        let mut restored = Backend::default();
+        restored.persist = backend.persist.clone();
+        restored.restore_queue_from_persist();
+        assert_eq!(restored.queue.len(), 2);
+        assert_eq!(restored.queue.current().unwrap().id, "local-b");
+        assert_eq!(
+            restored.queue.origins(),
+            &[QueueOrigin::UserAdded, QueueOrigin::AlbumPlayback]
+        );
+        assert_eq!(restored.queue.mode(), PlayMode::Shuffle);
+        assert_eq!(restored.state.play_mode, PlaybackMode::Shuffle);
+    }
+
+    #[test]
+    fn queue_signals_distinguish_origins_and_multi_track_albums() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut a1 = test_track("a1", "A1");
+        a1.artist = "Artist A".into();
+        a1.album = "Album A".into();
+        let mut a2 = test_track("a2", "A2");
+        a2.artist = "Artist A".into();
+        a2.album = "Album A".into();
+        let mut b1 = test_track("b1", "B1");
+        b1.artist = "Artist B".into();
+        b1.album = "Album B".into();
+        backend.library = vec![test_indexed(a1), test_indexed(a2), test_indexed(b1)];
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        let now = 5_000_000u64;
+        backend.persist.queue_touched_at = now;
+        let tracks: Vec<Track> = backend
+            .library
+            .iter()
+            .map(|item| item.track.clone())
+            .collect();
+        backend.queue.replace_with_origins(
+            tracks,
+            vec![
+                QueueOrigin::PlaylistPlayback,
+                QueueOrigin::PlaylistPlayback,
+                QueueOrigin::UserAdded,
+            ],
+            2,
+        );
+        let entries = backend.album_entries();
+        let album_a = entries
+            .iter()
+            .find(|(_, _, card)| card.title == "Album A")
+            .unwrap()
+            .2
+            .id
+            .clone();
+        let album_b = entries
+            .iter()
+            .find(|(_, _, card)| card.title == "Album B")
+            .unwrap()
+            .2
+            .id
+            .clone();
+        let signals = backend.build_queue_signals(&entries, now);
+        assert_eq!(signals.current_album.as_deref(), Some(album_b.as_str()));
+        assert_eq!(signals.album_scores.get(&album_a).copied(), Some(75.0));
+        assert_eq!(signals.album_scores.get(&album_b).copied(), Some(90.0));
+        assert!(
+            (signals
+                .artist_scores
+                .get(&recommendation::artist_key("Artist A"))
+                .copied()
+                .unwrap()
+                - 70.0 * 60.0 / 90.0)
+                .abs()
+                < 0.001
+        );
+        assert_eq!(
+            signals
+                .artist_scores
+                .get(&recommendation::artist_key("Artist B"))
+                .copied(),
+            Some(60.0)
+        );
+        assert!(signals.queued_albums.contains(&album_a));
+        assert!(signals.queued_albums.contains(&album_b));
+        assert_eq!(signals.age_secs, 0);
+        assert!(!signals.shuffle);
     }
 
     #[test]

@@ -196,6 +196,26 @@ pub mod lilt {
         pub has_cover: bool,
     }
 
+    /// One album in the deterministic daily recommendation section.
+    #[value]
+    pub struct RecommendedAlbumRow {
+        pub id: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub count: String,
+        /// Category key: recent, rediscover, favorite or explore.
+        #[content]
+        pub category: String,
+        /// Human-readable reason shown on the card and hero.
+        #[content]
+        pub reason: String,
+        pub cover: MediaSource,
+        pub has_cover: bool,
+    }
+
     /// One artist card.
     #[value]
     pub struct ArtistRow {
@@ -346,7 +366,13 @@ pub mod lilt {
         #[keyed(id)]
         pub recent: Vec<TrackRow>,
         #[keyed(id)]
-        pub daily: Vec<TrackRow>,
+        pub recommend_recent: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub recommend_rediscover: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub recommend_favorite: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub recommend_explore: Vec<RecommendedAlbumRow>,
         #[keyed(id)]
         pub playlists: Vec<PlaylistRow>,
         #[keyed(id)]
@@ -390,7 +416,13 @@ pub mod lilt {
         pub has_albums: bool,
         pub has_artists: bool,
         pub has_recent: bool,
-        pub has_daily: bool,
+        pub has_recommendations: bool,
+        pub has_rec_recent: bool,
+        pub has_rec_rediscover: bool,
+        pub has_rec_favorite: bool,
+        pub has_rec_explore: bool,
+        #[content]
+        pub recommend_date: String,
         pub has_playlists: bool,
         pub has_queue: bool,
         pub has_current: bool,
@@ -659,8 +691,9 @@ pub mod lilt {
         fn play_first(&mut self) -> Result<(), CommandError>;
         /// Play one of the recently played tracks, queuing the recent list.
         fn play_recent(&mut self, id: String) -> Result<(), CommandError>;
-        /// Play one of today's picks, queuing today's list.
-        fn play_daily(&mut self, id: String) -> Result<(), CommandError>;
+        /// Play all albums in one daily recommendation group
+        /// (recent, rediscover, favorite or explore).
+        fn play_recommendation_group(&mut self, category: String) -> Result<(), CommandError>;
         fn toggle_favorite(&mut self, id: String) -> Result<(), CommandError>;
         /// Show the source details panel for a track row.
         fn open_source_detail(&mut self, id: String) -> Result<(), CommandError>;

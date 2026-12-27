@@ -74,9 +74,23 @@ impl PlayMode {
     }
 }
 
+/// Where a queue entry came from. This is kept per item so the local
+/// recommendation engine can tell deliberate user choices from playback that
+/// was queued by an album/playlist or generated automatically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueOrigin {
+    #[default]
+    UserAdded,
+    AlbumPlayback,
+    PlaylistPlayback,
+    Recommendation,
+    AutoQueue,
+}
+
 #[derive(Clone, Debug)]
 pub struct Queue {
     items: Vec<Track>,
+    origins: Vec<QueueOrigin>,
     current: Option<usize>,
     mode: PlayMode,
     shuffle_remaining: Vec<usize>,
@@ -88,6 +102,7 @@ impl Default for Queue {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            origins: Vec::new(),
             current: None,
             mode: PlayMode::default(),
             shuffle_remaining: Vec::new(),
@@ -100,6 +115,10 @@ impl Default for Queue {
 impl Queue {
     pub fn items(&self) -> &[Track] {
         &self.items
+    }
+
+    pub fn origins(&self) -> &[QueueOrigin] {
+        &self.origins
     }
 
     pub fn len(&self) -> usize {
@@ -133,7 +152,24 @@ impl Queue {
     }
 
     pub fn replace(&mut self, items: Vec<Track>, start: usize) {
+        let origins = vec![QueueOrigin::UserAdded; items.len()];
+        self.replace_with_origins(items, origins, start);
+    }
+
+    pub fn replace_with_origin(&mut self, items: Vec<Track>, origin: QueueOrigin, start: usize) {
+        let origins = vec![origin; items.len()];
+        self.replace_with_origins(items, origins, start);
+    }
+
+    pub fn replace_with_origins(
+        &mut self,
+        items: Vec<Track>,
+        mut origins: Vec<QueueOrigin>,
+        start: usize,
+    ) {
+        origins.resize(items.len(), QueueOrigin::UserAdded);
         self.items = items;
+        self.origins = origins;
         self.current = if start < self.items.len() {
             Some(start)
         } else {
@@ -143,7 +179,12 @@ impl Queue {
     }
 
     pub fn append(&mut self, track: Track) {
+        self.append_with_origin(track, QueueOrigin::UserAdded);
+    }
+
+    pub fn append_with_origin(&mut self, track: Track, origin: QueueOrigin) {
         self.items.push(track);
+        self.origins.push(origin);
         self.reset_shuffle();
     }
 
@@ -409,6 +450,23 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q.items()[1].id, "b");
         assert_eq!(q.current_index(), Some(0));
+    }
+
+    #[test]
+    fn queue_origins_stay_aligned_when_replacing_and_appending() {
+        let mut q = Queue::default();
+        q.replace_with_origin(vec![track("a"), track("b")], QueueOrigin::AlbumPlayback, 1);
+        q.append_with_origin(track("c"), QueueOrigin::UserAdded);
+        assert_eq!(
+            q.origins(),
+            &[
+                QueueOrigin::AlbumPlayback,
+                QueueOrigin::AlbumPlayback,
+                QueueOrigin::UserAdded
+            ]
+        );
+        q.replace(vec![track("x")], 0);
+        assert_eq!(q.origins(), &[QueueOrigin::UserAdded]);
     }
 
     #[test]

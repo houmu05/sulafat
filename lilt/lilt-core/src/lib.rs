@@ -327,7 +327,7 @@ delegate_commands! {
     fn play_album(album: String);
     fn play_first();
     fn play_recent(id: String);
-    fn play_daily(id: String);
+    fn play_recommendation_group(category: String);
     fn toggle_favorite(id: String);
     fn open_source_detail(id: String);
     fn close_source_detail();
