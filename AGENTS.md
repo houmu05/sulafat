@@ -20,7 +20,7 @@
 - 无新增（本版为 FIX-017、FIX-018 的发布准备与验证归档）。
 
 **修复**
-- 版本与文档基线同步到 `v0.4.1-alpha.3`：`lilt/Bern.toml` 应用版本、`scripts/build-windows-beta.ps1` 默认标签、`.github/workflows/multiplatform-beta.yml` 默认版本与说明；`docs/BETA-RELEASE.md` 更新为 alpha.3 验收记录，上一版归档到 `docs/BETA-RELEASE-0.4.1-alpha.2.md`；AGENTS §2/§5/§6.1/§6.3/§7/§8/§9 与 TODO 状态同步（影响范围：版本、发布脚本、CI 配置与文档；验证口径：`cargo fmt -p lilt-backend --check`、离线 `cargo test --locked --offline --workspace` **100 passed / 2 ignored**、`bern check --target windows` **42 components / 1 window**、`bern build --target windows --release` 通过；本地打包脚本在隔离冒烟阶段被本机已运行的安装版实例（持有 `Local\Bern.dev.lilt.player` 互斥锁）阻塞，未终止该进程，**本地 alpha.3 ZIP 未产出**，由 CI 干净 runner 构建；已推送 tag `v0.4.1-alpha.3`，CI 结果待补）。
+- 版本与文档基线同步到 `v0.4.1-alpha.3`：`lilt/Bern.toml` 应用版本、`scripts/build-windows-beta.ps1` 默认标签、`.github/workflows/multiplatform-beta.yml` 默认版本与说明；`docs/BETA-RELEASE.md` 更新为 alpha.3 验收记录，上一版归档到 `docs/BETA-RELEASE-0.4.1-alpha.2.md`；AGENTS §2/§5/§6.1/§6.3/§7/§8/§9 与 TODO 状态同步（影响范围：版本、发布脚本、CI 配置与文档；验证口径：`cargo fmt -p lilt-backend --check`、离线 `cargo test --locked --offline --workspace` **100 passed / 2 ignored**、`bern check --target windows` **42 components / 1 window**、`bern build --target windows --release` 通过；在短 Windows `TEMP`（`C:\Users\houmu\s3`，Git Bash 默认 `TEMP=/tmp` 不可用）且本机无运行中 Sulafat 实例时，`pwsh -File scripts/build-windows-beta.ps1 -Version 0.4.1-alpha.3` 本地打包与隔离冒烟通过（`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:01; paused=True; resumed=True; lua=已加载 · API v1; screenshot=115412 bytes`，ZIP 7,058,357 bytes / SHA-256 `49097221058d28e753ef871c0807abcee2acb301046d5fc5491a0886808000e1`）；已推送 tag `v0.4.1-alpha.3`（提交 `faadb69`）触发 CI run **52074509809**，结果待 CI 完成）。
 
 ## 2026-12-27 修复黑胶 VIP 账号被误判为免费导致无损下载降为 192 kbps MP3
 
@@ -358,7 +358,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta
 - 自打包直接调用 `scripts/build-windows-beta.ps1` 并可用 `-Version` 指定标签；原 `package-test.cmd` 与 `scripts/package-windows-test.ps1` 已于 2026-12-27 删除。不传 `-Version` 时使用脚本默认标签，同名发布会被拒绝覆盖。
 - 隔离冒烟覆盖：扫描 3 首 WAV 夹具（3 首歌曲 / 1 张专辑）、确认 `backend_revision>0`、播放并确认进度推进、通过原生控件暂停/继续、切到随机播放并确认 `play_mode`/标签、启用/关闭 Lua 并列出示例插件、截取窗口 PNG。**不触网，不需要网易云账号**。
 - 冒烟脚本把 stage 复制到短 ASCII 临时目录（如 `%TEMP%\Sulafat-smoke-…`）再用该副本的 `bin\lilt.exe` 启动；这规避长路径 10013/找不到实例，不改变最终 ZIP 内容。
-- 已有同名发布时脚本拒绝覆盖；改 `-Version` 或先确认并清理旧产物。**打包冒烟需要本机没有运行中的 Sulafat 实例**：Bern 单实例互斥锁为全局 `Local\Bern.dev.lilt.player`，若已安装版在运行，打包副本启动即退出（它会把激活消息转发给现有实例），冒烟会读到真实实例状态或空状态；先关闭现有实例再跑脚本。
+- 已有同名发布时脚本拒绝覆盖；改 `-Version` 或先确认并清理旧产物。**打包冒烟有两个前置条件**：一是 `TEMP`/`TMP` 必须是合法的短 Windows 路径（在 Git Bash 下显式传 `TEMP='C:\Users\houmu\s3' TMP='C:\Users\houmu\s3'`，默认的 `TEMP=/tmp` 会让控制 socket/夹具路径不合法，冒烟读到空状态或连到真实实例）；二是本机不能有运行中的 Sulafat 实例——Bern 单实例互斥锁是全局 `Local\Bern.dev.lilt.player`，已安装版运行时打包副本启动即退出并把激活消息转发给现有实例。
 - **脚本含中文字面量，必须保存为 UTF-8 with BOM**（PowerShell 7 的补丁/写文件常会去掉 BOM）；打包与启动路径尽量短（短 ASCII 目录/短 TEMP），Windows 上过长的中文路径会导致 Bern 控制 socket 失败（`os error 10013`）；启动应用用 `UseShellExecute=false`（`ProcessStartInfo`）避免安全警告弹窗阻断自动化。
 
 ### 6.1a 跨平台 GitHub Actions 构建（2026-12-25 起）

@@ -7,8 +7,8 @@
 
 ## 2026-12-27 发布 v0.4.1-alpha.3
 
-- [~] **发布 v0.4.1-alpha.3**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.3`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.3 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.2.md`。验证：离线 `cargo test --locked --offline --workspace` **100 passed / 2 ignored**、`bern check --target windows` **42 components / 1 window**、`bern build --target windows --release` 通过；本地打包脚本的隔离冒烟被本机已运行安装版实例的全局互斥锁 `Local\Bern.dev.lilt.player` 阻塞，**本地 alpha.3 ZIP 未产出**；已推送 tag `v0.4.1-alpha.3`，CI 结果待补。
-- [x] **冒烟前置条件记录**：`AGENTS.md` §6.1 注明打包冒烟前须关闭已运行的 Sulafat 实例，否则副本启动即退出或冒烟连到真实实例。
+- [~] **发布 v0.4.1-alpha.3**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.3`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.3 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.2.md`。验证：离线 `cargo test --locked --offline --workspace` **100 passed / 2 ignored**、`bern check --target windows` **42 components / 1 window**、`bern build --target windows --release` 通过；短 Windows `TEMP` 且无运行中实例时本地打包与隔离冒烟通过（`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:01; paused=True; resumed=True; lua=已加载 · API v1; screenshot=115412 bytes`，ZIP 7,058,357 bytes，SHA-256 `49097221…00e1`）；已推送 tag `v0.4.1-alpha.3`（`faadb69`）触发 CI run **52074509809**，结果待 CI 完成。
+- [x] **冒烟前置条件记录**：`AGENTS.md` §6.1 注明打包冒烟需短 Windows `TEMP`/`TMP`（Git Bash 默认 `TEMP=/tmp` 不行）且本机无运行中的 Sulafat 实例（全局互斥锁 `Local\Bern.dev.lilt.player`）。
 
 ## 2026-12-27 黑胶 VIP 会员判定修复
 
