@@ -5,6 +5,10 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 发布 v0.4.1-alpha.4
+
+- [~] **发布 `v0.4.1-alpha.4`**：`lilt/Bern.toml` 应用版本、`.github/workflows/multiplatform-beta.yml` 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.4`；`docs/BETA-RELEASE.md` 归档为 `docs/BETA-RELEASE-0.4.1-alpha.3.md` 并刷新本版记录。验证：本版仅版本/文档变更，`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **109 passed / 3 ignored**、`cargo deny check` 与 `cargo audit` 通过；**未重跑本地打包与原生界面回归**，CI 产物待 tag 推送后构建。
+
 ## 2026-12-27 清理 clippy 警告并接入 cargo-deny 检查
 
 - [~] **[FEAT-025] 接入 `cargo deny` 依赖审计配置**：新增 `lilt/deny.toml` 许可白名单（0BSD、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2-Clause、BSD-3-Clause、GPL-3.0-or-later、MIT、MPL-2.0、Unicode-3.0、Unlicense、Zlib）；`.tools/cargo` 安装 `cargo-deny 0.22.3`。验证：`cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok`（仅 duplicate 版本 warning，退出码 0）；另装 `cargo-audit 0.23.0`，`cargo audit` 为 **0 vulnerability / 9 unmaintained warning**（chrono、paste、ttf-parser、zbus_names、zvariant 等，均无可用修复升级），退出码 0；**未接入 CI**。

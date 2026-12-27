@@ -1,40 +1,49 @@
-# Sulafat / 天琴 0.4.1-alpha.3 — 多平台原生测试版验证记录
+# Sulafat / 天琴 0.4.1-alpha.4 — 多平台原生测试版验证记录
 
-- 发行标签：`v0.4.1-alpha.3`
-- 应用版本：`0.4.1-alpha.3`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
+- 发行标签：`v0.4.1-alpha.4`
+- 应用版本：`0.4.1-alpha.4`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
 - 平台：Windows x64、Linux x86_64/arm64、Android arm64（GitHub Actions 三平台 CI 构建）
 - 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.1
-- 发布：2026-12-27（Asia/Shanghai），GitHub Release “Sulafat 0.4.1-alpha.3 (multi-platform beta)”（prerelease，CI 完成后更新状态）
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.1-alpha.3>
-- 上一份验收记录：[BETA-RELEASE-0.4.1-alpha.2.md](BETA-RELEASE-0.4.1-alpha.2.md)
+- 发布：2026-12-27（Asia/Shanghai），GitHub Release “Sulafat 0.4.1-alpha.4 (multi-platform beta)”（prerelease，CI 完成后更新状态）
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.1-alpha.4>
+- 上一份验收记录：[BETA-RELEASE-0.4.1-alpha.3.md](BETA-RELEASE-0.4.1-alpha.3.md)
 
-## 1. 本轮变更（更改 ID）
+## 1. 本轮变更（自 v0.4.1-alpha.3 起，更改 ID）
 
 ### 新增功能
 
-- 无新增（本版为 `[FIX-017]` 与 `[FIX-018]` 的发布准备与验证归档）。
+- `[FEAT-016]` 系统“打开方式”/外部音频文件直接播放（`[[app.opens]]` + `LiltEngine::wake` 消费 `take_opened()`）。
+- `[FEAT-017]` Android SAF 媒体库文件夹选择（移除所有文件访问权限；扫描与播放缓存走 `bern::files`，未真机验证）。
+- `[FEAT-018]`/`[FEAT-019]`/`[FEAT-020]`/`[FEAT-021]` 无边框窗口开关与自绘集成顶栏、退出时最小化到系统托盘（首次退出询问、设置可改）、侧栏补充“我喜欢/专辑/艺术家”入口。
+- `[FEAT-022]` 哔哩哔哩 Lua 网关 `sulafat.bilibili`（外部插件仓库，含 WBI 签名、DASH 取流、字幕/LRCLIB 歌词、QR/Cookie 登录）与可选联网测试 `live_bilibili.rs`。
+- `[FEAT-023]`/`[FEAT-024]` 移动端 compact 界面适配（悬浮 Tab Dock、迷你播放条、紧凑搜索/歌单/正在播放布局）与多插件登录平台选择（`select_online_gateway`、设置→账户平台胶囊）。
+- `[FEAT-025]` 接入 `lilt/deny.toml` 与 `cargo deny`/`cargo audit` 依赖审计流程。
 
 ### 修复问题
 
-- `[FIX-017]` **网易云新版富文本 JSON 歌词行原样显示**：`/api/song/lyric/v1` 的 `lrc.lyric` 混入 `{"c":[{"tx":"作词: "},{"tx":"ariiol","li":"...","or":"..."}]}` 这类富文本行时，后端把它当普通歌词显示。`lilt-backend/src/lib.rs` 的 `parse_online_lyrics` 新增 `parse_rich_lyric_line` 预处理：识别 `{"c":[{"tx":...}]}` 行并拼接全部 `tx` 文本（丢弃 `li`/`or`），无时间戳时进入纯文本回退并保留后续普通歌词；行内带 `t` 毫秒时间戳时按 `[mm:ss.mmm]` 还原为时间轴行。修复在解析层完成，覆盖 `sulafat.netease`、`lazer.netease` 等所有经 `parse_online_lyrics_value` 读取 `lrc`/`wordByWord` 的插件，无需修改插件。
-- `[FIX-018]` **黑胶 VIP（`vipType = 110`）被误判为免费账号导致无损下载降为 192 kbps MP3**（外部插件仓库 `sulafat-plugins` 与本机已安装的 `sulafat.netease`，不随本应用发行包分发）：插件 `M.membership` 增加 `vipType == 110 → vip`，并按 `SPlayer-Dev/ncm-api-rs` 的 `vip_info_v2`（`/api/music-vip-membership/client/vip/info`）按到期时间判定有效 `redplus → SVIP`、`associator/musicPackage → VIP`，失败回退 `vipType`。验证见 `TODO.md` 与 `AGENTS.md` 顶部记录。
+- `[FIX-020]` 二维码 Reed-Solomon 纠错码系数方向写反导致扫码器拒识。
+- `[FIX-021]` 相同艺术家不同标签写法被拆成多个条目（按归一化词集合合并）。
+- `[FIX-022]`–`[FIX-025]` 无边框播放页顶部黑条改沉浸、窗口控制按钮与返回按钮改透明、音质下拉改透明胶囊菜单。
+- `[FIX-026]` 移动端紧凑布局窄屏拥挤/控件错位。
+- `[FIX-027]` 长扫码 URL 重新支持（QR 编码器扩展为 Version 1–10 自动选版及多块 RS 交织）。
+- `[FIX-028]` 修复 `cargo clippy --workspace -- -D warnings` 45 处失败并重新格式化。
 
 ## 2. 自动化与本地验证
 
-- `cargo fmt -p lilt-backend --check` 通过（工作区另有一个未跟踪的 `lua` 探针文件，已排除在检查外）。
-- `cargo test --locked --offline --workspace` → **100 passed / 2 ignored**（backend 39、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 3、audio 3；protocol 0）。
-- `bern check --target windows` → **42 components / 1 window**。
-- `bern build --target windows --release` 通过。
-- 短 Windows `TEMP`（如 `C:\Users\houmu\s3`）且本机无运行中 Sulafat 实例时，`pwsh -File scripts/build-windows-beta.ps1 -Version 0.4.1-alpha.3` 本地打包与隔离冒烟通过：`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:01; paused=True; resumed=True; lua=已加载 · API v1; screenshot=115412 bytes`；生成 ZIP `7,058,357 bytes`，SHA-256 `49097221058d28e753ef871c0807abcee2acb301046d5fc5491a0886808000e1`（`artifacts/release/` 暂存，未入库）。
+- `cargo fmt --all --check` 通过。
+- `cargo clippy --locked --offline --workspace -- -D warnings` 通过。
+- `cargo test --locked --offline --workspace` → **109 passed / 3 ignored**（backend 47、lua 51 + 1 ignored、live_netease 1 ignored、live_bilibili 1 ignored、core 4、domain 4、audio 3）。
+- `bern check --target windows` 与 `--target android` → **50 components / 3 windows**（前序记录；本版仅版本号与文档更新，未重跑打包）。
+- `cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok`（仅依赖重复版本 warning）。
+- `cargo audit` → **0 vulnerability / 9 unmaintained warning**（chrono、paste、ttf-parser、zbus_names、zvariant、zvariant_derive，均无可用修复升级）。
 
 ## 3. CI 与发行产物
 
-- 已推送 tag `v0.4.1-alpha.3`（提交 `faadb69`）触发「Multi-platform beta packages」工作流，CI run **52074509809**（<https://github.com/houmu05/sulafat/actions/runs/52074509809>，结果待 CI 完成）。
+- 推送 tag `v0.4.1-alpha.4` 触发「Multi-platform beta packages」工作流；CI run 号与结果待 CI 完成后补充。
 - 预期资产：Windows x64 `setup.exe` / `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
 
 ## 4. 已知限制 / 未验证
 
-- **富文本歌词解析未联网原生复核**：`[FIX-017]` 通过单测覆盖富文本 JSON 行、后续普通歌词与带 `t` 时间戳的还原，但未重拉 `.conf - ariiol` 等曲目在应用界面中实拍确认。
-- **VIP 无损下载未在应用内复测**：`[FIX-018]` 只有插件层联网探针与离线单测，未在播放页/下载按钮上重新点击并检查文件属性；需重载插件或重启应用才生效。
-- **Android / Linux 真机未验证**：仅由 CI 构建各平台产物与做二进制冒烟。
+- 本版发布前未重新执行 Windows 本地打包与隔离冒烟；产物由 GitHub Actions 构建。
+- 无边框窗口、托盘最小化、侧栏导航、移动端 compact 与登录平台选择等界面改动在开发轮仅做隔离实例/静态 DSL 验证，未做全量原生人工回归；Android 真机/模拟器、真实账号扫码/登录态、在线播放与下载未实测。
 - Windows `setup.exe` 未代码签名，SmartScreen 可能提示；本版为预发布 alpha 测试版。
