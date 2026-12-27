@@ -40,6 +40,36 @@ pub(crate) struct HttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
+/// Receives the status line and body chunks while the transport is reading a
+/// response, so callers can stream large media instead of buffering it all.
+pub(crate) trait ResponseSink {
+    fn on_response(
+        &mut self,
+        status: u16,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(), String>;
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), String>;
+}
+
+struct CollectBody {
+    body: Vec<u8>,
+}
+
+impl ResponseSink for CollectBody {
+    fn on_response(
+        &mut self,
+        _status: u16,
+        _headers: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.body.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
 /// Parse an HTTPS URL, rejecting credentials, fragments, non-HTTPS schemes
 /// and syntactically unsafe authorities.
 pub(crate) fn parse_https_target(url: &str) -> Result<HttpsTarget, String> {
@@ -220,7 +250,7 @@ fn prepare_headers(headers: &BTreeMap<String, String>) -> Result<String, String>
     Ok(lines.join("\r\n"))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn parse_response_headers(raw: &str) -> Result<BTreeMap<String, String>, String> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut bytes = 0usize;
@@ -302,12 +332,45 @@ pub(crate) fn request_limited(
     request_with_policy(permissions, request, max_response_body, true)
 }
 
+/// Send one permission-checked request and forward the body to `sink` as it
+/// arrives instead of collecting it in memory.
+pub(crate) fn request_stream_limited(
+    permissions: &Permissions,
+    request: HttpRequest,
+    max_response_body: usize,
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
+    request_sink_with_policy(permissions, request, max_response_body, true, sink)
+}
+
 fn request_with_policy(
     permissions: &Permissions,
     request: HttpRequest,
     max_response_body: usize,
     check_public_dns: bool,
 ) -> Result<HttpResponse, String> {
+    let mut sink = CollectBody { body: Vec::new() };
+    let (status, headers) = request_sink_with_policy(
+        permissions,
+        request,
+        max_response_body,
+        check_public_dns,
+        &mut sink,
+    )?;
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: sink.body,
+    })
+}
+
+fn request_sink_with_policy(
+    permissions: &Permissions,
+    request: HttpRequest,
+    max_response_body: usize,
+    check_public_dns: bool,
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     let target = parse_https_target(&request.url)?;
     authorize_target(permissions, &target)?;
     let method = request.method.to_ascii_uppercase();
@@ -330,6 +393,7 @@ fn request_with_policy(
         &header_text,
         &request.body,
         max_response_body,
+        sink,
     )
 }
 
@@ -340,7 +404,8 @@ fn send(
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
-) -> Result<HttpResponse, String> {
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
@@ -527,7 +592,8 @@ fn send(
     let header_text = String::from_utf16_lossy(&raw_headers[..units]);
     let headers = parse_response_headers(&header_text)?;
 
-    let mut body = Vec::new();
+    sink.on_response(status, &headers)?;
+    let mut received = 0usize;
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let mut available: u32 = 0;
@@ -555,18 +621,15 @@ fn send(
         if read == 0 {
             break;
         }
-        if body.len().saturating_add(read as usize) > max_response_body {
+        received = received.saturating_add(read as usize);
+        if received > max_response_body {
             return Err(format!(
                 "HTTP response body exceeds the {max_response_body}-byte limit"
             ));
         }
-        body.extend_from_slice(&chunk[..read as usize]);
+        sink.on_chunk(&chunk[..read as usize])?;
     }
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
+    Ok((status, headers))
 }
 
 #[cfg(target_os = "android")]
@@ -576,7 +639,8 @@ fn send(
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
-) -> Result<HttpResponse, String> {
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     let android = std::panic::catch_unwind(ndk_context::android_context)
         .map_err(|_| "Android HTTPS transport is unavailable: missing JVM context".to_string())?;
     // SAFETY: ndk-context holds the JavaVM pointer installed once by the
@@ -587,7 +651,15 @@ fn send(
         .attach_current_thread()
         .map_err(|error| format!("Android HTTPS transport failed to attach thread: {error}"))?;
     let url = format!("https://{}:{}{}", target.host, target.port, target.path);
-    android_request(&mut env, &url, method, header_text, body, max_response_body)
+    android_request(
+        &mut env,
+        &url,
+        method,
+        header_text,
+        body,
+        max_response_body,
+        sink,
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -623,7 +695,8 @@ fn android_request(
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
-) -> Result<HttpResponse, String> {
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     use jni::objects::JValue;
     let url_class = env
         .find_class("java/net/URL")
@@ -654,6 +727,7 @@ fn android_request(
         header_text,
         body,
         max_response_body,
+        sink,
     );
     let _ = env.call_method(&connection, "disconnect", "()V", &[]);
     if env.exception_check().unwrap_or(false) {
@@ -670,7 +744,8 @@ fn android_exchange(
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
-) -> Result<HttpResponse, String> {
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     use jni::objects::{JString, JValue};
     env.call_method(
         connection,
@@ -834,56 +909,366 @@ fn android_exchange(
             }
         }
     };
-    let mut response_body = Vec::new();
-    if let Some(stream) = stream {
-        let chunk = env
-            .new_byte_array(16 * 1024)
-            .map_err(|error| jni_failure(env, error, "allocate read buffer"))?;
-        let mut buffer = [0i8; 16 * 1024];
-        loop {
-            let read = env
-                .call_method(&stream, "read", "([B)I", &[JValue::Object(&chunk)])
-                .and_then(|value| value.i())
-                .map_err(|error| jni_failure(env, error, "read response body"))?;
-            if read < 0 {
-                break;
-            }
-            if read == 0 {
-                continue;
-            }
-            let read = read as usize;
-            if read > buffer.len() {
-                return Err("HTTP response read overflow".into());
-            }
-            env.get_byte_array_region(&chunk, 0, &mut buffer[..read])
-                .map_err(|error| jni_failure(env, error, "copy response body"))?;
-            if response_body.len().saturating_add(read) > max_response_body {
-                return Err(format!(
-                    "HTTP response body exceeds the {max_response_body}-byte limit"
-                ));
-            }
-            response_body.extend(buffer[..read].iter().map(|byte| *byte as u8));
+    sink.on_response(status, &headers)?;
+    let Some(stream) = stream else {
+        return Ok((status, headers));
+    };
+    let chunk = env
+        .new_byte_array(16 * 1024)
+        .map_err(|error| jni_failure(env, error, "allocate read buffer"))?;
+    let mut buffer = [0i8; 16 * 1024];
+    let mut received = 0usize;
+    loop {
+        let read = env
+            .call_method(&stream, "read", "([B)I", &[JValue::Object(&chunk)])
+            .and_then(|value| value.i())
+            .map_err(|error| jni_failure(env, error, "read response body"))?;
+        if read < 0 {
+            break;
         }
-        let _ = env.call_method(&stream, "close", "()V", &[]);
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        if read == 0 {
+            continue;
         }
+        let read = read as usize;
+        if read > buffer.len() {
+            return Err("HTTP response read overflow".into());
+        }
+        env.get_byte_array_region(&chunk, 0, &mut buffer[..read])
+            .map_err(|error| jni_failure(env, error, "copy response body"))?;
+        received = received.saturating_add(read);
+        if received > max_response_body {
+            return Err(format!(
+                "HTTP response body exceeds the {max_response_body}-byte limit"
+            ));
+        }
+        let bytes: Vec<u8> = buffer[..read].iter().map(|byte| *byte as u8).collect();
+        sink.on_chunk(&bytes)?;
     }
-    Ok(HttpResponse {
-        status,
-        headers,
-        body: response_body,
-    })
+    let _ = env.call_method(&stream, "close", "()V", &[]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    Ok((status, headers))
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(target_os = "linux")]
+fn linux_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    use std::sync::{Arc, OnceLock};
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let mut roots = rustls::RootCertStore::empty();
+            let mut loaded = 0usize;
+            for path in [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            ] {
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
+                    let Some(end) = block.find("-----END CERTIFICATE-----") else {
+                        continue;
+                    };
+                    let encoded: Vec<u8> = block[..end]
+                        .bytes()
+                        .filter(|byte| !byte.is_ascii_whitespace())
+                        .collect();
+                    let Ok(der) = crate::crypto::base64_decode(&encoded) else {
+                        continue;
+                    };
+                    if roots
+                        .add(rustls::pki_types::CertificateDer::from(der))
+                        .is_ok()
+                    {
+                        loaded += 1;
+                    }
+                }
+                if loaded > 0 {
+                    break;
+                }
+            }
+            if loaded == 0 {
+                return Err("HTTPS transport failed: no system CA certificates found".into());
+            }
+            let mut config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Ok(Arc::new(config))
+        })
+        .clone()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_http_line<R: std::io::BufRead>(reader: &mut R, max_len: usize) -> Result<String, String> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|error| format!("HTTPS read failed: {error}"))?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Err("unexpected end of HTTP response".into());
+            }
+            break;
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&available[..=position]);
+            let consume = position + 1;
+            reader.consume(consume);
+            break;
+        }
+        let consume = available.len();
+        line.extend_from_slice(available);
+        reader.consume(consume);
+        if line.len() > max_len {
+            return Err("HTTP response line exceeds limit".into());
+        }
+    }
+    if line.len() > max_len {
+        return Err("HTTP response line exceeds limit".into());
+    }
+    Ok(String::from_utf8_lossy(&line)
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_chunked_body<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    sink: &mut dyn ResponseSink,
+) -> Result<u64, String> {
+    let mut total: u64 = 0;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let line = read_http_line(reader, 1024)?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = u64::from_str_radix(size_text, 16)
+            .map_err(|_| format!("invalid HTTP chunk size `{size_text}`"))?;
+        if size == 0 {
+            loop {
+                let trailer = read_http_line(reader, MAX_HEADER_BYTES)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if total.saturating_add(size) > max_bytes as u64 {
+            return Err(format!(
+                "HTTP response body exceeds the {max_bytes}-byte limit"
+            ));
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buffer.len());
+            let read = reader
+                .read(&mut buffer[..to_read])
+                .map_err(|error| format!("HTTPS read failed: {error}"))?;
+            if read == 0 {
+                return Err("connection closed inside chunked response body".into());
+            }
+            sink.on_chunk(&buffer[..read])?;
+            total = total.saturating_add(read as u64);
+            remaining -= read as u64;
+        }
+        let ending = read_http_line(reader, 16)?;
+        if !ending.is_empty() {
+            return Err("malformed HTTP chunk terminator".into());
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_plain_body<R: std::io::Read>(
+    reader: &mut R,
+    expected_len: Option<u64>,
+    max_bytes: usize,
+    sink: &mut dyn ResponseSink,
+) -> Result<u64, String> {
+    let mut total: u64 = 0;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        if let Some(expected) = expected_len
+            && total >= expected
+        {
+            break;
+        }
+        let to_read = match expected_len {
+            Some(expected) => ((expected - total) as usize).min(buffer.len()),
+            None => buffer.len(),
+        };
+        if to_read == 0 {
+            break;
+        }
+        let read = reader
+            .read(&mut buffer[..to_read])
+            .map_err(|error| format!("HTTPS read failed: {error}"))?;
+        if read == 0 {
+            if let Some(expected) = expected_len
+                && total < expected
+            {
+                return Err(format!(
+                    "connection closed after {total} of {expected} response body bytes"
+                ));
+            }
+            break;
+        }
+        let next = total.saturating_add(read as u64);
+        if next > max_bytes as u64 {
+            return Err(format!(
+                "HTTP response body exceeds the {max_bytes}-byte limit"
+            ));
+        }
+        sink.on_chunk(&buffer[..read])?;
+        total = next;
+    }
+    Ok(total)
+}
+
+#[cfg(target_os = "linux")]
+fn send(
+    target: &HttpsTarget,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
+    use std::io::{BufReader, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let address = format!("{}:{}", target.host, target.port);
+    let addresses: Vec<_> = address
+        .to_socket_addrs()
+        .map_err(|error| format!("DNS resolution for {} failed: {error}", target.host))?
+        .collect();
+    if addresses.is_empty() {
+        return Err("DNS resolution returned no addresses".into());
+    }
+    let mut last_error = None;
+    let mut tcp = None;
+    for resolved in addresses {
+        match TcpStream::connect_timeout(&resolved, Duration::from_secs(10)) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        format!(
+            "HTTPS connect to {address} failed: {}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no address".into())
+        )
+    })?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|error| format!("HTTPS set read timeout failed: {error}"))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(15)))
+        .map_err(|error| format!("HTTPS set write timeout failed: {error}"))?;
+
+    let server_name = rustls::pki_types::ServerName::try_from(target.host.clone())
+        .map_err(|error| format!("invalid TLS server name `{}`: {error}", target.host))?;
+    let connection = rustls::ClientConnection::new(linux_tls_config()?, server_name)
+        .map_err(|error| format!("HTTPS TLS setup failed: {error}"))?;
+    let mut tls = rustls::StreamOwned::new(connection, tcp);
+
+    let host_header = if target.port == 443 {
+        target.host.clone()
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let has_header = |name: &str| {
+        header_text.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        })
+    };
+    let mut request = format!(
+        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\n",
+        target.path
+    );
+    if !has_header("user-agent") {
+        request.push_str("User-Agent: Sulafat/0.3\r\n");
+    }
+    if !has_header("accept-encoding") {
+        request.push_str("Accept-Encoding: identity\r\n");
+    }
+    if !header_text.is_empty() {
+        request.push_str(header_text);
+        request.push_str("\r\n");
+    }
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    tls.write_all(request.as_bytes())
+        .map_err(|error| format!("HTTPS write failed: {error}"))?;
+    if !body.is_empty() {
+        tls.write_all(body)
+            .map_err(|error| format!("HTTPS write failed: {error}"))?;
+    }
+    tls.flush()
+        .map_err(|error| format!("HTTPS flush failed: {error}"))?;
+
+    let mut reader = BufReader::new(tls);
+    let mut raw_headers = String::new();
+    loop {
+        let line = read_http_line(&mut reader, MAX_HEADER_BYTES)?;
+        raw_headers.push_str(&line);
+        raw_headers.push_str("\r\n");
+        if line.is_empty() {
+            break;
+        }
+        if raw_headers.len() > MAX_HEADER_BYTES * 2 {
+            return Err("response headers exceed 64 KiB".into());
+        }
+    }
+    let status = raw_headers
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP status line".to_string())?;
+    let headers = parse_response_headers(&raw_headers)?;
+    sink.on_response(status, &headers)?;
+
+    if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+        return Ok((status, headers));
+    }
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if chunked {
+        read_chunked_body(&mut reader, max_response_body, sink)?;
+    } else {
+        read_plain_body(&mut reader, content_length, max_response_body, sink)?;
+    }
+    Ok((status, headers))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 fn send(
     _target: &HttpsTarget,
     _method: &str,
     _header_text: &str,
     _body: &[u8],
     _max_response_body: usize,
-) -> Result<HttpResponse, String> {
+    _sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
     Err("host.http is unavailable on this platform: no HTTPS transport".into())
 }
 
@@ -998,10 +1383,79 @@ mod tests {
     }
 
     #[test]
+    fn linux_body_readers_decode_chunked_and_length_limited_bodies() {
+        let mut chunked = std::io::BufReader::new(std::io::Cursor::new(
+            b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n".to_vec(),
+        ));
+        let mut sink = CollectBody { body: Vec::new() };
+        let total = read_chunked_body(&mut chunked, 1024, &mut sink).unwrap();
+        assert_eq!(sink.body, b"Wikipedia");
+        assert_eq!(total, 9);
+
+        let mut too_big = std::io::BufReader::new(std::io::Cursor::new(
+            b"10\r\n0123456789abcdef\r\n0\r\n\r\n".to_vec(),
+        ));
+        let mut sink = CollectBody { body: Vec::new() };
+        assert!(read_chunked_body(&mut too_big, 8, &mut sink).is_err());
+
+        let mut plain = std::io::Cursor::new(b"hello world".to_vec());
+        let mut sink = CollectBody { body: Vec::new() };
+        let total = read_plain_body(&mut plain, Some(5), 1024, &mut sink).unwrap();
+        assert_eq!(sink.body, b"hello");
+        assert_eq!(total, 5);
+
+        let mut truncated = std::io::Cursor::new(b"hello".to_vec());
+        let mut sink = CollectBody { body: Vec::new() };
+        assert!(read_plain_body(&mut truncated, Some(10), 1024, &mut sink).is_err());
+
+        let mut unframed = std::io::Cursor::new(b"stream".to_vec());
+        let mut sink = CollectBody { body: Vec::new() };
+        assert_eq!(
+            read_plain_body(&mut unframed, None, 1024, &mut sink).unwrap(),
+            6
+        );
+        assert_eq!(sink.body, b"stream");
+    }
+
+    #[test]
+    #[ignore = "requires outbound network access to music.163.com"]
+    fn live_https_stream_sink_smoke() {
+        let permissions = Permissions {
+            network: vec!["music.163.com".into()],
+            ..Permissions::default()
+        };
+        let mut chunks = 0usize;
+        let mut received = 0usize;
+        let mut status_seen = 0u16;
+        let total = crate::download_media_stream(
+            &permissions,
+            "https://music.163.com/",
+            BTreeMap::new(),
+            8 * 1024 * 1024,
+            |status, _headers| {
+                status_seen = status;
+                Ok(())
+            },
+            |chunk| {
+                chunks += 1;
+                received += chunk.len();
+                Ok(())
+            },
+        )
+        .expect("streaming HTTPS request should succeed");
+        assert_eq!(status_seen, 200);
+        assert!(chunks > 0);
+        assert!(received > 0);
+        assert_eq!(total, received as u64);
+    }
+
+    #[test]
     #[ignore = "requires outbound network access to music.163.com"]
     fn live_https_permission_smoke() {
-        let mut permissions = Permissions::default();
-        permissions.network = vec!["music.163.com".into()];
+        let permissions = Permissions {
+            network: vec!["music.163.com".into()],
+            ..Permissions::default()
+        };
         let response = request(
             &permissions,
             HttpRequest {

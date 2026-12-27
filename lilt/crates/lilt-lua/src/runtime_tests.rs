@@ -1075,7 +1075,7 @@ fn now_random_sleep_info_permissions_and_features_are_real() {
         "cookie",
         "storage",
     ];
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "android", target_os = "linux")) {
         expected_features.push("http");
     }
     for expected in expected_features {
@@ -1085,7 +1085,7 @@ fn now_random_sleep_info_permissions_and_features_are_real() {
         );
     }
     let mut forbidden_features = vec!["socket", "websocket", "filesystem", "player", "timer"];
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "android", target_os = "linux")) {
         forbidden_features.push("http");
     }
     for forbidden in forbidden_features {

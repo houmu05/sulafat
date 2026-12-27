@@ -5,10 +5,39 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 在线流式缓存治理 V1（稳定键/Sidecar/配额/LRU/租约/取消/Spool）
+
+- [~] **[FEAT-032] Stream Cache Governance V1**：新增 `stream_cache.rs`，SHA-256 稳定 Request/Variant key、`streams/<provider>/<req>.<var>.<suffix>` + sidecar `.meta`（Writing/Complete/Invalid）、Windows `MoveFileExW`/Unix rename 原子替换；快速命中（actual==requested）与 resolve 后精确匹配；配额（桌面 512 MiB/Android 256 MiB、单曲 48 MiB 预留、90% LRU 驱逐、`Reserve=clamp(2%,128MiB,512MiB)`、Windows/Unix 磁盘空间查询与注入）、RAII 租约（下载 `.part`/播放完整缓存/Spool，`AudioEvent::SourceReleased` 后释放）、取消令牌与 `Running→Committing` 提交仲裁（切歌/清空队列/插件变更/drop 取消，`StreamGate::cancel` 静默结束）、Session Spool（`<data>/spool`，配额/空间/并发/no-store/session 策略回退）、后台恢复扫描清理损坏/孤儿/旧版 `.done` 缓存且跳过 `streams/saf`；`docs/LAZER-LUA-REFERENCE.md` 补充 `cachePolicy`。验证：`cargo test --locked --offline --workspace` **151 passed / 4 ignored**（backend 85、audio 5 等）、fmt/clippy/deny、Android `cargo check` 通过；**未原生实测在线播放/切歌取消/插件禁用/驱逐/续传（V1.1 未做 Range 续传），未实测真实响应 `cachePolicy`/`no-store`，未重跑 bern check/release**。
+- [~] **[FIX-032] 在线缓存无限增长/切歌不停/降级音质误命中**：替换旧目录扫描与 `.done` 前缀匹配，改为双路径音质匹配、配额/LRU、取消与提交仲裁、租约保护及旧缓存迁移清理；验证同 FEAT-032；**未原生实机复核**。
+
 ## 2026-12-27 本地每日专辑推荐引擎与播放队列短期意图/持久化（已确认，原生复核通过）
 
 - [x] **[FEAT-030] 确定性每日 8 张本地专辑推荐**：新增 `lilt-backend/src/recommendation.rs` 与独立 `recommendation.json`；评分 `0.30R+0.25F+0.20D+0.15C+0.10E`、四类各 2 张可补位、本地日期+持久化种子加权无放回抽样、同日固定缓存、实际曝光历史（今日禁止/1–2 天 ×0.25/3–6 天 ×0.5/7–13 天 ×0.75/≥14 天 ×1）、冷启动艺术家多样性、7 天新导入加权、`excluded_albums` 预留、80%/播完完成度统计；首页改为四张封面拼图式推荐卡片（近期常听/重温经典/你的收藏/探索发现，顶部两类专辑封面网格、底部类别标题/说明与两条专辑+推荐理由；移除 Hero UI、原每日推荐歌曲列表与 `play_daily`，新增 `play_recommendation_group(category)` 点击卡片播放该组推荐专辑）；预览图 `vibe_images/sulafat-daily-album-recommendations-preview.png`（已确认）。验证：干净工作树离线测试 **126 passed / 3 ignored**（当前工作树含并行改动 **133 passed / 4 ignored**）、fmt/clippy/deny、Android `cargo check`、双端 `bern check` **49 components / 3 windows**、Windows release 构建通过；短路径隔离实例 `C:\Users\houmu\svrec` 原生实测首页四张卡片与真实封面正常、四类各 2 张，截图 `artifacts/native-recommendations-20261227/home.png`；原生点击 `home_page.rec_play_explore` 后队列载入 ORIGINS 与十一月的萧邦 4 首并播放 ORIGINS 01；**未跨真实日期验证次日轮换、未在 Android 真机复核**。
 - [x] **[FEAT-031] 播放队列短期意图与跨会话持久化**：`QueueOrigin` 来源区分（`play_album` 首页 Hero 为 Recommendation、歌单、单曲/手动、在线 AutoQueue），队列操作保持来源对齐；队列信号 `Q` 按当前专辑/手动添加/多曲专辑/同艺术家与来源权重、2 天半衰期衰减、随机 ×0.5、队列内专辑重复惩罚，按 `Score'=0.85×Score+0.15×Q` 参与下次日推荐生成且队列变化不重算当日缓存；`Persist` 持久化本地队列内容/顺序/当前索引/`play_mode`/`queue_touched_at` 并在启动恢复，临时权重不落盘，在线缓存单曲不持久化、重启不自动开播。验证：新增领域/后端/推荐模块单测；干净工作树 **126 passed / 3 ignored**（当前工作树 **133 passed / 4 ignored**）、clippy/fmt/deny、双端 `bern check` **49 components / 3 windows**、Android check、Windows release 构建通过；隔离实例原生实测点击推荐卡片后写入 4 条队列/来源 Recommendation/当前索引/`RepeatAll`/touched，强制关闭重启后队列 4 首、顺序与当前索引（ORIGINS 02）及播放模式恢复，`has_current=false` 不自动开播；**未做真实鼠标拖拽/排序来源保持交互实测**。
+
+## 2026-12-27 提交前质量门槛复核（fmt / clippy / cargo-deny 全绿）
+
+- [x] **质量门槛全部通过**：`lilt/deny.toml` 新增 `[advisories] ignore` 精确忽略并注明由 Bern 0.7.1 锁定依赖链引入、当前无法升级修复的 `RUSTSEC-2026-0543`（chrono 0.4.46 unmaintained）与 `RUSTSEC-2026-0724`（zbus 5.19.0，修复需 6.x）两条上游既有公告；实跑 `cargo fmt --check`、`cargo fmt --all --check`、`cargo clippy -- -D warnings`、`cargo deny check` 全部通过（`advisories ok, bans ok, licenses ok, sources ok`）。
+
+## 2026-12-27 歌词三层视觉状态、居中平滑滚动与手动滚动暂停跟随（预览待确认）
+
+- [~] **[FEAT-029] 歌词三层视觉权重与居中平滑滚动**：协议 `LyricLine.distance`（0/±1/其余）+ `set_lyrics_browsing(browsing)`/`follow_lyrics()`；后端手动滚动暂停自动跟随，结束后 3 秒冷却自动恢复并重新居中，暂停期间仍更新当前行/上下句/其他层级与逐字填充；UI 透明歌词按钮按层级 1.0/0.75/0.42 以 `opacity + animate: smooth` 过渡，当前行以 secondary/accent 双 Text 交叉淡入并用 `lit` 逐字填充，四个歌词 `ScrollView` 使用 `scroll_to/scroll_key/anchor: 0.5/browsing` 平滑居中；预览图 `vibe_images/sulafat-now-playing-lyrics-states-preview.png`（待确认）。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo check -p lilt-ui`、离线测试当前工作树 **127 passed / 4 ignored**（含并发改动）、双端 `bern check` **50 components / 3 windows**、Windows release 构建通过；`cargo deny check` 全通过（deny.toml 精确忽略并注明既有上游 zbus/chrono 两条公告）；**未原生/真机实测滚动动画、暂停与恢复、居中效果，预览待确认**。
+
+## 2026-12-27 补充提交前代码质量门槛约定
+
+- [x] **提交前代码质量门槛写入 AGENTS.md**：除 UI 方面（`lilt-ui` 界面/样式）更改外，其他更改提交前必须全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录使用 `.tools` 工具链）。仅文档变更。
+
+## 2026-12-27 在线播放边下边播（10 秒预缓冲/完整缓存秒开）与 Linux HTTPS 传输（工作树草稿）
+
+- [~] **[FEAT-027] 在线播放边下边播（Lazer 式 10 秒预缓冲）**：`lilt-lua` 新增 `ResponseSink` 与 `download_media_stream` 流式 HTTPS 回调；`lilt-audio` 新增 `StreamGate`/`GrowingSource`/`AudioHandle::load_stream`（增长文件读取、播切/seek/stop 中断、M4A `moov` 尾置回退等完整缓存）；`lilt-backend` 在线播放先查 `<data>/streams/<provider>/<id>.<quality>.<actual>.<nonce>.<suffix>.done` 完整缓存命中秒开，未命中后台边下边写，按搜索时长+插件 `size`/`bitRate` 估算 10 秒预缓冲（未知 256 KiB，最小 64 KiB）达标后再开播并继续下完；旧版无 `.done` 缓存不复用。验证：新增 `linux_body_readers_decode_chunked_and_length_limited_bodies`、`growing_source_waits_for_more_bytes_then_reports_eof_or_failure`、`online_start_buffer_targets_ten_seconds_with_fallbacks_and_clamps`、`cached_online_stream_requires_matching_quality_and_done_marker`；Windows 离线 **116 passed / 4 ignored**、clippy/fmt 通过；**未在原生桌面应用内实测首播预缓冲、播放不卡顿、缓存秒开与 seek 到未下载位置，待用户实机测试**。
+- [~] **[FEAT-028] Linux HTTPS 传输与流式响应**：`lilt-lua` 为 `target_os = "linux"` 接入 `rustls 0.23`（ring/std/tls12），系统 CA bundle + 直连 TCP，支持 HTTP/1.1 chunked/Content-Length、禁重定向、头/体上限；`host.info().features` 在 Linux 声明 `http`；`deny.toml` 许可白名单新增 `ISC`；`app_https_get`/`download_media`/`download_media_stream` Linux 可用。验证：WSL Debian + rustc 1.100.1 下 `lilt-lua --lib` **52 passed / 2 ignored**、`cargo clippy -p lilt-lua --lib -- -D warnings` 通过、live `live_https_permission_smoke`/`live_https_stream_sink_smoke` 通过、`live_bilibili` **1 passed**；Windows Android `cargo check --target aarch64-linux-android -p lilt-lua` 通过；**未在 Linux 桌面应用内构建实测，Linux 不支持 `HTTPS_PROXY`/系统 HTTP 代理设置**。
+- [~] **[FIX-031] Linux 请求重复 `User-Agent` 导致 Bilibili 搜索空结果**：Linux `send` 仅在插件未提供 `User-Agent` 时追加默认 `Sulafat/0.3`（大小写不敏感匹配），保留插件 UA/Referer 唯一。验证：WSL `live_bilibili` 搜索从 0 首恢复为 5 首并整项通过；Windows/Android 传输不受影响。
+
+## 2026-12-27 修复 Android 音频输出断开误报与 SAF 下载、打开“我喜欢”重试在线同步（工作树草稿）
+
+- [~] **[FEAT-026] 打开“我喜欢”按需重试在线喜欢同步并补齐 Android 在线能力声明**：`Backend.favorites_sync_last` + `maybe_start_online_favorites_sync()` 在进入 `Page::Library`（当前为 Favorites）或 `set_library_tab(Favorites)` 且启用 Lua 时按 15 秒节流重试 `start_online_favorites_sync()`；`lilt-lua` 的 `host.info().features` 在 Android 也声明 `http`（与 JNI `HttpURLConnection` 传输一致）。验证：离线 `cargo test --locked --offline --workspace` 当前工作树 **115 passed / 3 ignored**（backend 50、audio 5、lua 52 + 1 ignored、2 live ignored；含同工作区并发改动，本轮改动单独验证时 111 passed / 3 ignored）、`cargo clippy --locked --offline --workspace -- -D warnings`、Android `cargo check` 通过；**未在 Android 真机验证插件联网、登录与在线喜欢显示**。
+- [~] **[FIX-029] SAF 媒体库下载报“暂不支持直接下载到媒体库目录”**：`download_current` 对 `content://` tree 改为下载到 `<data>/downloads/stage-<pid>-<nonce>/` 后调用 `bern::platform::export_path(&staged, tree_uri)` 写入授权目录；返回 URI 写入 `local_online_links`，反馈显示 `folder_label` 解码相对路径；本地目录仍写 `Sulafat Downloads/`。验证：新增 `download_target_uses_document_tree_export_for_saf_libraries`，离线测试、`cargo clippy`、Android `cargo check` 通过；**未在 Android 真机实测 SAF 导出写入与只读目录失败分支**。
+- [~] **[FIX-030] Android 本地播放“播放失败：The requested device is no longer available…”**：`lilt-audio` 改为错误回调发送 `cpal::StreamError`，识别 `DeviceNotAvailable` 后丢弃旧输出流并每 250ms 重建默认输出流，按 `base_ms + rendered_frames` 位置重新打开当前播放（兼容 `load_stream` 的 `StreamGate`）并保留暂停状态，不再作为致命播放错误清空当前曲；非设备不可用错误按原路径上报；新增 `stream_error_is_recoverable` 单测并修复同文件并发流式改动的 3 处 clippy 告警。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线测试当前工作树 **115 passed / 3 ignored**（含同工作区并发改动；本轮改动单独验证 111 passed / 3 ignored）、Android `cargo check` 通过；**未在 Android 真机复现 AAudio 断路/后台切换后的自动恢复**。
 
 ## 2026-12-27 发布 v0.4.1-alpha.4
 
@@ -421,7 +450,7 @@
 - [ ] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）。
 - [ ] 在线歌词/封面来源回退（如第三方源）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消与缓存；保持「关掉插件 = 纯本地播放器」：中止在途请求、清空在线列表并断言零请求。
 - [~] Lua 插件宿主超时/并发：单次 call 有预算/墙钟与 VM 重建，但 `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`，无独立 worker/崩溃隔离。
-- [ ] 在线缓存 LRU/大小治理与跨重启续播在队列中的在线曲目（当前仅本地缓存副本且不持久化）。
+- [~] 在线缓存 V1 治理已完成（FEAT-032：LRU/配额/租约/取消/恢复）；仍缺跨重启续播在队列中的在线曲目、V1.1 连续前缀 Range/ETag 续传与原生实机验证。
 
 ### B. 原生体验收口
 

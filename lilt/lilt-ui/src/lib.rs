@@ -352,6 +352,8 @@ pub struct LiltDraft {
     pub now_info_open: bool,
     /// Whether the compact now-playing page shows lyrics instead of the cover.
     pub now_lyrics_view: bool,
+    /// Written by the lyrics ScrollView while the user scrolls it by hand.
+    pub lyrics_browsing: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2587,11 +2589,10 @@ pub fn now_controls(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
 pub fn lyric_line(app: lilt::Client, line: lilt::LyricLine) -> impl View {
     ui! {
         Button(id: lyric_line, label: line.text, width: fill) {
-            Column(gap: 6) {
-                if line.active {
-                    Text(content: line.text, style: title3, font_size: 34, line_height: 48, bold: true, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since)
-                } else {
-                    Text(content: line.text, style: title3, font_size: 34, line_height: 48, bold: true, emphasis: secondary)
+            Column(gap: 6, opacity: if line.distance == 0 { 1.0 } else if (line.distance == 1) || (line.distance == -1) { 0.75 } else { 0.42 }, animate: smooth) {
+                Stack(align: top_leading) {
+                    Text(content: line.text, style: title3, font_size: 34, line_height: 48, bold: true, emphasis: secondary, opacity: if line.distance == 0 { 0.0 } else { 1.0 }, animate: smooth)
+                    Text(content: line.text, style: title3, font_size: 34, line_height: 48, bold: true, color: accent, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since, opacity: if line.distance == 0 { 1.0 } else { 0.0 }, animate: smooth)
                 }
                 if line.translation != "" {
                     Text(content: line.translation, style: body, font_size: 20, line_height: 30, emphasis: secondary)
@@ -2605,11 +2606,10 @@ pub fn lyric_line(app: lilt::Client, line: lilt::LyricLine) -> impl View {
 pub fn lyric_line_compact(app: lilt::Client, line: lilt::LyricLine) -> impl View {
     ui! {
         Button(id: lyric_line, label: line.text, width: fill) {
-            Column(gap: 4) {
-                if line.active {
-                    Text(content: line.text, style: title3, font_size: 26, line_height: 36, bold: true, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since)
-                } else {
-                    Text(content: line.text, style: title3, font_size: 26, line_height: 36, bold: true, emphasis: secondary)
+            Column(gap: 4, opacity: if line.distance == 0 { 1.0 } else if (line.distance == 1) || (line.distance == -1) { 0.75 } else { 0.42 }, animate: smooth) {
+                Stack(align: top_leading) {
+                    Text(content: line.text, style: title3, font_size: 26, line_height: 36, bold: true, emphasis: secondary, opacity: if line.distance == 0 { 0.0 } else { 1.0 }, animate: smooth)
+                    Text(content: line.text, style: title3, font_size: 26, line_height: 36, bold: true, color: accent, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since, opacity: if line.distance == 0 { 1.0 } else { 0.0 }, animate: smooth)
                 }
                 if line.translation != "" {
                     Text(content: line.translation, style: body, font_size: 16, line_height: 24, emphasis: secondary)
@@ -2623,11 +2623,10 @@ pub fn lyric_line_compact(app: lilt::Client, line: lilt::LyricLine) -> impl View
 pub fn lyric_line_large(app: lilt::Client, line: lilt::LyricLine) -> impl View {
     ui! {
         Button(id: lyric_line, label: line.text, width: fill) {
-            Column(gap: 8) {
-                if line.active {
-                    Text(content: line.text, style: title3, font_size: 46, line_height: 64, bold: true, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since)
-                } else {
-                    Text(content: line.text, style: title3, font_size: 46, line_height: 64, bold: true, emphasis: secondary)
+            Column(gap: 8, opacity: if line.distance == 0 { 1.0 } else if (line.distance == 1) || (line.distance == -1) { 0.75 } else { 0.42 }, animate: smooth) {
+                Stack(align: top_leading) {
+                    Text(content: line.text, style: title3, font_size: 46, line_height: 64, bold: true, emphasis: secondary, opacity: if line.distance == 0 { 0.0 } else { 1.0 }, animate: smooth)
+                    Text(content: line.text, style: title3, font_size: 46, line_height: 64, bold: true, color: accent, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since, opacity: if line.distance == 0 { 1.0 } else { 0.0 }, animate: smooth)
                 }
                 if line.translation != "" {
                     Text(content: line.translation, style: body, font_size: 27, line_height: 40, emphasis: secondary)
@@ -2729,6 +2728,8 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                 if borderless {
                     window_titlebar(app: app)
                 }
+                Watch(value: draft.lyrics_browsing) => app.set_lyrics_browsing(draft.lyrics_browsing)
+                Watch(value: draft.now_lyrics_view) => app.follow_lyrics()
                 if app.has_current {
                 Adaptive(id: now_layout) {
                     Layout(size: expanded) {
@@ -2747,7 +2748,7 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                 Spacer
                                 Column(width: 640) {
                                     if app.has_lyrics {
-                                        ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
+                                        ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5, browsing: draft.lyrics_browsing) {
                                             Column(gap: 28, padding_y: 24) {
                                                 ForEach(items: app.lyrics, key: id) |line| {
                                                     lyric_line(app: app, line: line)
@@ -2788,7 +2789,7 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                 Spacer
                                 Column(width: 960) {
                                     if app.has_lyrics {
-                                        ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
+                                        ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5, browsing: draft.lyrics_browsing) {
                                             Column(gap: 38, padding_y: 32) {
                                                 ForEach(items: app.lyrics, key: id) |line| {
                                                     lyric_line_large(app: app, line: line)
@@ -2829,7 +2830,7 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                 Spacer
                                 Column(width: 480) {
                                     if app.has_lyrics {
-                                        ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
+                                        ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5, browsing: draft.lyrics_browsing) {
                                             Column(gap: 20, padding_y: 20) {
                                                 ForEach(items: app.lyrics, key: id) |line| {
                                                     lyric_line(app: app, line: line)
@@ -2868,7 +2869,7 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                 }
                                 IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain, height: 40, font_size: 18) => draft.now_info_open.toggle()
                             }
-                            ScrollView(axis: vertical, indicators: hidden) {
+                            ScrollView(axis: vertical, indicators: hidden, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5, browsing: draft.lyrics_browsing) {
                                 if app.has_lyrics && draft.now_lyrics_view {
                                     Column(gap: 16, padding_x: 20, padding_y: 8) {
                                         Row(gap: 8, align: center) {

@@ -356,6 +356,8 @@ delegate_commands! {
     fn previous_track();
     fn cycle_mode();
     fn seek(permille: i64);
+    fn set_lyrics_browsing(browsing: bool);
+    fn follow_lyrics();
     fn set_volume(percent: i64);
     fn set_lua(enabled: bool);
     fn reload_plugins();

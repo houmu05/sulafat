@@ -279,6 +279,10 @@ pub mod lilt {
         #[content]
         pub translation: String,
         pub active: bool,
+        /// Distance from the active line: 0 current, -1 previous, 1 next,
+        /// and >= 2 / <= -2 for all other lines. Drives the three-tier
+        /// visual weight and opacity of lyrics.
+        pub distance: i64,
         /// Position of this line in thousandths of the track duration.
         pub progress: i64,
         /// Karaoke character progress: >= 0 enables the lit overlay,
@@ -744,6 +748,11 @@ pub mod lilt {
         fn cycle_mode(&mut self) -> Result<(), CommandError>;
         /// Seek to a position measured in thousandths of the track duration.
         fn seek(&mut self, permille: i64) -> Result<(), CommandError>;
+        /// Report whether the user is dragging/scrolling the lyrics list by
+        /// hand. True pauses auto-follow; false schedules a delayed resume.
+        fn set_lyrics_browsing(&mut self, browsing: bool) -> Result<(), CommandError>;
+        /// Resume lyric auto-follow and re-centre the current lyric line.
+        fn follow_lyrics(&mut self) -> Result<(), CommandError>;
         fn set_volume(&mut self, percent: i64) -> Result<(), CommandError>;
         /// Turn the local Luau plugin loader on or off.
         fn set_lua(&mut self, enabled: bool) -> Result<(), CommandError>;

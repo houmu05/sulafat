@@ -350,6 +350,7 @@ media = {
 | `size` | 字节数 |
 | `transcoded` | 是否转码流 |
 | `headers` | 该 URL 专用的字符串键值表（`User-Agent`、`Origin`、`Referer` 等） |
+| `cachePolicy` | 可选；`persistent`（默认，允许完整缓存复用）或 `session`/`session_spool`/`no_store`（仅临时 spool、播完删除，不保留可复用缓存；当前增长文件架构仍需要临时本地 spool，不能承诺零落盘） |
 
 - `args.quality` ∈ `original` / `high` / `medium` / `low`。某档提供不了可返回低一档，但**如实填写 `bitRate`**。
 - `headers` 同名不区分大小写；优先级：单次取流 > 公共媒体规则 > 宿主默认值。

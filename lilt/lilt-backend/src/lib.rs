@@ -8,7 +8,7 @@
 
 use bern::CommandError;
 use bern::media::MediaSource;
-use lilt_audio::{AudioEvent, AudioHandle};
+use lilt_audio::{AudioEvent, AudioHandle, StreamGate};
 use lilt_domain::{
     PlayMode, Queue, QueueOrigin, SearchFields, Track, TrackOrigin, format_duration, search_fields,
 };
@@ -36,9 +36,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stream_cache::{
+    CacheLease, CacheWriter, CancelToken, StreamCache, StreamStoragePolicy, normalize_quality,
+};
 use walkdir::WalkDir;
 
 mod recommendation;
+mod stream_cache;
 
 const PAGE_SIZE: usize = 50;
 const QUEUE_PAGE_SIZE: usize = 50;
@@ -51,6 +55,10 @@ const MAX_SEARCH_CARDS: usize = 12;
 const MAX_RECENT: usize = 50;
 const MAX_RECENT_CARDS: usize = 6;
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "wav", "ogg", "oga", "m4a", "aac"];
+const ONLINE_STREAM_MAX_BYTES: usize = stream_cache::SINGLE_TRACK_MAX_BYTES as usize;
+const ONLINE_START_BUFFER_MS: u64 = 10_000;
+const ONLINE_STREAM_FALLBACK_BYTES: u64 = 256 * 1024;
+const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
@@ -256,16 +264,47 @@ struct OnlinePlayAudio {
     path: String,
     playing: bool,
     resume_ms: u64,
+    stream_gate: Option<StreamGate>,
+    lease: Option<CacheLease>,
 }
 
 struct OnlineDownloadOutcome {
     path: PathBuf,
+    label: String,
+}
+
+enum DownloadTarget {
+    Folder(PathBuf),
+    SafTree {
+        tree_uri: String,
+        staging_root: PathBuf,
+    },
+}
+
+fn download_target_for(folder: &str) -> DownloadTarget {
+    if is_saf_url(folder) {
+        DownloadTarget::SafTree {
+            tree_uri: folder.trim().to_string(),
+            staging_root: data_dir().join("downloads"),
+        }
+    } else {
+        DownloadTarget::Folder(PathBuf::from(folder).join("Sulafat Downloads"))
+    }
 }
 
 struct OnlineStreamMedia {
     bytes: Vec<u8>,
     suffix: String,
+}
+
+struct ResolvedOnlineStream {
+    url: String,
+    headers: BTreeMap<String, String>,
+    suffix: String,
     actual_quality: String,
+    bit_rate: u64,
+    size: u64,
+    storage_policy: StreamStoragePolicy,
 }
 
 struct OnlineFavoriteOutcome {
@@ -590,6 +629,11 @@ pub struct Backend {
     online_play_generation: u64,
     online_session_generation: u64,
     online_track_cache: HashMap<String, OnlineTrackInfo>,
+    stream_gates: HashMap<String, StreamGate>,
+    stream_cache: Option<StreamCache>,
+    online_play_cancel: Option<CancelToken>,
+    cache_leases: HashMap<PathBuf, CacheLease>,
+    current_audio_path: Option<PathBuf>,
     last_published: Option<Snapshot>,
     wake: Option<Waker>,
     base_position_ms: u64,
@@ -599,6 +643,8 @@ pub struct Backend {
     initialized: bool,
     current_lyrics: Vec<LyricEntry>,
     lyric_cursor: i64,
+    lyric_follow_paused: bool,
+    lyric_follow_resume_at: Option<Instant>,
     lua_enabled: bool,
     window_mode_synced: Option<bool>,
     window_sync_scheduled: bool,
@@ -624,6 +670,7 @@ pub struct Backend {
     online_query: String,
     favorite_items: Vec<FavoriteItem>,
     favorites_sync_pending: bool,
+    favorites_sync_last: Option<Instant>,
     qr_login_generation: u64,
     qr_live_generation: Arc<AtomicU64>,
     lyric_clock_ms: u64,
@@ -1717,6 +1764,14 @@ fn default_music_folder() -> String {
     }
 }
 
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if let Some(token) = self.online_play_cancel.take() {
+            token.cancel();
+        }
+    }
+}
+
 impl Default for Backend {
     fn default() -> Self {
         let (_audio_tx, audio_events) = mpsc::channel();
@@ -1909,6 +1964,11 @@ impl Default for Backend {
             online_play_generation: 0,
             online_session_generation: 0,
             online_track_cache: HashMap::new(),
+            stream_gates: HashMap::new(),
+            stream_cache: None,
+            online_play_cancel: None,
+            cache_leases: HashMap::new(),
+            current_audio_path: None,
             last_published: None,
             wake: None,
             base_position_ms: 0,
@@ -1918,6 +1978,8 @@ impl Default for Backend {
             initialized: false,
             current_lyrics: Vec::new(),
             lyric_cursor: -2,
+            lyric_follow_paused: false,
+            lyric_follow_resume_at: None,
             lua_enabled: false,
             window_mode_synced: Some(false),
             window_sync_scheduled: false,
@@ -1939,6 +2001,7 @@ impl Default for Backend {
             online_query: String::new(),
             favorite_items: Vec::new(),
             favorites_sync_pending: false,
+            favorites_sync_last: None,
             qr_login_generation: 0,
             qr_live_generation: Arc::new(AtomicU64::new(0)),
             lyric_clock_ms: 0,
@@ -1990,6 +2053,9 @@ impl Backend {
                 self.page_history.remove(0);
             }
         }
+        if page != Page::NowPlaying {
+            self.reset_lyric_follow();
+        }
         self.state.page = page;
     }
 
@@ -1997,6 +2063,9 @@ impl Backend {
     fn navigate_back(&mut self, page: Page) {
         while self.page_history.last() == Some(&page) {
             self.page_history.pop();
+        }
+        if page != Page::NowPlaying {
+            self.reset_lyric_follow();
         }
         self.state.page = page;
     }
@@ -2105,6 +2174,7 @@ impl Backend {
         }
         self.persist = load_persist();
         self.recommendation = RecommendationStore::load(&recommendation_path());
+        self.stream_cache = Some(StreamCache::new(&data_dir()));
         self.favorites = self.persist.favorites.iter().cloned().collect();
         self.restore_queue_from_persist();
         if let Some(folder) = self.persist.library_folder.clone() {
@@ -3750,6 +3820,7 @@ impl Backend {
         let same_online_track =
             track.id == self.state.current_id && self.online_track_cache.contains_key(&track.id);
         if cancel_online_play && !same_online_track {
+            self.cancel_active_online_stream();
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
         }
         self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
@@ -3772,12 +3843,35 @@ impl Backend {
         } else {
             PathBuf::from(path)
         };
+        let stream_gate = self.stream_gates.get(path.as_str()).cloned();
         self.base_position_ms = 0;
         self.current_duration_ms = track.duration_ms;
         self.current_play_completed = false;
-        audio
-            .load(&audio_path, 0)
-            .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
+        let mut lease_added = false;
+        if let Some(cache) = &self.stream_cache
+            && !self.cache_leases.contains_key(&audio_path)
+            && let Some(lease) = cache.acquire_lease_for_path(&audio_path)
+        {
+            self.cache_leases.insert(audio_path.clone(), lease);
+            lease_added = true;
+        }
+        let loaded = if let Some(gate) = stream_gate {
+            if gate.snapshot().complete {
+                self.stream_gates.remove(path.as_str());
+                audio.load(&audio_path, 0)
+            } else {
+                audio.load_stream(&audio_path, 0, gate)
+            }
+        } else {
+            audio.load(&audio_path, 0)
+        };
+        if let Err(error) = loaded {
+            if lease_added {
+                self.cache_leases.remove(&audio_path);
+            }
+            return Err(CommandError::new("audio_failed", error.to_string()));
+        }
+        self.current_audio_path = Some(audio_path);
         audio.set_volume(self.volume).ok();
         audio
             .set_paused(!playing)
@@ -3800,6 +3894,7 @@ impl Backend {
         self.state.download_note.clear();
         self.current_lyrics.clear();
         self.lyric_cursor = -2;
+        self.reset_lyric_follow();
         self.state.lyric_source.clear();
         self.state.lyric_note.clear();
         self.state.has_lyrics = false;
@@ -4009,6 +4104,33 @@ impl Backend {
         self.sync_lyrics_inner(position_ms, true);
     }
 
+    pub(crate) const LYRIC_FOLLOW_RESUME_DELAY: Duration = Duration::from_secs(3);
+
+    fn reset_lyric_follow(&mut self) {
+        self.lyric_follow_paused = false;
+        self.lyric_follow_resume_at = None;
+    }
+
+    fn center_current_lyric(&mut self) {
+        self.reset_lyric_follow();
+        if self.state.has_lyrics && !self.state.current_lyric_id.is_empty() {
+            self.state.lyric_scroll_tick = self.state.lyric_scroll_tick.saturating_add(1);
+        }
+    }
+
+    fn expire_lyric_follow_pause(&mut self) {
+        if self
+            .lyric_follow_resume_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.lyric_follow_resume_at = None;
+            self.lyric_follow_paused = false;
+            if self.state.has_lyrics && !self.state.current_lyric_id.is_empty() {
+                self.state.lyric_scroll_tick = self.state.lyric_scroll_tick.saturating_add(1);
+            }
+        }
+    }
+
     fn sync_lyrics_inner(&mut self, position_ms: u64, force: bool) {
         if self.current_lyrics.is_empty() {
             if !self.state.current_lyric_id.is_empty() || !self.state.lyrics.is_empty() {
@@ -4036,8 +4158,10 @@ impl Backend {
         }
         self.lyric_cursor = cursor;
         if active_changed {
-            self.state.lyric_scroll_tick = self.state.lyric_scroll_tick.saturating_add(1);
             self.state.current_lyric_id = active_id;
+            if !self.lyric_follow_paused {
+                self.state.lyric_scroll_tick = self.state.lyric_scroll_tick.saturating_add(1);
+            }
         }
         if active_changed || force {
             self.lyric_clock_ms = position_ms;
@@ -4053,6 +4177,11 @@ impl Backend {
         let mut rows = Vec::with_capacity(self.current_lyrics.len());
         for (i, line) in self.current_lyrics.iter().enumerate() {
             let is_active = Some(i) == active;
+            let distance = match active {
+                Some(active_index) => i as i64 - active_index as i64,
+                None if i == 0 => 1,
+                None => 2,
+            };
             let lit_path = if is_active {
                 self.lyric_lit_path(i)
             } else {
@@ -4063,6 +4192,7 @@ impl Backend {
                 text: line.text.clone(),
                 translation: line.translation.clone().unwrap_or_default(),
                 active: is_active,
+                distance,
                 progress: lyric_permille(line.time_ms, duration),
                 lit: if is_active { 0.0 } else { -1.0 },
                 lit_path,
@@ -4702,7 +4832,7 @@ impl Backend {
                 self.state.download_busy = false;
                 match outcome {
                     Ok(outcome) => {
-                        let note = format!("已下载到 {}", outcome.path.display());
+                        let note = format!("已下载到 {}", outcome.label);
                         self.state.feedback = note.clone();
                         if self.state.current_id == track_id {
                             self.state.download_note = note;
@@ -4920,10 +5050,62 @@ impl Backend {
         }
     }
 
+    fn cancel_active_online_stream(&mut self) {
+        if let Some(token) = self.online_play_cancel.take() {
+            token.cancel();
+        }
+        for gate in self.stream_gates.values() {
+            if !gate.snapshot().complete {
+                gate.cancel();
+            }
+        }
+        self.stream_gates.clear();
+    }
+
+    fn release_current_audio_lease(&mut self) {
+        if let Some(path) = self.current_audio_path.take() {
+            self.cache_leases.remove(&path);
+        }
+    }
+
+    /// A plugin reload/disable cancels in-flight downloads. If the current
+    /// track is still reading a growing stream, stop it cleanly instead of
+    /// leaving the audio worker waiting on a gate that will never progress.
+    fn stop_streaming_current_before_cancel(&mut self) {
+        let Some(path) = self.current_audio_path.clone() else {
+            return;
+        };
+        let key = path.to_string_lossy().to_string();
+        let streaming = self
+            .stream_gates
+            .get(&key)
+            .is_some_and(|gate| !gate.snapshot().complete);
+        if !streaming {
+            return;
+        }
+        self.current_audio_path = None;
+        if let Some(audio) = &self.audio {
+            let _ = audio.stop();
+        }
+        self.queue.stop();
+        self.state.has_current = false;
+        self.state.playing = false;
+        self.save_queue_state(false);
+        self.refresh_queue_rows();
+    }
+
     fn apply_online_audio(&mut self, audio: OnlinePlayAudio) {
         let quality_label =
             self.online_quality_label_for(&audio.song.plugin_id, &audio.actual_quality);
         let source_name = audio.source_name;
+        if let Some(lease) = audio.lease {
+            self.cache_leases.insert(lease.path().to_path_buf(), lease);
+        }
+        if let Some(gate) = audio.stream_gate {
+            self.stream_gates
+                .retain(|_, gate| !gate.snapshot().complete);
+            self.stream_gates.insert(audio.path.clone(), gate);
+        }
         let meta = format!("{source_name} · 在线播放 · {quality_label} 本地缓存");
         let existing = self.online_track_cache.get(&audio.song.id).cloned();
         let info = OnlineTrackInfo {
@@ -5076,6 +5258,7 @@ impl Backend {
         playing: bool,
         resume_ms: u64,
     ) -> Result<(), CommandError> {
+        self.ensure_initialized();
         if !self.lua_enabled {
             return Err(CommandError::new(
                 "lua_disabled",
@@ -5102,6 +5285,15 @@ impl Backend {
         let quality_key = online_quality_key(&self.state.online_quality).to_string();
         let quality_label = self.online_quality_label_for(&song.plugin_id, &quality_key);
         let lyric_name = self.provider_display_name(&song.plugin_id);
+        let Some(cache) = self.stream_cache.clone() else {
+            return Err(CommandError::new(
+                "cache_unavailable",
+                "在线缓存尚未初始化，请稍后再试",
+            ));
+        };
+        self.cancel_active_online_stream();
+        let cancel = CancelToken::new();
+        self.online_play_cancel = Some(cancel.clone());
         self.online_play_generation = self.online_play_generation.wrapping_add(1);
         let generation = self.online_play_generation;
         self.state.online_status = format!(
@@ -5126,11 +5318,14 @@ impl Backend {
                     lyric_name,
                     playing,
                     resume_ms,
+                    cache,
+                    cancel,
                     tx,
                     wake,
                 );
             });
         if let Err(error) = spawned {
+            self.cancel_active_online_stream();
             self.state.online_status = format!("在线播放未能启动：{error}");
             return Err(CommandError::new(
                 "online_stream_failed",
@@ -5204,13 +5399,13 @@ impl Backend {
         } else {
             self.state.folder.clone()
         };
-        if folder.trim().is_empty() || is_saf_url(&folder) {
+        if folder.trim().is_empty() {
             let message =
-                "当前媒体库使用系统文件夹授权（SAF），暂不支持直接下载到媒体库目录。".to_string();
+                "还没有选择媒体库文件夹：请到 设置 → 存储 先选择媒体库文件夹。".to_string();
             self.state.download_note = message.clone();
-            return Err(CommandError::new("download_unsupported", message));
+            return Err(CommandError::new("library_folder_missing", message));
         }
-        let dir = PathBuf::from(&folder).join("Sulafat Downloads");
+        let target = download_target_for(&folder);
         let quality_key = online_quality_key(&self.state.online_quality).to_string();
         let stem = online_download_stem(&info.song);
         let track_id = info.song.id.clone();
@@ -5231,7 +5426,7 @@ impl Backend {
                     &info.song,
                     &quality_key,
                     &source_name,
-                    &dir,
+                    &target,
                     &stem,
                 );
                 let _ = tx.send(OnlineTaskResult::Download { track_id, outcome });
@@ -5275,6 +5470,7 @@ impl Backend {
             return;
         }
         self.favorites_sync_pending = true;
+        self.favorites_sync_last = Some(Instant::now());
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
         let spawned = thread::Builder::new()
@@ -5311,6 +5507,21 @@ impl Backend {
         if spawned.is_err() {
             self.favorites_sync_pending = false;
         }
+    }
+
+    /// Refresh online likes when the merged favorites page is opened, unless
+    /// a recent attempt is still pending or just finished.
+    fn maybe_start_online_favorites_sync(&mut self) {
+        if !self.lua_enabled || self.favorites_sync_pending {
+            return;
+        }
+        if self
+            .favorites_sync_last
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        self.start_online_favorites_sync();
     }
 
     fn apply_online_favorites(&mut self, records: Vec<OnlineFavoriteRecord>) {
@@ -5617,6 +5828,8 @@ impl Backend {
     fn scan_plugins(&mut self) {
         self.state.plugin_note.clear();
         self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+        self.stop_streaming_current_before_cancel();
+        self.cancel_active_online_stream();
         self.online_play_generation = self.online_play_generation.wrapping_add(1);
         let dir = plugins_dir();
         let _ = fs::create_dir_all(&dir);
@@ -6382,11 +6595,24 @@ fn online_logout_worker(source: &PluginSource, options: RuntimeOptions) -> Resul
         .map_err(|error| error.to_string())
 }
 
-fn fetch_online_stream(
+fn online_json_u64(value: &serde_json::Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(|item| {
+            item.as_u64().or_else(|| {
+                item.as_f64()
+                    .filter(|number| *number > 0.0)
+                    .map(|n| n as u64)
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn resolve_online_stream(
     runtime: &mut PluginRuntime,
     song: &OnlineSong,
     quality_key: &str,
-) -> Result<OnlineStreamMedia, String> {
+) -> Result<ResolvedOnlineStream, String> {
     let stream = runtime
         .stream(&song.provider, &song.remote_id, quality_key)
         .map_err(|error| error.to_string())?;
@@ -6417,43 +6643,223 @@ fn fetch_online_stream(
         suffix
     };
     let headers = Backend::online_media_headers(&stream);
-    let bytes = runtime
-        .download_media(url, headers, 48 * 1024 * 1024)
-        .map_err(|error| format!("音频下载失败：{error}"))?;
-    Ok(OnlineStreamMedia {
-        bytes,
+    let storage_policy = StreamStoragePolicy::from_stream_result(&stream);
+    Ok(ResolvedOnlineStream {
+        url: url.to_string(),
+        headers,
         suffix,
         actual_quality,
+        bit_rate: online_json_u64(&stream, "bitRate"),
+        size: online_json_u64(&stream, "size"),
+        storage_policy,
     })
 }
 
+fn fetch_online_stream(
+    runtime: &mut PluginRuntime,
+    song: &OnlineSong,
+    quality_key: &str,
+) -> Result<OnlineStreamMedia, String> {
+    let source = resolve_online_stream(runtime, song, quality_key)?;
+    let bytes = runtime
+        .download_media(&source.url, source.headers, ONLINE_STREAM_MAX_BYTES)
+        .map_err(|error| format!("音频下载失败：{error}"))?;
+    Ok(OnlineStreamMedia {
+        bytes,
+        suffix: source.suffix,
+    })
+}
+
+fn online_start_buffer_bytes(song: &OnlineSong, source: &ResolvedOnlineStream) -> u64 {
+    let estimate = if song.duration_ms > 0 && source.size > 0 {
+        source.size.saturating_mul(ONLINE_START_BUFFER_MS) / song.duration_ms
+    } else if source.bit_rate > 0 {
+        source.bit_rate.saturating_mul(ONLINE_START_BUFFER_MS) / 8_000
+    } else {
+        ONLINE_STREAM_FALLBACK_BYTES
+    };
+    estimate.clamp(
+        ONLINE_STREAM_MIN_BUFFER_BYTES,
+        ONLINE_STREAM_MAX_BYTES as u64,
+    )
+}
+
+fn stream_online_media(
+    permissions: &lilt_lua::Permissions,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    writer: &mut CacheWriter,
+    gate: &StreamGate,
+) -> Result<(), String> {
+    let cancel = writer.cancel_token();
+    let mut written = 0u64;
+    let mut etag: Option<String> = None;
+    let mut last_modified: Option<String> = None;
+    let mut no_store = false;
+    let outcome = lilt_lua::download_media_stream(
+        permissions,
+        url,
+        headers,
+        ONLINE_STREAM_MAX_BYTES,
+        |status, response_headers| {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("媒体请求返回 HTTP {status}"));
+            }
+            etag = response_headers.get("etag").cloned();
+            last_modified = response_headers.get("last-modified").cloned();
+            if response_headers
+                .get("cache-control")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"))
+            {
+                no_store = true;
+            }
+            Ok(())
+        },
+        |chunk| {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            writer.write_chunk(chunk)?;
+            written = written.saturating_add(chunk.len() as u64);
+            gate.set_downloaded(written);
+            Ok(())
+        },
+    );
+    match outcome {
+        Ok(_) => {
+            writer.set_validators(etag, last_modified);
+            if no_store {
+                writer.mark_no_store();
+            }
+            Ok(())
+        }
+        Err(_) if cancel.is_cancelled() => Err("cancelled".into()),
+        Err(error) => Err(format!("音频下载失败：{error}")),
+    }
+}
+
+fn spawn_online_stream_download(
+    permissions: lilt_lua::Permissions,
+    url: String,
+    headers: BTreeMap<String, String>,
+    mut writer: CacheWriter,
+    gate: StreamGate,
+) {
+    let thread_gate = gate.clone();
+    let spawned = thread::Builder::new()
+        .name("lilt-online-stream".into())
+        .spawn(move || {
+            match stream_online_media(&permissions, &url, headers, &mut writer, &thread_gate) {
+                Ok(()) => {
+                    thread_gate.finish();
+                    // Cache commit failures must not turn into playback
+                    // failures; dropping the writer cleans up the entry.
+                    let _ = writer.commit();
+                }
+                Err(message) => {
+                    if writer.is_cancelled() || message == "cancelled" {
+                        thread_gate.cancel();
+                    } else {
+                        thread_gate.fail(message);
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        gate.fail(format!("无法启动流式下载：{error}"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn online_play_audio_worker(
     runtime: &mut PluginRuntime,
+    cache: &StreamCache,
+    cancel: &CancelToken,
     song: &OnlineSong,
     quality_key: &str,
     source_name: &str,
     playing: bool,
     resume_ms: u64,
 ) -> Result<OnlinePlayAudio, String> {
-    let media = fetch_online_stream(runtime, song, quality_key)?;
-    let safe_id: String = song
-        .remote_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let stream_dir = data_dir()
-        .join("streams")
-        .join(safe_provider_segment(&song.provider));
-    fs::create_dir_all(&stream_dir).map_err(|error| format!("无法创建音频缓存目录：{error}"))?;
-    let path = stream_dir.join(format!("{safe_id}.{}", media.suffix));
-    fs::write(&path, &media.bytes).map_err(|error| format!("无法写入音频缓存：{error}"))?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let requested_quality = normalize_quality(quality_key);
+    if let Some(hit) = cache.lookup_fast(&song.provider, &song.remote_id, &requested_quality) {
+        return Ok(OnlinePlayAudio {
+            song: song.clone(),
+            source_name: source_name.to_string(),
+            actual_quality: normalize_quality(&hit.actual_quality),
+            path: hit.path.display().to_string(),
+            playing,
+            resume_ms,
+            stream_gate: None,
+            lease: Some(hit.lease),
+        });
+    }
+    let source = resolve_online_stream(runtime, song, quality_key)?;
+    let actual_quality = normalize_quality(&source.actual_quality);
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    if let Some(hit) = cache.lookup_exact(
+        &song.provider,
+        &song.remote_id,
+        &requested_quality,
+        &actual_quality,
+        &source.suffix,
+    ) {
+        return Ok(OnlinePlayAudio {
+            song: song.clone(),
+            source_name: source_name.to_string(),
+            actual_quality,
+            path: hit.path.display().to_string(),
+            playing,
+            resume_ms,
+            stream_gate: None,
+            lease: Some(hit.lease),
+        });
+    }
+    let prepared = cache.prepare_download(
+        &song.provider,
+        &song.remote_id,
+        &requested_quality,
+        &actual_quality,
+        &source.suffix,
+        source.storage_policy,
+        cancel.clone(),
+    )?;
+    let data_path = prepared.data_path.clone();
+    let _persistent = prepared.persistent;
+    let playback_lease = prepared.playback_lease;
+    let writer = prepared.writer;
+    if cancel.is_cancelled() {
+        drop(playback_lease);
+        drop(writer);
+        return Err("cancelled".into());
+    }
+    let target_bytes = online_start_buffer_bytes(song, &source);
+    let gate = StreamGate::new();
+    spawn_online_stream_download(
+        runtime.manifest().permissions.clone(),
+        source.url,
+        source.headers,
+        writer,
+        gate.clone(),
+    );
+    stream_cache::wait_for_buffer(&gate, target_bytes, cancel)?;
     Ok(OnlinePlayAudio {
         song: song.clone(),
         source_name: source_name.to_string(),
-        actual_quality: media.actual_quality,
-        path: path.display().to_string(),
+        actual_quality,
+        path: data_path.display().to_string(),
         playing,
         resume_ms,
+        stream_gate: Some(gate),
+        lease: Some(playback_lease),
     })
 }
 
@@ -6529,17 +6935,55 @@ fn run_online_download_worker(
     song: &OnlineSong,
     quality_key: &str,
     source_name: &str,
-    dir: &Path,
+    target: &DownloadTarget,
     stem: &str,
 ) -> Result<OnlineDownloadOutcome, String> {
     let mut runtime = PluginRuntime::with_options(source, options)
         .map_err(|error| format!("{source_name}：无法加载在线插件：{error}"))?;
     let media = fetch_online_stream(&mut runtime, song, quality_key)
         .map_err(|message| format!("{source_name}：{message}"))?;
-    fs::create_dir_all(dir).map_err(|error| format!("无法创建下载目录：{error}"))?;
-    let path = unique_download_path(dir, stem, &media.suffix);
-    fs::write(&path, &media.bytes).map_err(|error| format!("无法写入下载文件：{error}"))?;
-    Ok(OnlineDownloadOutcome { path })
+    match target {
+        DownloadTarget::Folder(dir) => {
+            fs::create_dir_all(dir).map_err(|error| format!("无法创建下载目录：{error}"))?;
+            let path = unique_download_path(dir, stem, &media.suffix);
+            fs::write(&path, &media.bytes).map_err(|error| format!("无法写入下载文件：{error}"))?;
+            let label = path.display().to_string();
+            Ok(OnlineDownloadOutcome { path, label })
+        }
+        DownloadTarget::SafTree {
+            tree_uri,
+            staging_root,
+        } => {
+            fs::create_dir_all(staging_root)
+                .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
+            let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+            let staging = staging_root.join(format!("stage-{}-{nonce}", std::process::id()));
+            let written = (|| -> Result<(PathBuf, String), String> {
+                fs::create_dir_all(&staging)
+                    .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
+                let staged = unique_download_path(&staging, stem, &media.suffix);
+                fs::write(&staged, &media.bytes)
+                    .map_err(|error| format!("无法写入下载暂存文件：{error}"))?;
+                let file_name = staged
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(stem)
+                    .to_string();
+                let uri = bern::platform::export_path(&staged, tree_uri)
+                    .map_err(|error| format!("无法写入媒体库文件夹：{}", error.message))?;
+                let exported = folder_label(&uri);
+                let label = if exported.contains('/') {
+                    exported
+                } else {
+                    format!("{}/{}", folder_label(tree_uri), file_name)
+                };
+                Ok((PathBuf::from(uri), label))
+            })();
+            let _ = fs::remove_dir_all(&staging);
+            let (path, label) = written?;
+            Ok(OnlineDownloadOutcome { path, label })
+        }
+    }
 }
 
 fn run_online_favorites_worker(
@@ -7375,6 +7819,8 @@ fn run_online_play_worker(
     lyric_name: String,
     playing: bool,
     resume_ms: u64,
+    cache: StreamCache,
+    cancel: CancelToken,
     tx: Sender<OnlineTaskResult>,
     wake: Option<Waker>,
 ) {
@@ -7396,6 +7842,8 @@ fn run_online_play_worker(
     };
     match online_play_audio_worker(
         &mut runtime,
+        &cache,
+        &cancel,
         &song,
         &quality_key,
         &source_name,
@@ -7420,13 +7868,15 @@ fn run_online_play_worker(
             }
         }
         Err(message) => {
-            let _ = tx.send(OnlineTaskResult::PlayAudio {
-                generation,
-                outcome: Err(OnlinePlayFailure {
-                    source_name,
-                    message,
-                }),
-            });
+            if !cancel.is_cancelled() {
+                let _ = tx.send(OnlineTaskResult::PlayAudio {
+                    generation,
+                    outcome: Err(OnlinePlayFailure {
+                        source_name,
+                        message,
+                    }),
+                });
+            }
             if let Some(wake) = wake {
                 wake();
             }
@@ -7812,19 +8262,6 @@ fn album_key(title: &str, artist: &str) -> String {
     format!("{title}\u{1f}{artist}")
 }
 
-fn safe_provider_segment(provider: &str) -> String {
-    let cleaned: String = provider
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect();
-    if cleaned.is_empty() {
-        "online".into()
-    } else {
-        cleaned
-    }
-}
-
 fn parse_provider_describe(
     value: &serde_json::Value,
     provider: Option<&str>,
@@ -8077,6 +8514,7 @@ impl lilt::Engine for Backend {
 
     fn wake(&mut self) {
         self.ensure_initialized();
+        self.expire_lyric_follow_pause();
         self.window_sync_scheduled = false;
         self.sync_window_mode();
         self.sync_exit_prompt();
@@ -8137,9 +8575,17 @@ impl lilt::Engine for Backend {
         }
         while let Ok(event) = self.audio_events.try_recv() {
             match event {
+                AudioEvent::SourceReleased(path) => {
+                    if self.current_audio_path.as_ref() != Some(&path) {
+                        self.cache_leases.remove(&path);
+                    }
+                }
                 AudioEvent::Ended => {
+                    self.release_current_audio_lease();
+                    self.cancel_active_online_stream();
                     self.record_current_completion();
                     if self.queue.next_index(true).is_some() {
+                        self.save_queue_state(true);
                         if let Err(error) = self.load_current() {
                             self.state.feedback = error.message.clone();
                             self.state.playing = false;
@@ -8151,10 +8597,13 @@ impl lilt::Engine for Backend {
                         if let Some(audio) = &self.audio {
                             let _ = audio.stop();
                         }
+                        self.save_queue_state(true);
                         self.refresh_queue_rows();
                     }
                 }
                 AudioEvent::Error(error) => {
+                    self.release_current_audio_lease();
+                    self.cancel_active_online_stream();
                     self.state.feedback = format!("播放失败：{error}");
                     self.state.playing = false;
                     self.queue.stop();
@@ -8162,6 +8611,7 @@ impl lilt::Engine for Backend {
                     if let Some(audio) = &self.audio {
                         let _ = audio.stop();
                     }
+                    self.save_queue_state(true);
                     self.refresh_queue_rows();
                 }
             }
@@ -8214,6 +8664,9 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         self.navigate(page);
         self.page = 0;
+        if self.state.page == Page::Library && self.state.library_tab == LibraryTab::Favorites {
+            self.maybe_start_online_favorites_sync();
+        }
         self.rebuild_view();
         Ok(())
     }
@@ -8223,6 +8676,9 @@ impl lilt::Commands for Backend {
         if let Some(target) = self.pop_back_target() {
             self.state.page = target;
             self.page = 0;
+            if self.state.page != Page::NowPlaying {
+                self.reset_lyric_follow();
+            }
         }
         self.rebuild_view();
         Ok(())
@@ -8233,6 +8689,9 @@ impl lilt::Commands for Backend {
         self.state.library_tab = tab;
         self.navigate(Page::Library);
         self.page = 0;
+        if self.state.library_tab == LibraryTab::Favorites {
+            self.maybe_start_online_favorites_sync();
+        }
         self.rebuild_view();
         Ok(())
     }
@@ -9119,6 +9578,8 @@ impl lilt::Commands for Backend {
                 let _ = audio.stop();
             }
             self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+            self.cancel_active_online_stream();
+            self.current_audio_path = None;
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
             self.state.has_current = false;
             self.state.playing = false;
@@ -9143,6 +9604,8 @@ impl lilt::Commands for Backend {
                         let _ = audio.stop();
                     }
                     self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+                    self.cancel_active_online_stream();
+                    self.current_audio_path = None;
                     self.online_play_generation = self.online_play_generation.wrapping_add(1);
                     self.state.has_current = false;
                     self.state.playing = false;
@@ -9366,6 +9829,24 @@ impl lilt::Commands for Backend {
         self.state.progress = permille as i64;
         self.state.position_label = format_duration(target);
         self.sync_lyrics_forced(target);
+        self.center_current_lyric();
+        Ok(())
+    }
+
+    fn set_lyrics_browsing(&mut self, browsing: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if browsing {
+            self.lyric_follow_paused = true;
+            self.lyric_follow_resume_at = None;
+        } else if self.lyric_follow_paused {
+            self.lyric_follow_resume_at = Some(Instant::now() + Self::LYRIC_FOLLOW_RESUME_DELAY);
+        }
+        Ok(())
+    }
+
+    fn follow_lyrics(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.center_current_lyric();
         Ok(())
     }
 
@@ -9399,6 +9880,8 @@ impl lilt::Commands for Backend {
             self.state.plugins.clear();
             self.state.has_plugins = false;
             self.plugin_runtimes.clear();
+            self.stop_streaming_current_before_cancel();
+            self.cancel_active_online_stream();
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
             self.cancel_qr_login_state();
             self.clear_online_results();
@@ -9518,6 +10001,8 @@ impl lilt::Commands for Backend {
         if changed {
             self.save_persist();
         }
+        self.stop_streaming_current_before_cancel();
+        self.cancel_active_online_stream();
         self.online_play_generation = self.online_play_generation.wrapping_add(1);
         if self.lua_enabled {
             self.scan_plugins();
@@ -12319,6 +12804,27 @@ mod tests {
     }
 
     #[test]
+    fn download_target_uses_document_tree_export_for_saf_libraries() {
+        let tree = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        match download_target_for(tree) {
+            DownloadTarget::SafTree {
+                tree_uri,
+                staging_root,
+            } => {
+                assert_eq!(tree_uri, tree);
+                assert!(staging_root.ends_with("downloads"));
+            }
+            DownloadTarget::Folder(_) => panic!("SAF tree must not be treated as a local folder"),
+        }
+        match download_target_for("/music") {
+            DownloadTarget::Folder(dir) => {
+                assert_eq!(dir, PathBuf::from("/music").join("Sulafat Downloads"));
+            }
+            DownloadTarget::SafTree { .. } => panic!("local folder must not use SAF export"),
+        }
+    }
+
+    #[test]
     fn yrc_words_and_translation_are_parsed() {
         let value = serde_json::json!([{
             "lrc": "[00:01.00]Hello world",
@@ -12361,6 +12867,55 @@ mod tests {
             backend.lyric_lit_path(0),
             "1.000 0 1.500 3 2.000 3 2.500 5 3.000 5"
         );
+    }
+
+    #[test]
+    fn lyric_tiers_and_manual_scroll_follow_pause_resume() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.state.has_lyrics = true;
+        backend.state.playing = true;
+        backend.current_duration_ms = 10_000;
+        backend.current_lyrics = ["One", "Two", "Three", "Four"]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| LyricEntry {
+                time_ms: index as u64 * 1_000,
+                end_ms: (index as u64 + 1) * 1_000,
+                text: (*text).into(),
+                translation: None,
+                words: Vec::new(),
+            })
+            .collect();
+        backend.sync_lyrics_inner(1_500, false);
+        let distances: Vec<i64> = backend.state.lyrics.iter().map(|l| l.distance).collect();
+        assert_eq!(distances, vec![-1, 0, 1, 2]);
+        assert_eq!(backend.state.current_lyric_id, "line-1");
+        let before = backend.state.lyric_scroll_tick;
+
+        // Manual scrolling pauses auto-follow while the active highlight and
+        // tiers keep updating.
+        <Backend as lilt::Commands>::set_lyrics_browsing(&mut backend, true).unwrap();
+        backend.sync_lyrics_inner(2_500, false);
+        assert_eq!(backend.state.current_lyric_id, "line-2");
+        assert_eq!(backend.state.lyrics[2].distance, 0);
+        assert_eq!(backend.state.lyrics[1].distance, -1);
+        assert_eq!(backend.state.lyrics[3].distance, 1);
+        assert_eq!(backend.state.lyric_scroll_tick, before);
+
+        // Releasing schedules a delayed resume that re-centres the active line.
+        <Backend as lilt::Commands>::set_lyrics_browsing(&mut backend, false).unwrap();
+        assert!(backend.lyric_follow_paused);
+        assert!(backend.lyric_follow_resume_at.is_some());
+        backend.expire_lyric_follow_pause();
+        assert_eq!(backend.state.lyric_scroll_tick, before);
+        backend.lyric_follow_resume_at = Some(Instant::now() - Duration::from_millis(1));
+        backend.expire_lyric_follow_pause();
+        assert!(!backend.lyric_follow_paused);
+        assert_eq!(backend.state.lyric_scroll_tick, before + 1);
+
+        <Backend as lilt::Commands>::follow_lyrics(&mut backend).unwrap();
+        assert_eq!(backend.state.lyric_scroll_tick, before + 2);
     }
 
     #[test]
@@ -12636,6 +13191,98 @@ mod tests {
         fs::write(&first, b"bytes").unwrap();
         let second = unique_download_path(&dir, "Artist - Song", "flac");
         assert_eq!(second.file_name().unwrap(), "Artist - Song (2).flac");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn online_stream_test_song(duration_ms: u64) -> OnlineSong {
+        OnlineSong {
+            id: "sulafat.netease:song:123".into(),
+            remote_id: "123".into(),
+            plugin_id: "sulafat.netease".into(),
+            provider: "netease".into(),
+            source_name: "网易云音乐".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms,
+            cover_url: None,
+        }
+    }
+
+    fn online_stream_test_source(size: u64, bit_rate: u64) -> ResolvedOnlineStream {
+        ResolvedOnlineStream {
+            url: "https://example.com/audio.mp3".into(),
+            headers: BTreeMap::new(),
+            suffix: "mp3".into(),
+            actual_quality: "exhigh".into(),
+            bit_rate,
+            size,
+            storage_policy: StreamStoragePolicy::PersistentCache,
+        }
+    }
+
+    #[test]
+    fn online_start_buffer_targets_ten_seconds_with_fallbacks_and_clamps() {
+        let song = online_stream_test_song(240_000);
+        assert_eq!(
+            online_start_buffer_bytes(&song, &online_stream_test_source(4_800_000, 160_000)),
+            200_000
+        );
+        let no_duration = online_stream_test_song(0);
+        assert_eq!(
+            online_start_buffer_bytes(&no_duration, &online_stream_test_source(0, 320_000)),
+            400_000
+        );
+        assert_eq!(
+            online_start_buffer_bytes(&no_duration, &online_stream_test_source(0, 0)),
+            ONLINE_STREAM_FALLBACK_BYTES
+        );
+        let long = online_stream_test_song(300_000);
+        assert_eq!(
+            online_start_buffer_bytes(&long, &online_stream_test_source(30_000, 0)),
+            ONLINE_STREAM_MIN_BUFFER_BYTES
+        );
+        let huge = online_stream_test_song(10_000);
+        assert_eq!(
+            online_start_buffer_bytes(&huge, &online_stream_test_source(900_000_000, 0)),
+            ONLINE_STREAM_MAX_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn cancel_active_online_stream_cancels_token_and_gate() {
+        let mut backend = Backend::default();
+        let token = CancelToken::new();
+        backend.online_play_cancel = Some(token.clone());
+        let gate = StreamGate::new();
+        backend.stream_gates.insert("track".into(), gate.clone());
+        backend.cancel_active_online_stream();
+        assert!(token.is_cancelled());
+        assert!(gate.snapshot().cancelled);
+        assert!(backend.stream_gates.is_empty());
+    }
+
+    #[test]
+    fn legacy_done_cache_is_not_treated_as_valid_stream_cache() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("lilt-stream-cache-{}-{unique}", std::process::id()));
+        let provider = dir.join("streams").join("netease");
+        fs::create_dir_all(&provider).unwrap();
+        let complete = provider.join("123.exhigh.lossless.abc-1.mp3");
+        fs::write(&complete, b"audio").unwrap();
+        fs::write(provider.join("123.exhigh.lossless.abc-1.mp3.done"), b"1").unwrap();
+        let partial = provider.join("123.exhigh.lossless.def-2.flac");
+        fs::write(&partial, b"partial").unwrap();
+        let cache = StreamCache::new(&dir);
+        cache.wait_recovered();
+        assert!(cache.lookup_fast("netease", "123", "exhigh").is_none());
+        assert!(cache.lookup_fast("netease", "123", "lossless").is_none());
+        assert!(!complete.exists());
+        assert!(!partial.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,17 +11,18 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::Decoder;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use thiserror::Error;
@@ -39,12 +40,17 @@ pub enum AudioError {
     Unsupported(String),
     #[error("decode failed: {0}")]
     Decode(String),
+    #[error("playback interrupted")]
+    Interrupted,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioEvent {
     Ended,
     Error(String),
+    /// The worker dropped the previous file/stream handle. Backends use this
+    /// to release cache leases only after the OS has released the file.
+    SourceReleased(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,8 +60,191 @@ pub struct PlaybackSnapshot {
     pub volume: f32,
 }
 
+/// Shared progress state for a file that is still being downloaded. The
+/// downloader publishes bytes as they are written; the audio worker reads the
+/// same file through [`AudioHandle::load_stream`] and waits at the current
+/// end instead of treating a partial file as end-of-stream.
+#[derive(Clone)]
+pub struct StreamGate {
+    inner: Arc<StreamGateInner>,
+}
+
+struct StreamGateInner {
+    state: Mutex<StreamGateState>,
+    changed: Condvar,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StreamGateState {
+    downloaded: u64,
+    complete: bool,
+    cancelled: bool,
+    failed: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamStatus {
+    pub downloaded: u64,
+    pub complete: bool,
+    pub cancelled: bool,
+    pub failed: Option<String>,
+}
+
+impl StreamGate {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(StreamGateInner {
+                state: Mutex::new(StreamGateState::default()),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamGateState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn status_from(state: &StreamGateState) -> StreamStatus {
+        StreamStatus {
+            downloaded: state.downloaded,
+            complete: state.complete,
+            cancelled: state.cancelled,
+            failed: state.failed.clone(),
+        }
+    }
+
+    pub fn snapshot(&self) -> StreamStatus {
+        Self::status_from(&self.lock())
+    }
+
+    pub fn set_downloaded(&self, bytes: u64) {
+        let mut state = self.lock();
+        if bytes > state.downloaded {
+            state.downloaded = bytes;
+            self.inner.changed.notify_all();
+        }
+    }
+
+    pub fn finish(&self) {
+        let mut state = self.lock();
+        state.complete = true;
+        self.inner.changed.notify_all();
+    }
+
+    /// Stop a streaming source without reporting a playback error.
+    pub fn cancel(&self) {
+        let mut state = self.lock();
+        state.cancelled = true;
+        self.inner.changed.notify_all();
+    }
+
+    pub fn fail(&self, message: impl Into<String>) {
+        let mut state = self.lock();
+        if state.failed.is_none() {
+            state.failed = Some(message.into());
+        }
+        self.inner.changed.notify_all();
+    }
+
+    pub fn wait_update(&self, timeout: Duration) -> StreamStatus {
+        let state = self.lock();
+        if state.complete || state.cancelled || state.failed.is_some() {
+            return Self::status_from(&state);
+        }
+        let (state, _) = self
+            .inner
+            .changed
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(|error| error.into_inner());
+        Self::status_from(&state)
+    }
+}
+
+impl Default for StreamGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct GrowingSource {
+    file: File,
+    gate: StreamGate,
+    interrupt: Arc<AtomicBool>,
+    pos: u64,
+}
+
+impl Read for GrowingSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.interrupt.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "playback interrupted",
+                ));
+            }
+            let status = self.gate.snapshot();
+            if status.cancelled {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "playback cancelled",
+                ));
+            }
+            if self.pos < status.downloaded {
+                let available = (status.downloaded - self.pos).min(buf.len() as u64) as usize;
+                let read = self.file.read(&mut buf[..available])?;
+                if read > 0 {
+                    self.pos = self.pos.saturating_add(read as u64);
+                    return Ok(read);
+                }
+            } else if let Some(message) = status.failed {
+                return Err(io::Error::other(message));
+            } else if status.complete {
+                return Ok(0);
+            }
+            let _ = self.gate.wait_update(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Seek for GrowingSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(offset) => self.pos.saturating_add_signed(offset),
+            SeekFrom::End(offset) => self
+                .gate
+                .snapshot()
+                .downloaded
+                .saturating_add_signed(offset),
+        };
+        let target = self.file.seek(SeekFrom::Start(target))?;
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+impl MediaSource for GrowingSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
 enum AudioCommand {
-    Load { path: PathBuf, start_ms: u64 },
+    Load {
+        path: PathBuf,
+        start_ms: u64,
+        gate: Option<StreamGate>,
+    },
     SetPaused(bool),
     Seek(u64),
     Stop,
@@ -71,6 +260,7 @@ struct Shared {
     eof: AtomicBool,
     drained: AtomicBool,
     output_rate: AtomicU32,
+    interrupt: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -100,6 +290,7 @@ impl AudioHandle {
             eof: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             output_rate: AtomicU32::new(48_000),
+            interrupt: Arc::new(AtomicBool::new(false)),
         });
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let worker_shared = Arc::clone(&shared);
@@ -124,9 +315,25 @@ impl AudioHandle {
     }
 
     pub fn load(&self, path: impl AsRef<Path>, start_ms: u64) -> Result<(), AudioError> {
+        self.shared.interrupt.store(true, Ordering::Release);
         self.send(AudioCommand::Load {
             path: path.as_ref().to_path_buf(),
             start_ms,
+            gate: None,
+        })
+    }
+
+    pub fn load_stream(
+        &self,
+        path: impl AsRef<Path>,
+        start_ms: u64,
+        gate: StreamGate,
+    ) -> Result<(), AudioError> {
+        self.shared.interrupt.store(true, Ordering::Release);
+        self.send(AudioCommand::Load {
+            path: path.as_ref().to_path_buf(),
+            start_ms,
+            gate: Some(gate),
         })
     }
 
@@ -136,6 +343,7 @@ impl AudioHandle {
     }
 
     pub fn seek(&self, position_ms: u64) -> Result<(), AudioError> {
+        self.shared.interrupt.store(true, Ordering::Release);
         self.send(AudioCommand::Seek(position_ms))
     }
 
@@ -149,6 +357,7 @@ impl AudioHandle {
 
     pub fn stop(&self) -> Result<(), AudioError> {
         self.shared.paused.store(true, Ordering::Release);
+        self.shared.interrupt.store(true, Ordering::Release);
         self.send(AudioCommand::Stop)
     }
 
@@ -173,6 +382,7 @@ impl AudioHandle {
 
 impl Drop for AudioHandle {
     fn drop(&mut self) {
+        self.shared.interrupt.store(true, Ordering::Release);
         let _ = self.commands.send(AudioCommand::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -198,26 +408,95 @@ enum Pump {
     Finished,
 }
 
+fn wait_stream_complete(gate: &StreamGate, interrupt: &Arc<AtomicBool>) -> Result<(), AudioError> {
+    loop {
+        if interrupt.load(Ordering::Acquire) {
+            return Err(AudioError::Interrupted);
+        }
+        let status = gate.wait_update(Duration::from_millis(50));
+        if status.cancelled {
+            return Err(AudioError::Interrupted);
+        }
+        if let Some(message) = status.failed {
+            return Err(AudioError::Decode(message));
+        }
+        if status.complete {
+            return Ok(());
+        }
+    }
+}
+
 impl Playback {
     fn open(path: &Path, start_ms: u64, ring_rate: u32) -> Result<Self, AudioError> {
+        Self::open_inner(path, start_ms, ring_rate, None)
+    }
+
+    fn open_stream(
+        path: &Path,
+        start_ms: u64,
+        ring_rate: u32,
+        gate: StreamGate,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, AudioError> {
+        Self::open_inner(path, start_ms, ring_rate, Some((gate, interrupt)))
+    }
+
+    fn open_inner(
+        path: &Path,
+        start_ms: u64,
+        ring_rate: u32,
+        stream: Option<(StreamGate, Arc<AtomicBool>)>,
+    ) -> Result<Self, AudioError> {
         let file = File::open(path)
             .map_err(|e| AudioError::Unsupported(format!("{}: {e}", path.display())))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let fallback = stream
+            .as_ref()
+            .map(|(gate, interrupt)| (gate.clone(), Arc::clone(interrupt)));
+        let source: Box<dyn MediaSource> = match stream {
+            Some((gate, interrupt)) => Box::new(GrowingSource {
+                file,
+                gate,
+                interrupt,
+                pos: 0,
+            }),
+            None => Box::new(file),
+        };
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
             hint.with_extension(ext);
         }
-        let probed = symphonia::default::get_probe()
-            .format(
-                &hint,
-                mss,
-                &FormatOptions {
-                    enable_gapless: true,
-                    ..Default::default()
-                },
-                &MetadataOptions::default(),
-            )
-            .map_err(|e| AudioError::Decode(e.to_string()))?;
+        let probed = match symphonia::default::get_probe().format(
+            &hint,
+            mss,
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
+            &MetadataOptions::default(),
+        ) {
+            Ok(probed) => probed,
+            Err(error) => {
+                let message = error.to_string();
+                if let Some((gate, interrupt)) = fallback
+                    && message.to_ascii_lowercase().contains("moov")
+                {
+                    // Some M4A files keep their moov atom after mdat; Symphonia
+                    // cannot probe those from an unseekable growing file, so
+                    // wait for the complete cache before retrying as a file.
+                    wait_stream_complete(&gate, &interrupt)?;
+                    return Self::open(path, start_ms, ring_rate);
+                }
+                return Err(match error {
+                    SymphoniaError::IoError(error)
+                        if error.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        AudioError::Interrupted
+                    }
+                    other => AudioError::Decode(other.to_string()),
+                });
+            }
+        };
         let format = probed.format;
         let track = format
             .default_track()
@@ -280,6 +559,11 @@ impl Playback {
                 {
                     self.eof = true;
                     return Ok(());
+                }
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    return Err(AudioError::Interrupted);
                 }
                 Err(error) => return Err(AudioError::Decode(error.to_string())),
             };
@@ -370,6 +654,189 @@ impl Playback {
     }
 }
 
+struct ActivePlayback {
+    playback: Option<Playback>,
+    current_path: Option<PathBuf>,
+    open_source_path: Option<PathBuf>,
+    current_gate: Option<StreamGate>,
+    base_ms: u64,
+    last_ended: bool,
+}
+
+impl ActivePlayback {
+    fn new() -> Self {
+        Self {
+            playback: None,
+            current_path: None,
+            open_source_path: None,
+            current_gate: None,
+            base_ms: 0,
+            last_ended: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_current(
+        &mut self,
+        path: &Path,
+        start_ms: u64,
+        output_rate: u32,
+        shared: &Arc<Shared>,
+        events: &Sender<AudioEvent>,
+        wake: &Option<Arc<dyn Fn() + Send + Sync>>,
+        notify_wake: bool,
+    ) {
+        let previous_source = self.open_source_path.clone();
+        let opened = match self.current_gate.as_ref() {
+            Some(gate) => Playback::open_stream(
+                path,
+                start_ms,
+                output_rate,
+                gate.clone(),
+                Arc::clone(&shared.interrupt),
+            ),
+            None => Playback::open(path, start_ms, output_rate),
+        };
+        match opened {
+            Ok(playback) => {
+                self.playback = Some(playback);
+                self.open_source_path = Some(path.to_path_buf());
+                if let Some(previous) = previous_source
+                    && previous != path
+                {
+                    let _ = events.send(AudioEvent::SourceReleased(previous));
+                }
+                self.last_ended = false;
+            }
+            Err(AudioError::Interrupted) => {
+                self.playback = None;
+                if let Some(previous) = self.open_source_path.take() {
+                    let _ = events.send(AudioEvent::SourceReleased(previous));
+                }
+            }
+            Err(error) => {
+                self.playback = None;
+                if let Some(previous) = self.open_source_path.take() {
+                    let _ = events.send(AudioEvent::SourceReleased(previous));
+                }
+                let _ = events.send(AudioEvent::Error(error.to_string()));
+                if notify_wake {
+                    let _ = wake.as_ref().map(|wake| wake());
+                }
+            }
+        }
+    }
+
+    fn handle(
+        &mut self,
+        command: AudioCommand,
+        shared: &Arc<Shared>,
+        events: &Sender<AudioEvent>,
+        wake: &Option<Arc<dyn Fn() + Send + Sync>>,
+        output_rate: u32,
+        has_output: bool,
+    ) -> bool {
+        match command {
+            AudioCommand::Shutdown => return true,
+            AudioCommand::Load {
+                path,
+                start_ms,
+                gate,
+            } => {
+                shared.interrupt.store(false, Ordering::Release);
+                self.current_path = Some(path.clone());
+                self.current_gate = gate;
+                self.base_ms = start_ms;
+                let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                shared.eof.store(false, Ordering::Release);
+                shared.drained.store(false, Ordering::Release);
+                shared.rendered_frames.store(0, Ordering::Release);
+                shared.paused.store(false, Ordering::Release);
+                if has_output {
+                    wait_for_callback(shared, generation);
+                }
+                self.open_current(&path, start_ms, output_rate, shared, events, wake, true);
+            }
+            AudioCommand::SetPaused(paused) => {
+                shared.paused.store(paused, Ordering::Release);
+                let _ = wake.as_ref().map(|wake| wake());
+            }
+            AudioCommand::Seek(position_ms) => {
+                let Some(path) = self.current_path.clone() else {
+                    return false;
+                };
+                shared.interrupt.store(false, Ordering::Release);
+                self.base_ms = position_ms;
+                let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                shared.eof.store(false, Ordering::Release);
+                shared.drained.store(false, Ordering::Release);
+                shared.rendered_frames.store(0, Ordering::Release);
+                if has_output {
+                    wait_for_callback(shared, generation);
+                }
+                self.open_current(&path, position_ms, output_rate, shared, events, wake, false);
+                let _ = wake.as_ref().map(|wake| wake());
+            }
+            AudioCommand::Stop => {
+                self.playback = None;
+                self.current_path = None;
+                self.current_gate = None;
+                if let Some(previous) = self.open_source_path.take() {
+                    let _ = events.send(AudioEvent::SourceReleased(previous));
+                }
+                let _ = shared.generation.fetch_add(1, Ordering::AcqRel);
+                shared.paused.store(true, Ordering::Release);
+                shared.eof.store(false, Ordering::Release);
+                shared.drained.store(false, Ordering::Release);
+                shared.rendered_frames.store(0, Ordering::Release);
+            }
+        }
+        false
+    }
+}
+
+struct Output {
+    stream: Stream,
+    producer: rtrb::Producer<f32>,
+    rate: u32,
+}
+
+fn stream_error_is_recoverable(error: &cpal::StreamError) -> bool {
+    matches!(error, cpal::StreamError::DeviceNotAvailable)
+}
+
+fn open_output(shared: &Arc<Shared>, errors: &Sender<cpal::StreamError>) -> Result<Output, String> {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        return Err("no default output device".into());
+    };
+    let supported = device
+        .default_output_config()
+        .map_err(|error| error.to_string())?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let rate = config.sample_rate.0;
+    let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_SAMPLES);
+    let error_events = errors.clone();
+    let stream = build_stream(
+        &device,
+        &config,
+        sample_format,
+        Arc::clone(shared),
+        consumer,
+        config.channels as usize,
+        move |error| {
+            let _ = error_events.send(error);
+        },
+    )?;
+    stream.play().map_err(|error| error.to_string())?;
+    Ok(Output {
+        stream,
+        producer,
+        rate,
+    })
+}
+
 fn audio_thread(
     commands: Receiver<AudioCommand>,
     events: Sender<AudioEvent>,
@@ -377,124 +844,72 @@ fn audio_thread(
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ready: Sender<Result<(), String>>,
 ) {
-    let host = cpal::default_host();
-    let Some(device) = host.default_output_device() else {
-        let _ = ready.send(Err("no default output device".into()));
-        return;
-    };
-    let supported = match device.default_output_config() {
-        Ok(config) => config,
-        Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return;
+    let (error_tx, error_rx) = mpsc::channel::<cpal::StreamError>();
+    let mut output = match open_output(&shared, &error_tx) {
+        Ok(output) => {
+            shared.output_rate.store(output.rate, Ordering::Relaxed);
+            let _ = ready.send(Ok(()));
+            Some(output)
         }
-    };
-    let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
-    let output_rate = config.sample_rate.0;
-    shared.output_rate.store(output_rate, Ordering::Relaxed);
-    let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_SAMPLES);
-    let error_events = events.clone();
-    let callback_shared = Arc::clone(&shared);
-    let error_wake = wake.clone();
-    let stream = build_stream(
-        &device,
-        &config,
-        sample_format,
-        callback_shared,
-        consumer,
-        config.channels as usize,
-        move |error| {
-            let _ = error_events.send(AudioEvent::Error(error));
-            if let Some(wake) = &error_wake {
-                wake();
-            }
-        },
-    );
-    let stream = match stream {
-        Ok(stream) => stream,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
         }
     };
-    if let Err(error) = stream.play() {
-        let _ = ready.send(Err(error.to_string()));
-        return;
-    }
-    let _ = ready.send(Ok(()));
-
-    let mut producer = producer;
-    let mut playback: Option<Playback> = None;
-    let mut current_path: Option<PathBuf> = None;
-    let mut base_ms: u64 = 0;
+    let mut active = ActivePlayback::new();
     let mut last_wake = Instant::now();
-    let mut last_ended = false;
+    let mut output_retry_at: Option<Instant> = None;
 
     loop {
+        // AAudio on Android disconnects the output stream when the app moves
+        // to the background, the audio route changes or the device is
+        // unplugged. Rebuild the stream and resume from the played position
+        // instead of treating that transient state as a fatal failure.
+        let mut lost_output = false;
+        while let Ok(error) = error_rx.try_recv() {
+            if stream_error_is_recoverable(&error) {
+                lost_output = true;
+            } else {
+                let _ = events.send(AudioEvent::Error(error.to_string()));
+                let _ = wake.as_ref().map(|wake| wake());
+            }
+        }
+        if lost_output {
+            output = None;
+            output_retry_at = Some(Instant::now());
+        }
+
         let mut shutdown = false;
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                AudioCommand::Shutdown => {
+        let output_rate = shared.output_rate.load(Ordering::Relaxed).max(1);
+        if active.playback.is_none() && output.is_some() {
+            match commands.recv_timeout(Duration::from_millis(40)) {
+                Ok(command) => {
+                    if active.handle(
+                        command,
+                        &shared,
+                        &events,
+                        &wake,
+                        output_rate,
+                        output.is_some(),
+                    ) {
+                        shutdown = true;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            while let Ok(command) = commands.try_recv() {
+                if active.handle(
+                    command,
+                    &shared,
+                    &events,
+                    &wake,
+                    output_rate,
+                    output.is_some(),
+                ) {
                     shutdown = true;
                     break;
-                }
-                AudioCommand::Load { path, start_ms } => {
-                    current_path = Some(path.clone());
-                    base_ms = start_ms;
-                    let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    shared.eof.store(false, Ordering::Release);
-                    shared.drained.store(false, Ordering::Release);
-                    shared.rendered_frames.store(0, Ordering::Release);
-                    shared.paused.store(false, Ordering::Release);
-                    wait_for_callback(&shared, generation);
-                    match Playback::open(&path, start_ms, output_rate) {
-                        Ok(p) => {
-                            playback = Some(p);
-                            last_ended = false;
-                        }
-                        Err(error) => {
-                            playback = None;
-                            let _ = events.send(AudioEvent::Error(error.to_string()));
-                            let _ = wake.as_ref().map(|wake| wake());
-                        }
-                    }
-                }
-                AudioCommand::SetPaused(paused) => {
-                    shared.paused.store(paused, Ordering::Release);
-                    let _ = wake.as_ref().map(|wake| wake());
-                }
-                AudioCommand::Seek(position_ms) => {
-                    let Some(path) = current_path.clone() else {
-                        continue;
-                    };
-                    base_ms = position_ms;
-                    let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    shared.eof.store(false, Ordering::Release);
-                    shared.drained.store(false, Ordering::Release);
-                    shared.rendered_frames.store(0, Ordering::Release);
-                    wait_for_callback(&shared, generation);
-                    match Playback::open(&path, position_ms, output_rate) {
-                        Ok(p) => {
-                            playback = Some(p);
-                            last_ended = false;
-                        }
-                        Err(error) => {
-                            playback = None;
-                            let _ = events.send(AudioEvent::Error(error.to_string()));
-                        }
-                    }
-                    let _ = wake.as_ref().map(|wake| wake());
-                }
-                AudioCommand::Stop => {
-                    playback = None;
-                    current_path = None;
-                    let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    let _ = generation;
-                    shared.paused.store(true, Ordering::Release);
-                    shared.eof.store(false, Ordering::Release);
-                    shared.drained.store(false, Ordering::Release);
-                    shared.rendered_frames.store(0, Ordering::Release);
                 }
             }
         }
@@ -502,10 +917,54 @@ fn audio_thread(
             break;
         }
 
-        if let Some(current) = playback.as_mut() {
+        if output.is_none() && output_retry_at.is_some_and(|at| Instant::now() >= at) {
+            let now = Instant::now();
+            let active_playback = active.playback.is_some();
+            let resume_ms = if active_playback {
+                let frames = shared.rendered_frames.load(Ordering::Relaxed);
+                active
+                    .base_ms
+                    .saturating_add(frames.saturating_mul(1000) / output_rate as u64)
+            } else {
+                0
+            };
+            match open_output(&shared, &error_tx) {
+                Ok(next) => {
+                    let next_rate = next.rate;
+                    if next_rate != output_rate {
+                        // Keep the published progress continuous when the
+                        // rebuilt device runs at a different sample rate.
+                        let frames = shared.rendered_frames.load(Ordering::Relaxed);
+                        shared.rendered_frames.store(
+                            frames.saturating_mul(next_rate as u64) / output_rate as u64,
+                            Ordering::Release,
+                        );
+                    }
+                    shared.output_rate.store(next_rate, Ordering::Relaxed);
+                    let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    shared.eof.store(false, Ordering::Release);
+                    shared.drained.store(false, Ordering::Release);
+                    wait_for_callback(&shared, generation);
+                    if active_playback && let Some(path) = active.current_path.clone() {
+                        active.open_current(
+                            &path, resume_ms, next_rate, &shared, &events, &wake, true,
+                        );
+                    }
+                    output = Some(next);
+                    output_retry_at = None;
+                }
+                Err(_) => {
+                    output_retry_at = Some(now + Duration::from_millis(250));
+                }
+            }
+        }
+
+        let mut ended_event = false;
+        let mut error_event: Option<String> = None;
+        if let (Some(out), Some(current)) = (output.as_mut(), active.playback.as_mut()) {
             // Keep base_ms in the worker; only the delta is published through shared atomics.
-            let _ = base_ms;
-            match current.pump(&mut producer) {
+            let _ = active.base_ms;
+            match current.pump(&mut out.producer) {
                 Ok(Pump::Progress) => {
                     if current.eof && !shared.eof.load(Ordering::Relaxed) {
                         shared.eof.store(true, Ordering::Release);
@@ -516,68 +975,52 @@ fn audio_thread(
                     if !shared.eof.load(Ordering::Acquire) {
                         shared.eof.store(true, Ordering::Release);
                     }
-                    if shared.drained.load(Ordering::Acquire) && !last_ended {
-                        last_ended = true;
-                        playback = None;
-                        let _ = events.send(AudioEvent::Ended);
-                        let _ = wake.as_ref().map(|wake| wake());
+                    if shared.drained.load(Ordering::Acquire) && !active.last_ended {
+                        active.last_ended = true;
+                        ended_event = true;
+                    }
+                }
+                Err(AudioError::Interrupted) => {
+                    active.playback = None;
+                    if let Some(previous) = active.open_source_path.take() {
+                        let _ = events.send(AudioEvent::SourceReleased(previous));
                     }
                 }
                 Err(error) => {
-                    playback = None;
-                    shared.paused.store(true, Ordering::Release);
-                    let _ = events.send(AudioEvent::Error(error.to_string()));
-                    let _ = wake.as_ref().map(|wake| wake());
+                    error_event = Some(error.to_string());
                 }
             }
         }
+        if ended_event || error_event.is_some() {
+            active.playback = None;
+            if let Some(previous) = active.open_source_path.take() {
+                let _ = events.send(AudioEvent::SourceReleased(previous));
+            }
+            if ended_event {
+                let _ = events.send(AudioEvent::Ended);
+            } else if let Some(error) = error_event {
+                shared.paused.store(true, Ordering::Release);
+                let _ = events.send(AudioEvent::Error(error));
+            }
+            let _ = wake.as_ref().map(|wake| wake());
+        }
 
-        if playback.is_some() && last_wake.elapsed() >= Duration::from_millis(180) {
+        if active.playback.is_some() && last_wake.elapsed() >= Duration::from_millis(180) {
             last_wake = Instant::now();
             let _ = wake.as_ref().map(|wake| wake());
         }
 
-        if playback.is_none() {
-            match commands.recv_timeout(Duration::from_millis(40)) {
-                Ok(command) => {
-                    // Put it back through the common dispatcher without an extra channel:
-                    // handle the two commands that can wake an idle worker here.
-                    match command {
-                        AudioCommand::Shutdown => break,
-                        AudioCommand::Load { path, start_ms } => {
-                            current_path = Some(path.clone());
-                            base_ms = start_ms;
-                            let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                            shared.eof.store(false, Ordering::Release);
-                            shared.drained.store(false, Ordering::Release);
-                            shared.rendered_frames.store(0, Ordering::Release);
-                            shared.paused.store(false, Ordering::Release);
-                            wait_for_callback(&shared, generation);
-                            match Playback::open(&path, start_ms, output_rate) {
-                                Ok(p) => {
-                                    playback = Some(p);
-                                    last_ended = false;
-                                }
-                                Err(error) => {
-                                    let _ = events.send(AudioEvent::Error(error.to_string()));
-                                    let _ = wake.as_ref().map(|wake| wake());
-                                }
-                            }
-                        }
-                        AudioCommand::SetPaused(paused) => {
-                            shared.paused.store(paused, Ordering::Release);
-                        }
-                        AudioCommand::Seek(_) | AudioCommand::Stop => {}
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+        if active.playback.is_none() && output.is_some() {
+            // The idle recv_timeout above already paced this iteration.
+        } else if output.is_none() {
+            thread::sleep(Duration::from_millis(10));
         } else {
             thread::sleep(Duration::from_millis(2));
         }
     }
-    let _ = stream.pause();
+    if let Some(out) = &output {
+        let _ = out.stream.pause();
+    }
 }
 
 /// Wait until the callback has noticed the generation and discarded old samples.
@@ -597,7 +1040,7 @@ fn build_stream(
     shared: Arc<Shared>,
     consumer: rtrb::Consumer<f32>,
     channels: usize,
-    on_error: impl Fn(String) + Send + 'static,
+    on_error: impl Fn(cpal::StreamError) + Send + 'static,
 ) -> Result<Stream, String> {
     macro_rules! build {
         ($sample:ty) => {
@@ -625,7 +1068,7 @@ fn build_typed<T>(
     shared: Arc<Shared>,
     mut consumer: rtrb::Consumer<f32>,
     channels: usize,
-    on_error: impl Fn(String) + Send + 'static,
+    on_error: impl Fn(cpal::StreamError) + Send + 'static,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
@@ -678,7 +1121,7 @@ where
                     shared.drained.store(true, Ordering::Release);
                 }
             },
-            move |error| on_error(error.to_string()),
+            on_error,
             None,
         )
         .map_err(|error| error.to_string())
@@ -771,5 +1214,93 @@ mod tests {
             tail > full / 4 && tail < full * 3 / 4,
             "3 s into a 5 s file should leave ~40% of samples, got {tail} of {full}"
         );
+    }
+
+    #[test]
+    fn growing_source_waits_for_more_bytes_then_reports_eof_or_failure() {
+        use std::io::{Read, Write};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("lilt-growing-{}-{unique}.bin", std::process::id()));
+        let mut writer = File::create(&path).expect("create fixture");
+        writer.write_all(b"abc").expect("write head");
+        drop(writer);
+        let gate = StreamGate::new();
+        gate.set_downloaded(3);
+        let mut source = GrowingSource {
+            file: File::open(&path).expect("open growing fixture"),
+            gate: gate.clone(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            pos: 0,
+        };
+        assert!(!source.is_seekable());
+        assert_eq!(source.byte_len(), None);
+
+        let mut head = [0u8; 3];
+        source.read_exact(&mut head).expect("read head");
+        assert_eq!(&head, b"abc");
+
+        let tail_gate = gate.clone();
+        let tail_path = path.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let mut writer = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tail_path)
+                .expect("reopen growing fixture");
+            writer.write_all(b"def").expect("write tail");
+            tail_gate.set_downloaded(6);
+            tail_gate.finish();
+        });
+        let mut tail = Vec::new();
+        source.read_to_end(&mut tail).expect("read tail");
+        writer.join().expect("writer thread");
+        assert_eq!(tail, b"def");
+        let _ = std::fs::remove_file(&path);
+
+        let failed_gate = StreamGate::new();
+        failed_gate.fail("download failed");
+        let mut failed_source = GrowingSource {
+            file: File::open(fixture("01 夜曲 - 周杰伦.wav")).expect("open fixture"),
+            gate: failed_gate,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            pos: 0,
+        };
+        let mut buffer = [0u8; 4];
+        let error = failed_source
+            .read(&mut buffer)
+            .expect_err("failed gate must stop reads");
+        assert!(error.to_string().contains("download failed"));
+
+        let cancelled_gate = StreamGate::new();
+        cancelled_gate.cancel();
+        let mut cancelled_source = GrowingSource {
+            file: File::open(fixture("01 夜曲 - 周杰伦.wav")).expect("open fixture"),
+            gate: cancelled_gate,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            pos: 0,
+        };
+        let error = cancelled_source
+            .read(&mut buffer)
+            .expect_err("cancelled gate must stop reads");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn device_loss_errors_are_recoverable_and_other_errors_are_not() {
+        assert!(stream_error_is_recoverable(
+            &cpal::StreamError::DeviceNotAvailable
+        ));
+        assert!(!stream_error_is_recoverable(
+            &cpal::StreamError::BackendSpecific {
+                err: cpal::BackendSpecificError {
+                    description: "boom".into(),
+                },
+            }
+        ));
     }
 }

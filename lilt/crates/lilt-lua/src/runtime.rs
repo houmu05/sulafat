@@ -4,7 +4,7 @@ use crate::PluginError;
 use crate::budget::Budget;
 use crate::host::{HostState, LogEntry, install_host};
 use crate::http::{self, HttpRequest};
-use crate::manifest::{Manifest, validate_manifest};
+use crate::manifest::{Manifest, Permissions, validate_manifest};
 use crate::package::PluginSource;
 use crate::value::{DataLimits, json_to_lua, lua_to_json};
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
@@ -55,6 +55,71 @@ pub struct RuntimeOptions {
     pub data_dir: Option<PathBuf>,
     /// Per-call budgets and data-boundary limits.
     pub limits: RuntimeLimits,
+}
+
+struct StreamSink<'a, R, C>
+where
+    R: FnMut(u16, &BTreeMap<String, String>) -> Result<(), String>,
+    C: FnMut(&[u8]) -> Result<(), String>,
+{
+    on_response: &'a mut R,
+    on_chunk: &'a mut C,
+    bytes: u64,
+}
+
+impl<R, C> http::ResponseSink for StreamSink<'_, R, C>
+where
+    R: FnMut(u16, &BTreeMap<String, String>) -> Result<(), String>,
+    C: FnMut(&[u8]) -> Result<(), String>,
+{
+    fn on_response(
+        &mut self,
+        status: u16,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        (self.on_response)(status, headers)
+    }
+
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        (self.on_chunk)(chunk)?;
+        self.bytes = self.bytes.saturating_add(chunk.len() as u64);
+        Ok(())
+    }
+}
+
+/// Stream a resolved media URL through the same HTTPS transport and manifest
+/// allow-list policy as [`PluginRuntime::download_media`], forwarding chunks
+/// to `on_chunk` instead of buffering the whole response in memory.
+pub fn download_media_stream(
+    permissions: &Permissions,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    max_bytes: usize,
+    on_response: impl FnMut(u16, &BTreeMap<String, String>) -> Result<(), String>,
+    on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, PluginError> {
+    let mut on_response = on_response;
+    let mut on_chunk = on_chunk;
+    let request = HttpRequest {
+        url: url.to_string(),
+        method: "GET".to_string(),
+        headers,
+        body: Vec::new(),
+    };
+    let mut sink = StreamSink {
+        on_response: &mut on_response,
+        on_chunk: &mut on_chunk,
+        bytes: 0,
+    };
+    let (status, _headers) =
+        http::request_stream_limited(permissions, request, max_bytes, &mut sink)
+            .map_err(PluginError::Network)?;
+    if !(200..300).contains(&status) {
+        return Err(PluginError::Network(format!(
+            "media request returned HTTP {status}"
+        )));
+    }
+    Ok(sink.bytes)
 }
 
 struct Vm {

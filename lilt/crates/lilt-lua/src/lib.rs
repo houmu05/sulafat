@@ -44,7 +44,7 @@ pub use manifest::{
     normalize_capability_name, validate_manifest,
 };
 pub use package::PluginSource;
-pub use runtime::{PluginRuntime, RuntimeLimits, RuntimeOptions};
+pub use runtime::{PluginRuntime, RuntimeLimits, RuntimeOptions, download_media_stream};
 
 use thiserror::Error;
 

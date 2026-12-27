@@ -170,7 +170,10 @@ fn persist_storage(dir: &Path, storage: &BTreeMap<String, Json>) -> Result<(), S
 /// particular plugin did not declare `permissions.storage` (its APIs still
 /// enforce that declaration at call time).
 fn features() -> Vec<&'static str> {
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(windows, target_os = "android", target_os = "linux")),
+        allow(unused_mut)
+    )]
     let mut features = vec![
         "crypto",
         "resources",
@@ -180,8 +183,8 @@ fn features() -> Vec<&'static str> {
         "cookie",
         "storage",
     ];
-    // The real HTTPS transport is WinHTTP-backed and Windows-only for now.
-    #[cfg(windows)]
+    // Windows uses WinHTTP, Android HttpURLConnection over JNI, Linux rustls.
+    #[cfg(any(windows, target_os = "android", target_os = "linux"))]
     features.push("http");
     features
 }

@@ -90,7 +90,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn base64_decode(text: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(text: &[u8]) -> Result<Vec<u8>, String> {
     let mut cleaned: Vec<u8> = text
         .iter()
         .copied()
