@@ -153,6 +153,14 @@ pub mod lilt {
         #[content]
         pub duration: String,
         pub favorite: bool,
+        /// Summary origin of this row: "local", "online" or "both".
+        pub source: String,
+        /// Short localized label for the source badge.
+        #[content]
+        pub source_label: String,
+        /// Human readable specific origins shown in the source details panel.
+        #[content]
+        pub source_detail: String,
     }
 
     /// One online result returned by the backend's Lua gateway. Playback URLs
@@ -248,9 +256,21 @@ pub mod lilt {
         pub id: String,
         #[content]
         pub text: String,
+        #[content]
+        pub translation: String,
         pub active: bool,
         /// Position of this line in thousandths of the track duration.
         pub progress: i64,
+        /// Karaoke character progress: >= 0 enables the lit overlay,
+        /// below zero shows the whole line normally.
+        pub lit: f64,
+        /// Bern Text lit_path route: alternating seconds and character counts.
+        #[content]
+        pub lit_path: String,
+        /// Playback second captured at `lit_since`.
+        pub lit_clock: f64,
+        /// Unix seconds when `lit_clock` was captured; zero holds still.
+        pub lit_since: f64,
     }
 
     /// One locally installed Luau plugin, listed in Settings.
@@ -405,6 +425,29 @@ pub mod lilt {
         pub current_album: String,
         #[content]
         pub current_meta: String,
+        /// Where the current track comes from: local library or an online source.
+        #[content]
+        pub current_source: String,
+        /// Format/quality summary of the current track (for example the online
+        /// tier that was actually served, or "本地文件" for local tracks).
+        #[content]
+        pub current_quality: String,
+        /// Whether the current track was resolved through an online gateway.
+        pub current_online: bool,
+        /// Result line for downloading the current online track.
+        #[content]
+        pub download_note: String,
+        pub download_busy: bool,
+        /// Whether the source-details panel is open.
+        pub source_detail_open: bool,
+        #[content]
+        pub source_detail_title: String,
+        /// "local", "online" or "both".
+        pub source_detail_origin: String,
+        #[content]
+        pub source_detail_local: String,
+        #[content]
+        pub source_detail_online: String,
         #[content]
         pub position_label: String,
         #[content]
@@ -494,10 +537,22 @@ pub mod lilt {
         pub online_logged_in: bool,
         #[content]
         pub online_account: String,
+        /// QR sign-in state: "idle", "loading", "waiting", "scanned",
+        /// "expired", "success" or "error".
+        #[content]
+        pub qr_state: String,
+        #[content]
+        pub qr_status: String,
+        pub qr_has_image: bool,
+        pub qr_image: MediaSource,
         /// Display name of the active online source, taken from its plugin's
         /// `describe` response (empty when no source is available).
         #[content]
         pub online_provider: String,
+        /// Whether the active provider declares QR sign-in support.
+        pub online_qr_supported: bool,
+        /// Whether the active provider declares cookie sign-in support.
+        pub online_cookie_supported: bool,
         /// The resolved application data directory shown on 设置 → 存储.
         #[content]
         pub data_dir: String,
@@ -565,6 +620,9 @@ pub mod lilt {
         /// Play one of today's picks, queuing today's list.
         fn play_daily(&mut self, id: String) -> Result<(), CommandError>;
         fn toggle_favorite(&mut self, id: String) -> Result<(), CommandError>;
+        /// Show the source details panel for a track row.
+        fn open_source_detail(&mut self, id: String) -> Result<(), CommandError>;
+        fn close_source_detail(&mut self) -> Result<(), CommandError>;
         fn open_album(&mut self, album: String) -> Result<(), CommandError>;
         fn open_artist(&mut self, artist: String) -> Result<(), CommandError>;
         fn create_playlist(&mut self, name: String) -> Result<(), CommandError>;
@@ -654,12 +712,20 @@ pub mod lilt {
         /// cache the returned audio
         /// stream locally, and play it through the backend audio worker.
         fn play_online_track(&mut self, id: String) -> Result<(), CommandError>;
+        /// Download the currently playing online track at the selected quality
+        /// into the library folder. Unavailable when Lua plugins are off or
+        /// the current track is local.
+        fn download_current(&mut self) -> Result<(), CommandError>;
         /// Sign in to the enabled NetEase gateway by pasting a web Cookie.
         /// The value is forwarded to the plugin's own storage and never enters
         /// a snapshot or event.
         fn online_login(&mut self, cookie: String) -> Result<(), CommandError>;
         /// Log out of the NetEase gateway and clear the visible account mark.
         fn online_logout(&mut self) -> Result<(), CommandError>;
+        /// Generate a new login QR code and start polling it in the background.
+        fn start_qr_login(&mut self) -> Result<(), CommandError>;
+        /// Stop polling the current login QR code and clear it.
+        fn cancel_qr_login(&mut self) -> Result<(), CommandError>;
         /// Ask the gateway for its current account session (read-only).
         fn refresh_online_session(&mut self) -> Result<(), CommandError>;
         /// Fetch the newest published GitHub release in the background and

@@ -12,6 +12,36 @@
   - 新增功能：`[FEAT-NNN] 功能 → 实现内容（影响范围；验证口径）`
 - `FIX-NNN` 与 `FEAT-NNN` 各自从 `001` 起全局递增、**不复用、不重排**；同一条更改只使用一个编号；验证口径必须如实区分“原生实测 / 仅单测与编译 / 未验证”，不得把未验证写成已完成。
 - 历史轮次记录只追加，不改旧编号的含义。
+- **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
+
+## 2026-12-27 Lua 插件二维码登录与登录方式声明化
+
+**新增功能**
+- [FEAT-013] Lua 插件二维码登录 → 协议新增 `Snapshot.qr_state/qr_status/qr_has_image/qr_image/online_qr_supported/online_cookie_supported` 与 `start_qr_login()`/`cancel_qr_login()`；后端通过通用插件契约 `qrKey`/`qrUrl`/`qrCheck` 生成二维码（内置 Version 5-L QR 编码器 + 现有 `png` 写出到 `data_dir/qr/login_qr_<gen>.png`，快照只暴露 `MediaSource`），后台约 2 秒轮询并把 `801/802/803/800/8821` 映射为等待扫码/已扫码待确认/登录成功/过期状态；登录成功自动刷新会话并同步在线喜欢，刷新/退出/关闭 Lua 时递增代际取消旧轮询；进入“设置 → 账户”且未登录时自动生成。界面新增“二维码登录”主卡片（预览图 `vibe_images/sulafat-qr-login-preview.png`），Cookie 登录保留为下方备用卡片，且两者按插件 `describe.providers[].auth` 声明显示（`qr`/`cookie`）。**平台侧登录选择改为按插件能力声明，不再硬编码 NetEase 网关优先**：移除 `netease_runtime_index()`，改用 `gateway_supports_auth(method)`/`account_gateway_index()`（影响范围：`lilt-protocol`/`lilt-backend`/`lilt-core`/`lilt-ui`；验证口径：离线测试 **99 passed / 2 ignored**、`cargo fmt --all --check`、`cargo check -p lilt-ui`、双端 `bern check` 均 **35 components / 1 window**、`bern build --target windows --release` 通过；**未做真实插件扫码联网登录、二维码扫码识别与原生截图验证**）。
+
+**修复**
+- 无（本轮为二维码登录功能与登录方式接口化）。
+
+## 2026-12-27 我喜欢合并页、红心同步、逐词歌词与列表/底栏交互
+
+**新增功能**
+- [FEAT-009] 本地与在线“我喜欢”同步 → 协议/后端新增 `Persist.online_favorites` 与 `local_online_links`、后台任务 `FavoriteSet`/`FavoritesSync`；在线曲目红心通过插件 `setFavorite` 写入账号喜欢并维护本地镜像，本地曲目红心保留本地收藏并在 Lua 启用时按下载链接或“歌名+歌手+时长”匹配同步在线喜欢；启用 Lua/登录后后台拉取插件 `favorites` 合并回本地（下载产生的本地↔在线映射一并记录）。离线单测覆盖 YRC/翻译解析、合并去重与来源详情（影响范围：`lilt-protocol`/`lilt-backend`/`lilt-core`；验证口径：离线测试 **97 passed / 2 ignored**、双端 `bern check` 与 Windows release 构建通过；**未做真实账号联网收藏/拉取与原生点击验证**）。
+- [FEAT-010] “我喜欢”页合并本地与在线歌曲 → `TrackRow` 新增 `source`/`source_label`/`source_detail`；后端按显式链接与匹配规则去重合并（本地优先、在线用镜像元数据），状态栏显示 `共 N 首 · 本地 x · 在线 y · 已合并 z 首`；来源列只显示单个汇总标签（`本地`/`在线`/`双源`），点击或右键“来源详情”打开 `favorite_source_modal` 查看具体本地/在线来源。UI 预渲染确认后实现（影响范围：`lilt-backend`/`lilt-ui`/`lilt-protocol`；验证口径：同 FEAT-009，**未做原生截图验证**）。
+- [FEAT-011] 歌词逐词高亮与双语翻译 → 解析器支持在线 `wordByWord`（YRC）与 `translation`、本地增强 LRC `<mm:ss.xx>` 词级时间及同时间戳双语行；`LyricLine` 新增 `translation`/`lit`/`lit_path`/`lit_clock`/`lit_since`，由 Bern `Text(lit:, lit_path:, lit_clock:, lit_since:)` 在 Windows 合成器逐字推进，暂停/seek/切行由后端重设时钟锚点；UI 当前行 34px 粗体、其余 28px、译文 17px（影响范围：`lilt-backend`/`lilt-protocol`/`lilt-ui`；验证口径：单测覆盖 YRC 与标量字符路径，`cargo check -p lilt-ui`、双端 `bern check` 与 release 构建通过；**未真实联网验证插件返回与原生逐帧效果**）。
+
+**修复**
+- [FIX-012] 音乐库顶部拥挤、表格换行/来源标签占用与底栏职责过多 → 顶部改为三行（标题+播放当前列表+重新扫描 / 内容分类 Tabs / 状态统计 + 排序方式下拉框）；媒体表格式单行省略、列宽与间距统一（专辑 150px、来源 62px）；列表行支持单击/双击播放（Bern `DoubleTap` 互斥）、右键 `ContextMenu`、当前行强调色竖线与低透明度底色、收藏按钮 hover 反馈；底部播放器左侧封面+歌曲信息整块可点击进入正在播放页，悬停仅显示低透明度底色（无提示文字），中栏只保留上一首/播放/下一首/进度，右侧保留音量与播放队列入口（影响范围：`lilt-ui`；验证口径：`cargo fmt --all --check`、离线测试 **97 passed / 2 ignored**、`bern check` Windows/Android 均 **35 components / 1 window**、`bern build --target windows --release` 通过；**未做原生交互/截图验证**）。
+
+## 2026-12-27 正在播放页改版、在线下载与播放页音质切换
+
+**新增功能**
+- [FEAT-006] 正在播放页歌曲信息弹层 → 新增 `Snapshot.current_source`/`current_quality`/`current_online`，`now_actions` 增加 `info.circle` 按钮（session `now_info_open`）打开 `now_song_info_modal`，展示歌曲/艺术家/专辑/时长/来源/音质/格式；默认关闭并保留大封面。仅 `cargo check -p lilt-ui`、`bern check --target windows/--target android` 与 `bern build --target windows --release` 通过，**未做原生截图/点击验证**。
+- [FEAT-007] 播放页下载当前在线歌曲 → 协议新增 `download_current()` 与 `Snapshot.download_note`/`download_busy`；后端 `download_current` 仅允许启用 Lua 且当前为在线曲目时执行，后台按所选音质解析并写入「当前曲库文件夹/Sulafat Downloads/<歌手> - <歌名>.<后缀>」（重名追加序号），完成后更新提示并后台重扫曲库；UI `now_download` 按钮在 `lua_enabled && current_online && !download_busy` 时启用。离线单测覆盖启用条件与文件名清理/去重；**未做真实联网下载验证**。
+- [FEAT-008] 播放页在线音质切换 → 播放页 `now_quality_picker`（菜单胶囊 Picker）绑定 `online_quality`；后端 `set_online_quality` 在偏好变化且当前为在线曲目时后台按新音质重载当前曲并恢复原播放进度/暂停状态（`OnlinePlayAudio.playing`/`resume_ms`）。离线测试与双端 `bern check` 通过；**真实 VIP/SVIP 音质与切换未联网实测**。
+
+**修复**
+- [FIX-011] 正在播放页底部重复控制栏、歌词落在下半部分 → `Page::NowPlaying` 时不渲染 `player_bar`；compact 正在播放且有当前曲时隐藏底部 `tab_bar` 并增加返回按钮；expanded/medium 改为左右双栏（左 300px 封面、操作/控制，右歌词上移对齐顶部），compact 缩小封面为 200px；`now_controls` 增加 `now_volume` 音量 Popover 保留原底栏音量入口（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：`cargo fmt --all --check`、`cargo test` **94 passed / 2 ignored**、`cargo check -p lilt-ui`、`bern check --target windows` 与 `--target android` 均 **34 components / 1 window**、`bern build --target windows --release` 通过；**未做原生截图复核**，本机已有安装版实例占用单实例互斥锁）。
+- 构建环境备注：本轮 `bern build --target windows --release` 曾因进程 `PATH` 中存在带引号的 `C:\Program Files\dotnet"` 条目导致 `vcvarsall.bat` 报“此时不应有 \Windows。”；清理 `PATH` 中的引号后构建通过（无需改代码）。
 
 ## 2026-12-27 工作区整理、同步远程与过时状态清理
 
@@ -56,6 +86,7 @@
 - 禁止用 Electron、Tauri/WebView2、PWA、Node 本地服务或 HTML 前端壳替代原生主线；旧 Node + Edge/Chrome 预览（原 `legacy-desktop/`）已于 2026-12-27 移除，**不要重新接回构建或交付**。
 - `.tools/` 是未入库的本工作区工具链（Rust / Cargo registry / Bern CLI / 短临时目录），是本地构建依赖，**不要删除**。
 - **不要夸大能力**：Lua 支持只是 Lazer Lua API v1 的一个子集；Luau（mlua）不等价于 Lazer 使用的 Lua 5.3，不能称为“完整 Lazer 兼容”。只有经过真实原生构建、控件/UIA 操作或实测指标的项才可标 `[x]`；没做或没验证的写 `[~]`/`[ ]`，假设不得写成事实。
+- **平台只保留通用接口，具体平台实现交给 Lua 插件**：登录（含二维码/Cookie）、收藏、歌词、取流、搜索等能力由插件 `describe` 声明与通用 operation 驱动；平台侧不得硬编码某个音乐平台的协议、URL 或网关优先级。新增能力先扩展通用接口与插件声明，再由各平台 Lua 插件实现。
 - **闭源插件 `lazer.netease`（License: Private）不得复制进仓库或打进发行 ZIP**；仓库只提供从用户本机 Lazer 副本导入的脚本。
 - **文档分工**：
   - `README.md`：人类向，只写**项目级、相对稳定**的定位与特点（可含界面截图）。不写当前测试版的特定环境与前提（例如“从本机 Lazer 已安装副本导入网易云插件”、Cookie 登录/账户页、128 kbps 缓存等）、某个 beta 才有的界面细节、版本验证摘要、工程实现、测试边界、发行产物或构建命令；这些内容写在 `AGENTS.md`、`TODO.md` 或 `docs/BETA-RELEASE.md`。不要把当前测试版的环境与功能范围扩大成整个项目的介绍。
@@ -97,9 +128,9 @@
 > - **引擎响应性与状态安全修复**：在线搜索、在线播放（流解析+最多 48 MB 音频下载）、登录、会话查询、退出登录全部改到后台线程，经 `online_*_generation` 校验与 `online_task_rx`/`wake` 回收；在线播放音频就绪后，同一 worker 继续抓取封面与歌词，经 `online_track_cache` 供单曲循环/重播恢复。`save_persist` 改为 `state.json.tmp` 写后 rename，`load_persist` 解析失败先备份 `state.json.corrupt-*`；`sort_queue`/`move_queue_at`/`reorder_queue` 按原下标追踪当前项；删除当前播放项保留暂停状态、删末尾项停止播放；`seek` 成功后才写进度；专辑按（专辑名，艺术家）分组，`open_album`/`play_album` 使用复合专辑 ID；`add_current_to_playlist` 拒绝在线歌曲；`publish_snapshot` 仅在 `Snapshot` 变化时递增 revision，`LiltEngine` 改用 `publish_if_changed`。（backend 25 passed、core 2 passed，`cargo fmt --all --check` / `cargo check -p lilt-ui` / `bern check --target windows` 通过；未做真实联网与原生实拍。）
 > - **验证**：`cargo fmt --all`；离线测试 **80 passed / 2 ignored**（backend 20、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3）；`bern check --target windows` 与 `--target android` 均 **31 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过；`cargo check --locked --offline --target aarch64-linux-android -p lilt-lua`（NDK clang）通过；`bern build --target windows --release` 通过。**未验证**：Android 真机/模拟器的 JNI HTTPS、系统返回手势、竖屏实拍，插件商店真实联网安装，检查更新真实请求，本地无歌词歌曲的在线歌词真实联网查找，以及本轮控制台/商店/设置页的 Windows/Android 实拍均未做；本会话隔离 GUI 冒烟未能连上实例；未重建发行包。详见 `TODO.md` 顶部。
 
-## 2. 当前版本基线（v0.3.4-rc1，2026-12-26）
+## 2. 当前版本基线（v0.4.1-alpha，2026-12-27）
 
-- 当前发行标签：`v0.3.4-rc1`（提交 `720dfa4`，多平台 19 资产，prerelease，CI run 51906148680；验收记录见 `docs/BETA-RELEASE.md`）；`lilt/Bern.toml` 应用版本 `0.3.4`；上一版本序列为 `v0.3.3`、`v0.3.2-beta.2`、`v0.3.2-beta.1`、`v0.3.1`、`v0.3.0-beta.6`。平台：Windows x64、Linux x86_64/arm64、Android arm64；工具链：rustc 1.100.1 / cargo 1.100.1 / Bern 0.7.1。
+- 当前发行标签：`v0.4.1-alpha`（`lilt/Bern.toml` 应用版本 `0.4.1-alpha`；验收记录见 `docs/BETA-RELEASE.md`，上一版记录归档 `docs/BETA-RELEASE-0.3.4-rc1.md`）；上一版本序列为 `v0.3.4-rc1`、`v0.3.3`、`v0.3.2-beta.2`、`v0.3.2-beta.1`、`v0.3.1`、`v0.3.0-beta.6`。平台：Windows x64、Linux x86_64/arm64、Android arm64；工具链：rustc 1.100.1 / cargo 1.100.1 / Bern 0.7.1。
 - 当前能力摘要：本地曲库扫描与两级缩略图、专辑聚类/分页、队列分页与拖拽排序、全量歌词跟随、Lua 插件管理（启用开关、卸载、网络授权、商店、控制台）、外部 `sulafat.netease` 插件（搜索/歌词/取流/音质选择/Cookie 登录）、导出错误日志、检查更新；细节见顶部 2026-12-26 记录与 `docs/BETA-RELEASE.md`。
 - **文档状态提示**：`docs/ARCHITECTURE.md` §6.3/§6.4 是 `0.3.0-beta.1` 时点的记录；§4.2 的 beta.3 表与 §4.3 的 beta.1 表为历史基线。当前能力、测试与发布边界以本文件顶部记录、`TODO.md` 与 `docs/BETA-RELEASE.md` 为准。
 - **发行包**：由 `.github/workflows/multiplatform-beta.yml` 构建并发布到 GitHub Releases；本地 `artifacts/release/` 仅作临时暂存（未入库，可随时清理，详见 §6.3）。
@@ -238,7 +269,7 @@
 | 内存 | 演示 16 首播放：WS ≈ 101.7 MB / Private ≈ 76.6 MB；全库 1584 首首页：WS ≈ 108.6 MB / Private ≈ 85.1 MB |
 | 发行包 | `Sulafat-0.2.0-beta.1-windows-x64.zip`（隔离冒烟通过；SHA-256 见发行目录） |
 
-## 5. 当前边界与未验证（v0.3.4-rc1）
+## 5. 当前边界与未验证（v0.4.1-alpha）
 
 - **在线能力依赖外部插件**：在线搜索、歌词、封面上屏与播放由已启用并获网络授权的插件提供，应用默认不随包分发任何在线插件；纯本地模式不发起在线请求；本地曲库与在线结果未做统一来源去重。写入类操作（歌单/收藏/评论/推荐等）未接 UI，界面只接公开搜索、歌词、取流与 Cookie 登录。
 - **登录与凭据**：账户页只提供 Cookie 登录、检查会话与退出；扫码/短信/密码/导出 Cookie 未接界面。真实 VIP/SVIP 音质提升与会话识别只有离线单测（无真实会员凭据）；网络错误/风控分支未全量验证。
@@ -263,7 +294,7 @@ cd "C:\Users\houmu\Documents\deepseek-harness\播放器"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta.ps1
 ```
 
-- 脚本默认版本标签 `0.3.4`（应用版本仍从 `lilt/Bern.toml` 读取），依次执行：Rust 单元测试 → `bern check --target windows` → `bern build --target windows --release` → 组装原生便携目录 → 在隔离数据目录运行冒烟测试 → 生成 ZIP 与 `.sha256`。
+- 脚本默认版本标签 `0.4.1-alpha`（应用版本仍从 `lilt/Bern.toml` 读取），依次执行：Rust 单元测试 → `bern check --target windows` → `bern build --target windows --release` → 组装原生便携目录 → 在隔离数据目录运行冒烟测试 → 生成 ZIP 与 `.sha256`。
 - 自打包直接调用 `scripts/build-windows-beta.ps1` 并可用 `-Version` 指定标签；原 `package-test.cmd` 与 `scripts/package-windows-test.ps1` 已于 2026-12-27 删除。不传 `-Version` 时使用脚本默认标签，同名发布会被拒绝覆盖。
 - 隔离冒烟覆盖：扫描 3 首 WAV 夹具（3 首歌曲 / 1 张专辑）、确认 `backend_revision>0`、播放并确认进度推进、通过原生控件暂停/继续、切到随机播放并确认 `play_mode`/标签、启用/关闭 Lua 并列出示例插件、截取窗口 PNG。**不触网，不需要网易云账号**。
 - 冒烟脚本把 stage 复制到短 ASCII 临时目录（如 `%TEMP%\Sulafat-smoke-…`）再用该副本的 `bin\lilt.exe` 启动；这规避长路径 10013/找不到实例，不改变最终 ZIP 内容。
@@ -325,21 +356,21 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 - 源码宿主上 `cargo test --locked --offline -p …` 可用（本地 registry 缓存完整时）；`cargo fmt --all`。
 - 测试夹具/演示库：旧演示库 `legacy-desktop/.lilt-demo/library` 已随 `legacy-desktop/` 于 2026-12-27 移除，演示请自备本地曲库；打包冒烟自建 3 首 WAV 夹具，不触碰个人曲库/个人状态目录。
 
-### 6.3 当前发行产物（v0.3.4-rc1）
+### 6.3 当前发行产物（v0.4.1-alpha）
 
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.3.4-rc1>（prerelease，19 个资产）；验收记录与各文件大小见 `docs/BETA-RELEASE.md`。
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.1-alpha>（prerelease，CI 构建产物）；验收记录与各文件大小见 `docs/BETA-RELEASE.md`。
 - 资产：Windows x64 `setup.exe`（每用户安装到 `%LOCALAPPDATA%\Programs\Lilt`，免管理员，未签名）与便携 `zip`；Linux x86_64/arm64 的 `.deb` / `.flatpak` / `.tar.gz`；Android arm64 `.apk`（v0.3.2 起 release 签名）；每个文件附 `.sha256` 与汇总 `SHA256SUMS.txt`。
 - 使用方式：Windows 可运行 setup 或完整解压 ZIP（不要只在压缩包内运行）后启动 `lilt.exe`；默认扫描当前用户“音乐”文件夹，可在「设置 → 存储」指定其他文件夹并重新扫描；数据目录与环境变量见 §3.6，包内另有 `使用说明.txt`。
 - 本地 `artifacts/release/` 只是临时暂存目录（未入库、已在 `.gitignore`），2026-12-27 已清理遗留空目录；不要把本地暂存当发行源，发行以 GitHub Release 与 CI 产物为准。
 
 ## 7. 测试与验证口径
 
-- 单元测试基线（v0.3.4-rc1，2026-12-26）：`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` **92 passed / 2 ignored**（backend 32、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3；protocol 0）。历史计数：响应式轮 72、插件轮 70、竖屏轮 64、beta.3 60。
-- Bern 构建基线：`bern check --target windows` 与 `--target android` 均为 **31 components / 1 window**；`bern build --target windows --release` 通过；`cargo fmt --all --check` 通过（beta.3 时为 19 components / 1 window）。
+- 单元测试基线（v0.4.1-alpha，2026-12-27）：`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` **99 passed / 2 ignored**（backend 39、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、core 2、audio 3；protocol 0）。历史计数：v0.3.4-rc1 92、响应式轮 72、插件轮 70、竖屏轮 64、beta.3 60。
+- Bern 构建基线：`bern check --target windows` 与 `--target android` 均为 **35 components / 1 window**；`bern build --target windows --release` 通过；`cargo fmt --all --check` 通过（v0.3.4-rc1 时为 31 components / 1 window）。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；网络/Schannel 需要正常权限的进程（受限 DSH 沙箱里可能因 Schannel 无凭证失败）。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要用截图/日志检查剪贴板或输入框凭据；**不要读取 Lazer 的 `lua_plugin_data`**。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”。界面截图：真实原生截图在 `artifacts/native-beta*/`，打包冒烟截图在 `artifacts/release/smoke-<version>.png`；冒烟与测试使用独立临时数据目录和短 ASCII 路径，不触碰用户个人曲库/个人数据。
 - 许可证核验（2026-12-25 采用 GPL-3.0-only，同日经用户决定改为 **GPL-3.0-or-later**）：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`，LF；only/or-later 共用同一文本，未改动）；`cargo metadata --locked --offline --no-deps` 中 7 个 workspace 包许可字段均为 `GPL-3.0-or-later`；`scripts/build-windows-beta.ps1` PowerShell 语法解析通过且保持 UTF-8 BOM + 398 CRLF；重新运行 `cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` 为 62 passed / 2 ignored live，`cargo fmt --all --check` 与 `bern check --target windows` 通过。另在系统临时目录以 `-Version 0.3.0-gplcheck -SkipTests` 实跑完整打包和隔离冒烟通过，确认 stage 根 `LICENSE`、`BUILD-INFO.license`、使用说明和 7 行自有包 GPL 元数据；临时包已清理，`artifacts/release` 未写入新包。v0.3.2-beta.1 及后续发行包已带 GPL-3.0-or-later；v0.3.1 及更早的发行 ZIP 仍是许可声明更新前的产物。
-- 历史版本记录：`docs/BETA-RELEASE-0.3.2-beta.2.md`、`docs/BETA-RELEASE-0.3.2-beta.1.md`、`docs/BETA-RELEASE-0.3.1.md`、`docs/BETA-RELEASE-0.3.0-beta.3.md`、`docs/BETA-RELEASE-0.3.0-beta.2.md`、`docs/BETA-RELEASE-0.3.0-beta.1.md`、`docs/BETA-RELEASE-0.2.0-beta.1.md` 是各自时点的记录，其中的“未实现/未联网/测试数量”等不代表当前版本；不要把旧版边界抄回 README 或当作当前事实。
+- 历史版本记录：`docs/BETA-RELEASE-0.3.4-rc1.md`、`docs/BETA-RELEASE-0.3.2-beta.2.md`、`docs/BETA-RELEASE-0.3.2-beta.1.md`、`docs/BETA-RELEASE-0.3.1.md`、`docs/BETA-RELEASE-0.3.0-beta.3.md`、`docs/BETA-RELEASE-0.3.0-beta.2.md`、`docs/BETA-RELEASE-0.3.0-beta.1.md`、`docs/BETA-RELEASE-0.2.0-beta.1.md` 是各自时点的记录，其中的“未实现/未联网/测试数量”等不代表当前版本；不要把旧版边界抄回 README 或当作当前事实。
 
 ## 8. 上下文重启后的第一件事（原 TODO §2）
 

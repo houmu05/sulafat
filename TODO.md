@@ -5,6 +5,30 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 Lua 插件二维码登录与平台接口化（v0.4.1-alpha）
+
+- [~] **发布 v0.4.1-alpha**：版本号 `lilt/Bern.toml` → `0.4.1-alpha`，发布脚本默认标签与 CI 发布说明同步；提交 main 并推送 tag `v0.4.1-alpha` 触发多平台 CI 与 prerelease（CI 结果待补）。
+
+- [~] **[FEAT-013] Lua 插件二维码登录**：新增 `start_qr_login`/`cancel_qr_login`、`qr_state/qr_status/qr_has_image/qr_image`、`online_qr_supported/online_cookie_supported`；通过插件 `qrKey`/`qrUrl`/`qrCheck` 生成并轮询二维码，内置 QR Version 5-L 编码与 PNG 输出（`data_dir/qr/`），状态映射 801/802/803/800/8821，登录成功刷新会话并同步在线喜欢；进入账户页未登录时自动生成。界面二维码主卡片 + Cookie 备用卡片（预览 `vibe_images/sulafat-qr-login-preview.png`），按 `describe.auth` 显示可用方式。平台侧移除 NetEase 专用网关选择，改用 `gateway_supports_auth`/`account_gateway_index`。验证：离线测试 **99 passed / 2 ignored**、`cargo fmt --all --check`、`cargo check -p lilt-ui`、双端 `bern check` **35 components / 1 window**、Windows release 构建通过；**未做真实扫码联网登录与原生截图验证**。
+- [x] 协作约定：AGENTS §1 补充“平台只保留通用接口，具体平台实现由 Lua 插件完成”。
+
+## 2026-12-27 我喜欢合并页、红心同步、逐词歌词与交互/底栏精简
+
+- [~] **[FEAT-009] 本地与在线红心同步**：`Persist.online_favorites`/`local_online_links`、后台 `FavoriteSet`/`FavoritesSync`；在线红心调用插件 `setFavorite` 并维护镜像，本地红心在 Lua 启用时按链接/匹配同步；登录/加载插件后拉取 `favorites` 合并。验证：单测通过（97 passed / 2 ignored），**未真实账号联网验证**。
+- [~] **[FEAT-010] 合并的“我喜欢”页与来源详情**：本地/在线同名同歌手同曲去重合并、来源汇总标签 `本地`/`在线`/`双源`、点击/右键打开 `favorite_source_modal` 查看具体来源；状态栏统计本地/在线/已合并。**未原生截图/点击验证**。
+- [~] **[FEAT-011] 逐词歌词与双语翻译**：YRC/增强 LRC 解析 + `translation`；`LyricLine` 新增 `lit/lit_path/lit_clock/lit_since` 接入 Bern `Text` 逐字高亮；字号 34/28/17。单测覆盖 YRC 与字符路径；`cargo check -p lilt-ui`、双端 `bern check` 与 release 构建通过；**未真实联网/实拍验证逐帧效果**。
+- [~] **[FIX-012] 音乐库布局、表格与列表/底栏交互**：顶部三行结构；排序收进 `排序方式` 下拉；表格单行省略与列间距修正；行单击/双击、右键菜单、当前行强调条+低透明底色、收藏 hover；底栏左侧整块可点击进正在播放页（悬停仅低透明底色），中栏精简为上一首/播放/下一首/进度，右侧保留音量与播放队列。验证：离线测试 **97 passed / 2 ignored**、`bern check` Windows/Android 均 **35 components / 1 window**、`bern build --target windows --release` 通过；**未原生实拍/点击验证**。
+- [x] 预览记录：`vibe_images/sulafat-favorites-layout-preview.png`、`sulafat-favorites-interactions-preview.png`、`sulafat-favorites-source-preview.png`、`sulafat-player-bar-preview-v3.png`（HTML 静态渲染预览，非原生截图）。
+
+## 2026-12-27 正在播放页改版与在线下载/音质切换
+
+- [~] **[FIX-011] 播放页底栏隐藏与歌词上移**：`Page::NowPlaying` 不再渲染 `player_bar`，compact 播放时隐藏底部 `tab_bar` 并加返回按钮；expanded/medium 左右双栏、歌词区上移顶部对齐，compact 封面缩为 200px；`now_controls` 补 `now_volume` 音量 Popover。验证：`cargo fmt --all --check`、`cargo test` **94 passed / 2 ignored**、`cargo check -p lilt-ui`、`bern check` Windows/Android 均 **34 components / 1 window**、`bern build --target windows --release` 通过；**未做原生截图/点击复核**（本机已有安装版实例占用单实例互斥锁）。
+- [~] **[FEAT-006] 歌曲信息按钮与弹层**：`Snapshot.current_source/current_quality/current_online` + `now_info_toggle`（`info.circle`）打开 `now_song_info_modal`，默认关闭保留大封面；验证同 FIX-011，**未原生点击复核**。
+- [~] **[FEAT-007] 播放页下载当前在线歌曲**：协议 `download_current()`、`Snapshot.download_note/download_busy`；仅启用 Lua 且当前为在线曲目时可点，后台按所选音质下载到曲库 `Sulafat Downloads/`、重名去重并完成后重扫；离线单测覆盖启用条件与文件名清理/去重，**未真实联网下载验证**。
+- [~] **[FEAT-008] 播放页音质切换**：`now_quality_picker` 菜单 Picker；`set_online_quality` 变化时重载当前在线曲并恢复进度/暂停状态；验证同 FIX-011，**真实会员音质与切换未联网实测**。
+- [x] 预览图：`vibe_images/sulafat-now-playing-preview-v3_1798339969852_8c39c14e.png`（设计示意图，非原生截图）。
+- [x] **协作流程**：`AGENTS.md` §0 已写入“UI/UX 修改先生成渲染图/预览图给用户确认，效果确定后再合并”的标准流程。
+
 ## 2026-12-27 工作区整理与过时状态清理（已完成）
 
 - [x] **[FIX-009] 清理工作区遗留与过期文件**：删除 `spikes/`（含约 4.3 GB 未跟踪 `target/`）、`lilt-build/`、`package-test.cmd`、`scripts/package-windows-test.ps1` 与空 `artifacts/release/`；`legacy-desktop/` 已由用户移除，同步删除其 48 个跟踪文件、`.gitignore` 规则与文档引用；`.gitignore` 去掉旧预览规则；`.qoder/` 保持未跟踪不动。验证：`git status` 确认 73 个跟踪文件删除，`scripts/`、`.github/`、`lilt/` 无残留引用（仅文件整理，未运行构建/测试）。

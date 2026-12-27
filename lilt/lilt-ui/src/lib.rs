@@ -154,6 +154,48 @@ style! {
         hover: background(color(light: "#F6EDE5", dark: "#21212D")),
         pressed: background(color(light: "#EEDFD3", dark: "#2A2A39")),
     }
+    Button.ghost {
+        background: color(light: "#FFFCF8", dark: "#17171F"),
+        foreground: color(light: "#4D4642", dark: "#C9C4D0"),
+        border: border(color(light: "#DDD3CA", dark: "#2C2C38"), width: 1),
+        corner: 10,
+        padding: 10,
+        hover: background(color(light: "#F5EDE6", dark: "#1E1E28")),
+        pressed: background(color(light: "#EDE1D8", dark: "#252532")),
+    }
+    Button.badge_local {
+        background: color(light: "#EFE7DF", dark: "#2A2A36"),
+        foreground: color(light: "#4D4642", dark: "#D7D2DD"),
+        border: border(color(light: "#E3D9CF", dark: "#35323F"), width: 1),
+        corner: 10,
+        padding: 4,
+        hover: background(color(light: "#E7DCD2", dark: "#343040")),
+        pressed: background(color(light: "#DFD2C6", dark: "#3B3648")),
+    }
+    Button.badge_online {
+        background: color(light: "#E3F4FB", dark: "#17313B"),
+        foreground: color(light: "#176079", dark: "#62CCF7"),
+        border: border(color(light: "#C6E8F5", dark: "#224452"), width: 1),
+        corner: 10,
+        padding: 4,
+        hover: background(color(light: "#D5EEF8", dark: "#1E3E4B")),
+        pressed: background(color(light: "#C7E6F3", dark: "#264B5A")),
+    }
+    Button.badge_both {
+        background: color(light: "#FCE6E4", dark: "#2B1A20"),
+        foreground: color(light: "#A23E47", dark: "#FF8A91"),
+        border: border(color(light: "#F5D0CD", dark: "#42242C"), width: 1),
+        corner: 10,
+        padding: 4,
+        hover: background(color(light: "#F9DAD7", dark: "#35202A")),
+        pressed: background(color(light: "#F3CBC7", dark: "#3E2530")),
+    }
+    IconButton.fav {
+        foreground: accent,
+        corner: 10,
+        hover: background(color(light: "#F7E3DF", dark: "#2C1B23")),
+        pressed: background(color(light: "#F1D3CE", dark: "#35202A")),
+    }
     Button.settingscard {
         background: color(light: "#FFFCF8", dark: "#16161D"),
         foreground: color(light: "#251F1D", dark: "#F3EDE7"),
@@ -175,8 +217,8 @@ style! {
         foreground: color(light: "#251F1D", dark: "#F3EDE7"),
         border: border(color(light: "#F2ECE6", dark: "#0D0D12"), width: 0),
         corner: 12,
-        padding: 2,
-        hover: background(color(light: "#E5DCD5", dark: "#1C1C28")),
+        padding: 4,
+        hover: background(color(light: "#E9E1DA", dark: "#1A1A22")),
         pressed: background(color(light: "#DDD2CA", dark: "#262636")),
     }
 
@@ -233,6 +275,8 @@ pub struct LiltDraft {
     pub queue_to: i64,
     pub playlist_from: i64,
     pub playlist_to: i64,
+    /// Whether the now-playing song info dialog is open.
+    pub now_info_open: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +321,7 @@ pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) 
                                             }
                                         }
                                     }
-                                    player_bar(app: app)
+                                    if app.page != Page::NowPlaying { player_bar(app: app) }
                                 }
                                 if draft.queue_open { queue_panel(app: app) }
                             }
@@ -290,6 +334,8 @@ pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) 
                         }
                     }
                     if app.plugin_consent_pending { plugin_consent_modal(app: app) }
+                    if app.page == Page::NowPlaying && app.has_current && draft.now_info_open { now_song_info_modal(app: app) }
+                    if app.source_detail_open { favorite_source_modal(app: app) }
                     if draft.playlist_target != "" { add_to_playlist_modal(app: app) }
                     if app.can_go_back {
                         Shortcut(key: "escape") => app.back()
@@ -302,6 +348,9 @@ pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) 
                     }
                     if app.plugin_consent_pending {
                         Shortcut(key: "escape") => app.confirm_plugin_consent()
+                    }
+                    if app.source_detail_open {
+                        Shortcut(key: "escape") => app.close_source_detail()
                     }
                 }
             }
@@ -367,6 +416,50 @@ pub fn plugin_consent_modal(app: lilt::Client) -> impl View {
 }
 
 #[component]
+pub fn favorite_source_modal(app: lilt::Client) -> impl View {
+    ui! {
+        Modal(width: 440) {
+            Column(gap: 12, padding: 20) {
+                Row(gap: 10, align: center) {
+                    Label(title: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle", display: icon, color: accent)
+                    Text(content: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, style: headline, bold: true)
+                    Spacer
+                    IconButton(id: source_detail_close_icon, icon: "xmark", label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, prominence: plain) => app.close_source_detail()
+                }
+                Divider
+                Text(content: app.source_detail_title, style: body, bold: true, lines: 2)
+                if app.source_detail_origin != "online" {
+                    Stack(variant: note) {
+                        Row(gap: 10, padding: 12, align: center) {
+                            Label(title: tr! { "zh-Hans" => "本地曲库", "en" => "Local library" }, icon: "folder", display: icon, color: accent)
+                            Column(gap: 2) {
+                                Text(content: tr! { "zh-Hans" => "本地曲库", "en" => "Local library" }, style: body, bold: true)
+                                Text(content: app.source_detail_local, style: caption, emphasis: secondary, lines: 2)
+                            }
+                        }
+                    }
+                }
+                if app.source_detail_origin != "local" {
+                    Stack(variant: note) {
+                        Row(gap: 10, padding: 12, align: center) {
+                            Label(title: tr! { "zh-Hans" => "在线来源", "en" => "Online source" }, icon: "globe", display: icon, color: accent)
+                            Column(gap: 2) {
+                                Text(content: tr! { "zh-Hans" => "在线来源", "en" => "Online source" }, style: body, bold: true)
+                                Text(content: app.source_detail_online, style: caption, emphasis: secondary, lines: 2)
+                            }
+                        }
+                    }
+                }
+                if app.source_detail_origin == "both" {
+                    Text(content: tr! { "zh-Hans" => "同一首歌已合并为一行，详细来源可在这里查看。", "en" => "The same track is merged into one row; its full origins are shown here." }, style: caption, emphasis: secondary)
+                }
+                Button(id: source_detail_close, label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, width: fill, prominence: prominent) => app.close_source_detail()
+            }
+        }
+    }
+}
+
+#[component]
 pub fn add_to_playlist_modal(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
     ui! {
         Modal(width: 420) {
@@ -424,7 +517,7 @@ pub fn medium_shell(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
                             }
                         }
                     }
-                    player_bar(app: app)
+                    if app.page != Page::NowPlaying { player_bar(app: app) }
                 }
             }
             if draft.queue_open { queue_sheet(app: app) }
@@ -624,7 +717,7 @@ pub fn mobile_shell(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
                 }
             }
             if app.page != Page::NowPlaying { mini_bar(app: app) }
-            tab_bar(app: app)
+            if app.page != Page::NowPlaying || !app.has_current { tab_bar(app: app) }
             if draft.queue_open { queue_sheet(app: app) }
         }
     }
@@ -1157,7 +1250,7 @@ pub fn library_page(app: lilt::Client) -> impl View {
                         }
                         Spacer
                         Button(id: lib_play_all, label: tr! { "zh-Hans" => "播放当前列表", "en" => "Play this list" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_first()
-                        Button(id: lib_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
+                        Button(id: lib_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", variant: ghost, enabled: !app.scanning) => app.rescan()
                     }
                 }
                 Layout(size: compact) {
@@ -1168,7 +1261,7 @@ pub fn library_page(app: lilt::Client) -> impl View {
                         }
                         Row(gap: 8, align: center) {
                             Button(id: lib_play_all, label: tr! { "zh-Hans" => "播放当前列表", "en" => "Play this list" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_first()
-                            Button(id: lib_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
+                            Button(id: lib_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", variant: ghost, enabled: !app.scanning) => app.rescan()
                             Spacer
                         }
                     }
@@ -1179,23 +1272,36 @@ pub fn library_page(app: lilt::Client) -> impl View {
                     Row(gap: 12, align: center) {
                         Picker(id: library_tabs, label: tr! { "zh-Hans" => "音乐库分类", "en" => "Library section" }, selected: app.library_tab, style: chips, shape: capsule, label_hidden: true) => app.set_library_tab(app.library_tab)
                         Spacer
-                        Text(content: tr! { "zh-Hans" => "排序", "en" => "Sort" }, style: caption, emphasis: secondary)
-                        Picker(id: library_sort, label: tr! { "zh-Hans" => "排序方式", "en" => "Sort by" }, selected: app.sort_key, style: chips, shape: capsule, label_hidden: true) => app.set_sort(app.sort_key)
                     }
                 }
                 Layout(size: compact) {
-                    Column(gap: 8) {
+                    Row(gap: 8, align: center) {
                         Picker(id: library_tabs, label: tr! { "zh-Hans" => "音乐库分类", "en" => "Library section" }, selected: app.library_tab, style: chips, shape: capsule, label_hidden: true) => app.set_library_tab(app.library_tab)
+                        Spacer
+                    }
+                }
+            }
+            Adaptive(id: library_list_toolbar) {
+                Layout(size: expanded) {
+                    Row(gap: 10, align: center) {
+                        Text(content: app.status, style: caption, emphasis: secondary)
+                        Spacer
+                        Text(content: tr! { "zh-Hans" => "排序方式", "en" => "Sort by" }, style: caption, emphasis: secondary)
+                        Picker(id: library_sort, label: tr! { "zh-Hans" => "排序方式", "en" => "Sort by" }, selected: app.sort_key, style: menu, shape: capsule, height: 32, label_hidden: true) => app.set_sort(app.sort_key)
+                    }
+                }
+                Layout(size: compact) {
+                    Column(gap: 6) {
+                        Text(content: app.status, style: caption, emphasis: secondary)
                         Row(gap: 8, align: center) {
-                            Text(content: tr! { "zh-Hans" => "排序", "en" => "Sort" }, style: caption, emphasis: secondary)
-                            Picker(id: library_sort, label: tr! { "zh-Hans" => "排序方式", "en" => "Sort by" }, selected: app.sort_key, style: chips, shape: capsule, label_hidden: true) => app.set_sort(app.sort_key)
+                            Spacer
+                            Text(content: tr! { "zh-Hans" => "排序方式", "en" => "Sort by" }, style: caption, emphasis: secondary)
+                            Picker(id: library_sort, label: tr! { "zh-Hans" => "排序方式", "en" => "Sort by" }, selected: app.sort_key, style: menu, shape: capsule, height: 32, label_hidden: true) => app.set_sort(app.sort_key)
                         }
                     }
                 }
             }
-            Row(gap: 10, align: center) {
-                Text(content: app.status, style: caption, emphasis: secondary)
-                Spacer
+            if app.feedback != "" {
                 Text(content: app.feedback, style: caption, emphasis: secondary)
             }
             if app.library_tab == LibraryTab::Tracks || app.library_tab == LibraryTab::Favorites {
@@ -1218,12 +1324,22 @@ pub fn library_page(app: lilt::Client) -> impl View {
                                     Column(width: 140) {
                                         Text(content: tr! { "zh-Hans" => "艺术家", "en" => "Artist" }, style: caption, emphasis: secondary)
                                     }
-                                    Column(width: 130) {
+                                    Column(width: 150) {
                                         Text(content: tr! { "zh-Hans" => "专辑", "en" => "Album" }, style: caption, emphasis: secondary)
                                     }
                                     Spacer
+                                    if app.library_tab == LibraryTab::Favorites {
+                                        Column(width: 62) {
+                                            Text(content: tr! { "zh-Hans" => "来源", "en" => "Source" }, style: caption, emphasis: secondary)
+                                        }
+                                    }
                                     Column(width: 52) {
                                         Text(content: tr! { "zh-Hans" => "时长", "en" => "Time" }, style: caption, emphasis: secondary)
+                                    }
+                                    if app.library_tab == LibraryTab::Favorites {
+                                        Column(width: 70) {
+                                            Text(content: tr! { "zh-Hans" => "", "en" => "" }, style: caption)
+                                        }
                                     }
                                 }
                             }
@@ -1237,7 +1353,7 @@ pub fn library_page(app: lilt::Client) -> impl View {
                     Stack(variant: panel) {
                         Column(gap: 8, padding: 28, align: center) {
                             Text(content: tr! { "zh-Hans" => "这里还没有歌曲", "en" => "No songs here yet" }, style: headline, bold: true)
-                            Text(content: tr! { "zh-Hans" => "到设置里指定音乐文件夹并扫描；收藏的歌曲会出现在“我喜欢”。", "en" => "Choose and scan a music folder in Settings; favorited songs appear under Favorites." }, style: body, emphasis: secondary)
+                            Text(content: tr! { "zh-Hans" => "点红心即可收藏本地歌曲；启用并登录 Lua 在线曲库后，在线喜欢也会出现在这里。", "en" => "Use the heart to favorite local songs; online likes also appear here after enabling and signing in to a Lua online library." }, style: body, emphasis: secondary)
                             Button(id: lib_go_settings, label: tr! { "zh-Hans" => "打开设置", "en" => "Open settings" }, icon: "gearshape") => app.go(Page::Settings)
                         }
                     }
@@ -1309,60 +1425,106 @@ pub fn track_row(
     #[session] draft: LiltDraft,
 ) -> impl View {
     ui! {
-        Row(gap: 2, align: center) {
-            Button(id: play_row, label: track.title, variant: trackbtn, width: fill) {
-                Row(gap: 12, padding_x: 16, padding_y: 9, align: center) {
-                    Column(width: 34) {
-                        if track.id == app.current_id {
-                            Label(title: tr! { "zh-Hans" => "正在播放", "en" => "Now playing" }, icon: "speaker.wave.2", display: icon, color: accent)
-                        } else {
-                            Text(content: track.index, style: caption, emphasis: secondary)
-                        }
-                    }
-                    Stack(variant: song_title) {
-                        if !window.expanded {
-                            Column(gap: 1) {
-                                if track.id == app.current_id {
-                                    Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
-                                } else {
-                                    Text(content: track.title, style: body, bold: true, lines: 1)
+        Stack {
+            if track.id == app.current_id {
+                Canvas {
+                    Shape(kind: rect, fill: accent, opacity: 0.10)
+                }
+            }
+            Row(gap: 2, align: center) {
+                Button(id: play_row, label: track.title, variant: trackbtn, width: fill) {
+                    Row(gap: 12, padding_x: 16, padding_y: 9, align: center) {
+                        Column(width: 34) {
+                            if track.id == app.current_id {
+                                Row(gap: 4, align: center) {
+                                    Stack(variant: swatch, width: 3, height: 20) {}
+                                    Label(title: tr! { "zh-Hans" => "正在播放", "en" => "Now playing" }, icon: "speaker.wave.2", display: icon, color: accent)
                                 }
-                                Text(content: tr! { "zh-Hans" => "{artist} · {album} · {duration}", "en" => "{artist} · {album} · {duration}"; artist: track.artist, album: track.album, duration: track.duration }, style: caption, emphasis: secondary, lines: 1)
-                            }
-                        } else {
-                            Column(width: 200) {
-                                if track.id == app.current_id {
-                                    Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
-                                } else {
-                                    Text(content: track.title, style: body, bold: true, lines: 1)
-                                }
+                            } else {
+                                Text(content: track.index, style: caption, emphasis: secondary)
                             }
                         }
-                    }
-                    if window.expanded {
-                        Column(width: 140) {
-                            Text(content: track.artist, style: body, emphasis: secondary, lines: 1)
+                        Stack(variant: song_title) {
+                            if !window.expanded {
+                                Column(gap: 1) {
+                                    if track.id == app.current_id {
+                                        Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
+                                    } else {
+                                        Text(content: track.title, style: body, bold: true, lines: 1)
+                                    }
+                                    if app.page == Page::Library && app.library_tab == LibraryTab::Favorites {
+                                        Text(content: tr! { "zh-Hans" => "{artist} · {album} · {duration} · {source}", "en" => "{artist} · {album} · {duration} · {source}"; artist: track.artist, album: track.album, duration: track.duration, source: track.source_label }, style: caption, emphasis: secondary, lines: 1)
+                                    } else {
+                                        Text(content: tr! { "zh-Hans" => "{artist} · {album} · {duration}", "en" => "{artist} · {album} · {duration}"; artist: track.artist, album: track.album, duration: track.duration }, style: caption, emphasis: secondary, lines: 1)
+                                    }
+                                }
+                            } else {
+                                Column(width: 200) {
+                                    if track.id == app.current_id {
+                                        Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
+                                    } else {
+                                        Text(content: track.title, style: body, bold: true, lines: 1)
+                                    }
+                                }
+                            }
                         }
-                        Column(width: 130) {
-                            Text(content: track.album, style: body, emphasis: secondary, lines: 1)
+                        if window.expanded {
+                            Column(width: 140) {
+                                Text(content: track.artist, style: body, emphasis: secondary, lines: 1)
+                            }
+                            Column(width: 150) {
+                                Text(content: track.album, style: body, emphasis: secondary, lines: 1)
+                            }
+                        }
+                        Spacer
+                        if window.expanded && !(app.page == Page::Library && app.library_tab == LibraryTab::Favorites) {
+                            Column(width: 52) {
+                                Text(content: track.duration, style: caption, emphasis: secondary)
+                            }
                         }
                     }
-                    Spacer
-                    if window.expanded {
-                        Column(width: 52) {
-                            Text(content: track.duration, style: caption, emphasis: secondary)
+                    DoubleTap => app.play_track(track.id)
+                    ContextMenu {
+                        MenuItem(id: row_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => app.play_track(track.id)
+                        MenuItem(id: row_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
+                        MenuItem(id: row_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
+                        Divider
+                        MenuItem(id: row_favorite_toggle, label: tr! { "zh-Hans" => "喜欢", "en" => "Liked" }, icon: "heart", checked: track.favorite) => app.toggle_favorite(track.id)
+                        MenuItem(id: row_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
+                    }
+                } => app.play_track(track.id)
+                if window.expanded && app.page == Page::Library && app.library_tab == LibraryTab::Favorites {
+                    Column(width: 62) {
+                        if track.source == "both" {
+                            Button(id: source_badge_both, label: tr! { "zh-Hans" => "查看来源详情", "en" => "View source details" }, variant: badge_both) {
+                                Text(content: track.source_label, style: caption, font_size: 11)
+                            } => app.open_source_detail(track.id)
+                        } else if track.source == "online" {
+                            Button(id: source_badge_online, label: tr! { "zh-Hans" => "查看来源详情", "en" => "View source details" }, variant: badge_online) {
+                                Text(content: track.source_label, style: caption, font_size: 11)
+                            } => app.open_source_detail(track.id)
+                        } else {
+                            Button(id: source_badge_local, label: tr! { "zh-Hans" => "查看来源详情", "en" => "View source details" }, variant: badge_local) {
+                                Text(content: track.source_label, style: caption, font_size: 11)
+                            } => app.open_source_detail(track.id)
                         }
                     }
                 }
-            } => app.play_track(track.id)
-            if track.favorite {
-                IconButton(id: track_unfavorite, icon: "heart.fill", label: tr! { "zh-Hans" => "取消收藏", "en" => "Remove from favorites" }, prominence: plain, color: accent) => app.toggle_favorite(track.id)
-            } else {
-                IconButton(id: track_favorite, icon: "heart", label: tr! { "zh-Hans" => "收藏这首", "en" => "Add to favorites" }, prominence: plain) => app.toggle_favorite(track.id)
-            }
-            Menu(id: track_menu, label: tr! { "zh-Hans" => "更多操作", "en" => "More actions" }, icon: "ellipsis", style: icon) {
-                MenuItem(id: track_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus") => app.add_to_queue(track.id)
-                MenuItem(id: track_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list") => draft.playlist_target.set(track.id)
+                if window.expanded && app.page == Page::Library && app.library_tab == LibraryTab::Favorites {
+                    Column(width: 52) {
+                        Text(content: track.duration, style: caption, emphasis: secondary)
+                    }
+                }
+                if track.favorite {
+                    IconButton(id: track_unfavorite, icon: "heart.fill", label: tr! { "zh-Hans" => "已喜欢 · 取消收藏", "en" => "Liked · remove" }, variant: fav, prominence: plain) => app.toggle_favorite(track.id)
+                } else {
+                    IconButton(id: track_favorite, icon: "heart", label: tr! { "zh-Hans" => "喜欢这首", "en" => "Add to favorites" }, variant: fav, prominence: plain) => app.toggle_favorite(track.id)
+                }
+                Menu(id: track_menu, label: tr! { "zh-Hans" => "更多操作", "en" => "More actions" }, icon: "ellipsis", style: icon) {
+                    MenuItem(id: track_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
+                    MenuItem(id: track_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
+                    MenuItem(id: track_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
+                }
             }
         }
     }
@@ -1738,11 +1900,27 @@ pub fn artist_detail_page(app: lilt::Client) -> impl View {
 pub fn now_cover(app: lilt::Client) -> impl View {
     ui! {
         if app.has_cover {
-            Image(source: app.cover, label: app.current_album, width: 280, height: 280, fit: cover, corner: 20)
+            Image(source: app.cover, label: app.current_album, width: 300, height: 300, fit: cover, corner: 20)
         } else {
-            Stack(variant: cover_hero, width: 280, height: 280) {
-                Column(width: 280, height: 280, align: center, padding_y: 102, gap: 8) {
+            Stack(variant: cover_hero, width: 300, height: 300) {
+                Column(width: 300, height: 300, align: center, padding_y: 110, gap: 8) {
                     Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: large_title, color: accent, font_size: 72)
+                    Text(content: tr! { "zh-Hans" => "天琴 · 本地音乐", "en" => "SULAFAT · LOCAL MUSIC" }, style: caption, emphasis: secondary)
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn now_cover_compact(app: lilt::Client) -> impl View {
+    ui! {
+        if app.has_cover {
+            Image(source: app.cover, label: app.current_album, width: 200, height: 200, fit: cover, corner: 18)
+        } else {
+            Stack(variant: cover_hero, width: 200, height: 200) {
+                Column(width: 200, height: 200, align: center, padding_y: 70, gap: 4) {
+                    Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: large_title, color: accent, font_size: 56)
                     Text(content: tr! { "zh-Hans" => "天琴 · 本地音乐", "en" => "SULAFAT · LOCAL MUSIC" }, style: caption, emphasis: secondary)
                 }
             }
@@ -1753,20 +1931,97 @@ pub fn now_cover(app: lilt::Client) -> impl View {
 #[component]
 pub fn now_info(app: lilt::Client) -> impl View {
     ui! {
-        Column(gap: 8) {
+        Column(gap: 6) {
             Text(content: app.current_title, style: title, font_size: 30, line_height: 38, bold: true, lines: 2)
+            Text(content: app.current_artist, style: headline, font_size: 17, lines: 1)
+            Text(content: app.current_album, style: body, emphasis: secondary, lines: 1)
+        }
+    }
+}
+
+#[component]
+pub fn now_actions(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
+    ui! {
+        Column(gap: 8) {
             Row(gap: 8, align: center) {
-                Column(gap: 2) {
-                    Text(content: app.current_artist, style: headline, font_size: 17, lines: 1)
-                    Text(content: app.current_album, style: body, emphasis: secondary, lines: 1)
-                }
+                Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, style: caption, emphasis: secondary)
+                Picker(id: now_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: menu, shape: capsule, height: 32, label_hidden: true) => app.set_online_quality(app.online_quality)
                 Spacer
+            }
+            Row(gap: 6, align: center) {
+                Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && app.current_online && !app.download_busy) => app.download_current()
+                Spacer
+                IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain) => draft.now_info_open.toggle()
                 if app.current_favorite {
-                    IconButton(id: now_unfavorite, icon: "heart.fill", label: tr! { "zh-Hans" => "已喜欢 · 取消收藏", "en" => "Liked · remove" }, prominence: plain, color: accent) => app.toggle_favorite(app.current_id)
+                    IconButton(id: now_unfavorite, icon: "heart.fill", label: tr! { "zh-Hans" => "已喜欢 · 取消收藏", "en" => "Liked · remove" }, variant: fav, prominence: plain, enabled: !app.current_online || app.lua_enabled) => app.toggle_favorite(app.current_id)
                 } else {
-                    IconButton(id: now_favorite, icon: "heart", label: tr! { "zh-Hans" => "喜欢这首", "en" => "Like this song" }, prominence: plain, color: accent) => app.toggle_favorite(app.current_id)
+                    IconButton(id: now_favorite, icon: "heart", label: tr! { "zh-Hans" => "喜欢这首", "en" => "Like this song" }, variant: fav, prominence: plain, enabled: !app.current_online || app.lua_enabled) => app.toggle_favorite(app.current_id)
                 }
                 IconButton(id: now_open_album, icon: "square.grid.2x2", label: tr! { "zh-Hans" => "查看专辑", "en" => "Open album" }, prominence: plain) => app.open_album(app.current_album)
+            }
+            if app.download_note != "" {
+                Text(content: app.download_note, style: caption, emphasis: secondary, lines: 2)
+            }
+        }
+    }
+}
+
+#[component]
+pub fn now_song_info_modal(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
+    ui! {
+        Modal(width: 460) {
+            Column(gap: 12, padding: 20) {
+                Row(gap: 10, align: center) {
+                    Label(title: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, icon: "info.circle", display: icon, color: accent)
+                    Text(content: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, style: headline, bold: true)
+                    Spacer
+                    IconButton(id: now_info_close_icon, icon: "xmark", label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, prominence: plain) => draft.now_info_open.set(false)
+                }
+                Divider
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "歌曲", "en" => "Title" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.current_title, style: body, lines: 2)
+                }
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "艺术家", "en" => "Artist" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.current_artist, style: body, lines: 2)
+                }
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "专辑", "en" => "Album" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.current_album, style: body, lines: 2)
+                }
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "时长", "en" => "Length" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.duration_label, style: body)
+                }
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "来源", "en" => "Source" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.current_source, style: body, lines: 2)
+                }
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.current_quality, style: body, lines: 2)
+                }
+                Row(gap: 10, align: top) {
+                    Column(width: 56) {
+                        Text(content: tr! { "zh-Hans" => "格式", "en" => "Format" }, style: caption, emphasis: secondary)
+                    }
+                    Text(content: app.current_meta, style: body, lines: 2)
+                }
+                Divider
+                Button(id: now_info_close, label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, width: fill, prominence: prominent) => draft.now_info_open.set(false)
             }
         }
     }
@@ -1795,6 +2050,16 @@ pub fn now_controls(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
                     IconButton(id: now_mode, icon: "repeat", label: tr! { "zh-Hans" => "切换播放模式", "en" => "Change play mode" }, prominence: plain) => app.cycle_mode()
                 }
                 IconButton(id: now_queue, icon: "list.bullet", label: tr! { "zh-Hans" => "播放队列", "en" => "Playback queue" }, prominence: plain) => draft.queue_open.toggle()
+                PopoverButton(id: now_volume, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, icon: "speaker.wave.2", prominence: plain, shape: capsule, height: 36, placement: above, open: draft.volume_open) {
+                    Column(gap: 8, width: 220) {
+                        Row(gap: 8, align: center) {
+                            Label(title: tr! { "zh-Hans" => "音量", "en" => "Volume" }, icon: "speaker.wave.2", color: accent)
+                            Spacer
+                            Text(content: tr! { "zh-Hans" => "{volume}%", "en" => "{volume}%"; volume: app.volume }, style: body, color: accent, bold: true)
+                        }
+                        Slider(id: now_volume_slider, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, label_hidden: true, current: app.volume, min: 0, max: 100, step: 1) => app.set_volume(app.volume)
+                    }
+                } => draft.volume_open.toggle()
                 Spacer
             }
             Row(gap: 8, align: center) {
@@ -1803,9 +2068,8 @@ pub fn now_controls(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
                 Text(content: app.duration_label, style: caption, emphasis: secondary)
             }
             Row(gap: 8, align: center) {
-                Text(content: app.current_meta, style: caption, emphasis: secondary, lines: 1)
-                Spacer
                 Text(content: app.mode_label, style: caption, emphasis: secondary)
+                Spacer
             }
         }
     }
@@ -1815,10 +2079,15 @@ pub fn now_controls(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
 pub fn lyric_line(app: lilt::Client, line: lilt::LyricLine) -> impl View {
     ui! {
         Button(id: lyric_line, label: line.text, width: fill) {
-            if line.active {
-                Text(content: line.text, style: title3, font_size: 24, line_height: 34, color: accent, bold: true)
-            } else {
-                Text(content: line.text, style: title3, font_size: 19, line_height: 28, emphasis: secondary)
+            Column(gap: 4) {
+                if line.active {
+                    Text(content: line.text, style: title3, font_size: 34, line_height: 46, bold: true, lit: line.lit, lit_path: line.lit_path, lit_clock: line.lit_clock, lit_since: line.lit_since)
+                } else {
+                    Text(content: line.text, style: title3, font_size: 28, line_height: 40, bold: true, emphasis: secondary)
+                }
+                if line.translation != "" {
+                    Text(content: line.translation, style: body, font_size: 17, line_height: 26, emphasis: secondary)
+                }
             }
         } => app.seek(line.progress)
     }
@@ -1843,20 +2112,53 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
             if app.has_current {
                 Adaptive(id: now_layout) {
                     Layout(size: expanded) {
-                        Row(gap: 28, padding_x: 24, padding_y: 24, align: top) {
-                            Column(width: 280) {
+                        Row(gap: 26, padding_x: 28, padding_y: 22, align: top) {
+                            Column(width: 340) {
                                 ScrollView(axis: vertical, indicators: hidden) {
-                                    Column(gap: 18) {
+                                    Column(gap: 16) {
                                         now_cover(app: app)
                                         now_info(app: app)
+                                        now_actions(app: app)
                                         now_controls(app: app)
                                     }
                                 }
                             }
-                            Column(gap: 10) {
+                            Column(gap: 8) {
                                 if app.has_lyrics {
                                     ScrollView(axis: vertical, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
-                                        Column(gap: 10, padding_y: 72) {
+                                        Column(gap: 10, padding_y: 24) {
+                                            ForEach(items: app.lyrics, key: id) |line| {
+                                                lyric_line(app: app, line: line)
+                                            }
+                                        }
+                                    }
+                                    Text(content: tr! { "zh-Hans" => "歌词来源 · {source}", "en" => "Lyrics source · {source}"; source: app.lyric_source }, style: caption, emphasis: secondary)
+                                } else {
+                                    Column(gap: 10, padding_y: 24) {
+                                        Text(content: tr! { "zh-Hans" => "这里会显示逐行同步歌词", "en" => "Synced lyrics appear here" }, style: title3, bold: true)
+                                        Text(content: app.lyric_note, style: body, emphasis: secondary)
+                                        Text(content: tr! { "zh-Hans" => "本地歌曲先读取内嵌歌词或同名 .lrc；没有时由已启用的 Lua 插件在线查找歌词。", "en" => "Local songs read embedded lyrics or a matching .lrc first, then look up online lyrics through an enabled Lua plugin." }, style: caption, emphasis: secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Layout(size: medium) {
+                        Row(gap: 20, padding_x: 20, padding_y: 18, align: top) {
+                            Column(width: 320) {
+                                ScrollView(axis: vertical, indicators: hidden) {
+                                    Column(gap: 14) {
+                                        now_cover(app: app)
+                                        now_info(app: app)
+                                        now_actions(app: app)
+                                        now_controls(app: app)
+                                    }
+                                }
+                            }
+                            Column(gap: 8) {
+                                if app.has_lyrics {
+                                    ScrollView(axis: vertical, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
+                                        Column(gap: 10, padding_y: 18) {
                                             ForEach(items: app.lyrics, key: id) |line| {
                                                 lyric_line(app: app, line: line)
                                             }
@@ -1873,51 +2175,25 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                             }
                         }
                     }
-                    Layout(size: medium) {
+                    Layout(size: compact) {
                         ScrollView(axis: vertical, indicators: hidden) {
-                            Column(gap: 20, padding_x: 28, padding_y: 26) {
+                            Column(gap: 16, padding_x: 20, padding_y: 18) {
+                                Row(gap: 8, align: center) {
+                                    Button(id: now_collapse, label: tr! { "zh-Hans" => "返回", "en" => "Back" }, icon: "chevron.left") => app.back()
+                                    Spacer
+                                }
                                 Row(gap: 0, align: center) {
                                     Spacer
-                                    now_cover(app: app)
+                                    now_cover_compact(app: app)
                                     Spacer
                                 }
                                 now_info(app: app)
+                                now_actions(app: app)
                                 now_controls(app: app)
                                 if app.has_lyrics {
                                     Stack(height: 300) {
                                         ScrollView(axis: vertical, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
-                                            Column(gap: 10, padding_y: 40) {
-                                                ForEach(items: app.lyrics, key: id) |line| {
-                                                    lyric_line(app: app, line: line)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Text(content: tr! { "zh-Hans" => "歌词来源 · {source}", "en" => "Lyrics source · {source}"; source: app.lyric_source }, style: caption, emphasis: secondary)
-                                } else {
-                                    Column(gap: 10, padding_y: 18) {
-                                        Text(content: tr! { "zh-Hans" => "这里会显示逐行同步歌词", "en" => "Synced lyrics appear here" }, style: title3, bold: true)
-                                        Text(content: app.lyric_note, style: body, emphasis: secondary)
-                                        Text(content: tr! { "zh-Hans" => "本地歌曲先读取内嵌歌词或同名 .lrc；没有时由已启用的 Lua 插件在线查找歌词。", "en" => "Local songs read embedded lyrics or a matching .lrc first, then look up online lyrics through an enabled Lua plugin." }, style: caption, emphasis: secondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Layout(size: compact) {
-                        ScrollView(axis: vertical, indicators: hidden) {
-                            Column(gap: 20, padding_x: 22, padding_y: 24) {
-                                Row(gap: 0, align: center) {
-                                    Spacer
-                                    now_cover(app: app)
-                                    Spacer
-                                }
-                                now_info(app: app)
-                                now_controls(app: app)
-                                if app.has_lyrics {
-                                    Stack(height: 280) {
-                                        ScrollView(axis: vertical, scroll_to: app.current_lyric_id, scroll_key: app.lyric_scroll_tick, anchor: 0.5) {
-                                            Column(gap: 10, padding_y: 36) {
+                                            Column(gap: 10, padding_y: 20) {
                                                 ForEach(items: app.lyrics, key: id) |line| {
                                                     lyric_line(app: app, line: line)
                                                 }
@@ -2802,61 +3078,156 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                     }
                                 }
                             } else {
-                                Adaptive(id: settings_cookie_head) {
-                                    Layout(size: expanded) {
-                                        Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
-                                            Column(gap: 2) {
-                                                Text(content: tr! { "zh-Hans" => "Cookie 登录", "en" => "Cookie sign-in" }, style: body, bold: true)
-                                                Text(content: tr! { "zh-Hans" => "从网页版复制 Cookie；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the cookie from the website. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
+                                if !app.lua_enabled || app.online_qr_supported {
+                                    Stack(variant: panel) {
+                                        Adaptive(id: settings_qr_panel) {
+                                        Layout(size: expanded) {
+                                            Row(gap: 24, padding: 20, align: center) {
+                                                if app.qr_has_image {
+                                                    Image(source: app.qr_image, label: tr! { "zh-Hans" => "登录二维码", "en" => "Login QR code" }, width: 200, height: 200, fit: contain, corner: 16)
+                                                } else {
+                                                    Stack(variant: note, width: 200, height: 200) {
+                                                        Column(width: 200, height: 200, align: center, padding_y: 68, gap: 8) {
+                                                            Label(title: tr! { "zh-Hans" => "登录二维码", "en" => "Login QR code" }, icon: "viewfinder", display: icon, color: accent)
+                                                            Text(content: app.qr_status, style: caption, emphasis: secondary, align: center, lines: 2)
+                                                        }
+                                                    }
+                                                }
+                                                Column(gap: 8) {
+                                                    Row(gap: 10, align: center) {
+                                                        Text(content: tr! { "zh-Hans" => "二维码登录", "en" => "QR code sign-in" }, style: headline, bold: true)
+                                                        if app.qr_state == "waiting" {
+                                                            Text(content: tr! { "zh-Hans" => "等待扫码", "en" => "Waiting for scan" }, style: caption, color: accent, bold: true)
+                                                        } else if app.qr_state == "scanned" {
+                                                            Text(content: tr! { "zh-Hans" => "等待手机确认", "en" => "Confirm on phone" }, style: caption, color: accent, bold: true)
+                                                        } else if app.qr_state == "expired" {
+                                                            Text(content: tr! { "zh-Hans" => "二维码已过期", "en" => "QR code expired" }, style: caption, emphasis: secondary)
+                                                        } else if app.qr_state == "error" {
+                                                            Text(content: tr! { "zh-Hans" => "生成失败", "en" => "Failed" }, style: caption, color: status.error)
+                                                        }
+                                                    }
+                                                    if app.lua_enabled {
+                                                        Text(content: app.qr_status, style: body, emphasis: secondary)
+                                                    } else {
+                                                        Text(content: tr! { "zh-Hans" => "先在设置 → Lua 插件中启用 Lua 并打开在线音乐插件，再生成登录二维码。", "en" => "Enable Lua under Settings > Lua plugins and switch on the online plugin before generating a login QR code." }, style: body, emphasis: secondary)
+                                                    }
+                                                    Text(content: tr! { "zh-Hans" => "打开手机上的音乐 App 扫描左侧二维码，并在手机上确认登录；扫码后状态会自动更新。", "en" => "Open the music app on your phone, scan the QR code on the left, and confirm the sign-in on the phone; the status updates automatically." }, style: caption, emphasis: secondary)
+                                                    Row(gap: 10, align: center) {
+                                                        Button(id: qr_refresh, label: tr! { "zh-Hans" => "刷新二维码", "en" => "Refresh QR code" }, icon: "arrow.clockwise", prominence: prominent, enabled: app.lua_enabled && app.qr_state != "loading") => app.start_qr_login()
+                                                        Button(id: qr_check_status, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, enabled: app.lua_enabled) => app.refresh_online_session()
+                                                    }
+                                                    Text(content: tr! { "zh-Hans" => "二维码有效期约 5 分钟；过期后请点击“刷新二维码”。", "en" => "The QR code stays valid for about 5 minutes; refresh it after it expires." }, style: caption, emphasis: secondary)
+                                                }
                                             }
-                                            Spacer
-                                            Button(id: online_refresh, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, icon: "arrow.clockwise") => app.refresh_online_session()
                                         }
-                                    }
-                                    Layout(size: compact) {
-                                        Column(gap: 8, padding_x: 16, padding_y: 14) {
-                                            Column(gap: 2) {
-                                                Text(content: tr! { "zh-Hans" => "Cookie 登录", "en" => "Cookie sign-in" }, style: body, bold: true)
-                                                Text(content: tr! { "zh-Hans" => "从网页版复制 Cookie；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the cookie from the website. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
+                                        Layout(size: compact) {
+                                            Column(gap: 14, padding: 16, align: center) {
+                                                if app.qr_has_image {
+                                                    Image(source: app.qr_image, label: tr! { "zh-Hans" => "登录二维码", "en" => "Login QR code" }, width: 200, height: 200, fit: contain, corner: 16)
+                                                } else {
+                                                    Stack(variant: note, width: 200, height: 200) {
+                                                        Column(width: 200, height: 200, align: center, padding_y: 68, gap: 8) {
+                                                            Label(title: tr! { "zh-Hans" => "登录二维码", "en" => "Login QR code" }, icon: "viewfinder", display: icon, color: accent)
+                                                            Text(content: app.qr_status, style: caption, emphasis: secondary, align: center, lines: 2)
+                                                        }
+                                                    }
+                                                }
+                                                Column(gap: 8) {
+                                                    Row(gap: 10, align: center) {
+                                                        Text(content: tr! { "zh-Hans" => "二维码登录", "en" => "QR code sign-in" }, style: headline, bold: true)
+                                                        if app.qr_state == "waiting" {
+                                                            Text(content: tr! { "zh-Hans" => "等待扫码", "en" => "Waiting for scan" }, style: caption, color: accent, bold: true)
+                                                        } else if app.qr_state == "scanned" {
+                                                            Text(content: tr! { "zh-Hans" => "等待手机确认", "en" => "Confirm on phone" }, style: caption, color: accent, bold: true)
+                                                        } else if app.qr_state == "expired" {
+                                                            Text(content: tr! { "zh-Hans" => "二维码已过期", "en" => "QR code expired" }, style: caption, emphasis: secondary)
+                                                        } else if app.qr_state == "error" {
+                                                            Text(content: tr! { "zh-Hans" => "生成失败", "en" => "Failed" }, style: caption, color: status.error)
+                                                        }
+                                                    }
+                                                    if app.lua_enabled {
+                                                        Text(content: app.qr_status, style: body, emphasis: secondary)
+                                                    } else {
+                                                        Text(content: tr! { "zh-Hans" => "先在设置 → Lua 插件中启用 Lua 并打开在线音乐插件，再生成登录二维码。", "en" => "Enable Lua under Settings > Lua plugins and switch on the online plugin before generating a login QR code." }, style: body, emphasis: secondary)
+                                                    }
+                                                    Text(content: tr! { "zh-Hans" => "打开手机上的音乐 App 扫描二维码，并确认登录；状态会自动更新。", "en" => "Open the music app on your phone, scan the QR code, and confirm sign-in; the status updates automatically." }, style: caption, emphasis: secondary)
+                                                    Row(gap: 8, align: center) {
+                                                        Button(id: qr_refresh, label: tr! { "zh-Hans" => "刷新二维码", "en" => "Refresh QR code" }, icon: "arrow.clockwise", prominence: prominent, enabled: app.lua_enabled && app.qr_state != "loading") => app.start_qr_login()
+                                                        Button(id: qr_check_status, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, enabled: app.lua_enabled) => app.refresh_online_session()
+                                                    }
+                                                    Text(content: tr! { "zh-Hans" => "二维码有效期约 5 分钟；过期后请点击“刷新二维码”。", "en" => "The QR code stays valid for about 5 minutes; refresh it after it expires." }, style: caption, emphasis: secondary)
+                                                }
                                             }
-                                            Button(id: online_refresh, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, icon: "arrow.clockwise") => app.refresh_online_session()
                                         }
                                     }
                                 }
-                                Adaptive(id: settings_cookie_input_row) {
-                                    Layout(size: expanded) {
-                                        Row(gap: 10, align: center, padding_x: 20, padding_y: 16) {
-                                            TextInput(
-                                                id: online_cookie_input,
-                                                label: tr! { "zh-Hans" => "Cookie", "en" => "Cookie" },
-                                                label_hidden: true,
-                                                value: draft.netease_cookie,
-                                                prompt: tr! { "zh-Hans" => "粘贴网页版 Cookie", "en" => "Paste web cookie" },
-                                                kind: secure,
-                                                submit: clear
-                                            ) => app.online_login(draft.netease_cookie)
-                                            Button(id: online_login, label: tr! { "zh-Hans" => "Cookie 登录", "en" => "Sign in with cookie" }, icon: "person.crop.circle", prominence: prominent, enabled: app.lua_enabled) => app.online_login(draft.netease_cookie)
+                                }
+                                if !app.lua_enabled || app.online_cookie_supported {
+                                    Text(content: tr! { "zh-Hans" => "其他登录方式", "en" => "Other sign-in methods" }, style: caption, emphasis: secondary)
+                                    Stack(variant: panel) {
+                                        Column(gap: 0) {
+                                            Adaptive(id: settings_cookie_head) {
+                                            Layout(size: expanded) {
+                                                Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
+                                                    Column(gap: 2) {
+                                                        Text(content: tr! { "zh-Hans" => "Cookie 登录", "en" => "Cookie sign-in" }, style: body, bold: true)
+                                                        Text(content: tr! { "zh-Hans" => "从网页版复制 Cookie 作为备用登录方式；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the cookie from the website as a fallback sign-in method. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
+                                                    }
+                                                    Spacer
+                                                    Button(id: online_refresh, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, icon: "arrow.clockwise") => app.refresh_online_session()
+                                                }
+                                            }
+                                            Layout(size: compact) {
+                                                Column(gap: 8, padding_x: 16, padding_y: 14) {
+                                                    Column(gap: 2) {
+                                                        Text(content: tr! { "zh-Hans" => "Cookie 登录", "en" => "Cookie sign-in" }, style: body, bold: true)
+                                                        Text(content: tr! { "zh-Hans" => "从网页版复制 Cookie 作为备用登录方式；输入已遮罩，提交后清空，仅交给插件自己的存储", "en" => "Copy the cookie from the website as a fallback sign-in method. Input is masked, cleared on submit, and handed only to the plugin's own storage" }, style: caption, emphasis: secondary)
+                                                    }
+                                                    Button(id: online_refresh, label: tr! { "zh-Hans" => "检查登录状态", "en" => "Check session" }, icon: "arrow.clockwise") => app.refresh_online_session()
+                                                }
+                                            }
+                                        }
+                                        Divider
+                                            Adaptive(id: settings_cookie_input_row) {
+                                                Layout(size: expanded) {
+                                                    Row(gap: 10, align: center, padding_x: 20, padding_y: 16) {
+                                                        TextInput(
+                                                            id: online_cookie_input,
+                                                            label: tr! { "zh-Hans" => "Cookie", "en" => "Cookie" },
+                                                            label_hidden: true,
+                                                            value: draft.netease_cookie,
+                                                            prompt: tr! { "zh-Hans" => "粘贴网页版 Cookie", "en" => "Paste web cookie" },
+                                                            kind: secure,
+                                                            submit: clear
+                                                        ) => app.online_login(draft.netease_cookie)
+                                                        Button(id: online_login, label: tr! { "zh-Hans" => "Cookie 登录", "en" => "Sign in with cookie" }, icon: "person.crop.circle", prominence: prominent, enabled: app.lua_enabled) => app.online_login(draft.netease_cookie)
+                                                    }
+                                                }
+                                                Layout(size: compact) {
+                                                    Column(gap: 8, padding_x: 16, padding_y: 14) {
+                                                        TextInput(
+                                                            id: online_cookie_input,
+                                                            label: tr! { "zh-Hans" => "Cookie", "en" => "Cookie" },
+                                                            label_hidden: true,
+                                                            value: draft.netease_cookie,
+                                                            prompt: tr! { "zh-Hans" => "粘贴网页版 Cookie", "en" => "Paste web cookie" },
+                                                            kind: secure,
+                                                            submit: clear
+                                                        ) => app.online_login(draft.netease_cookie)
+                                                        Button(id: online_login, label: tr! { "zh-Hans" => "Cookie 登录", "en" => "Sign in with cookie" }, icon: "person.crop.circle", prominence: prominent, enabled: app.lua_enabled) => app.online_login(draft.netease_cookie)
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    Layout(size: compact) {
-                                        Column(gap: 8, padding_x: 16, padding_y: 14) {
-                                            TextInput(
-                                                id: online_cookie_input,
-                                                label: tr! { "zh-Hans" => "Cookie", "en" => "Cookie" },
-                                                label_hidden: true,
-                                                value: draft.netease_cookie,
-                                                prompt: tr! { "zh-Hans" => "粘贴网页版 Cookie", "en" => "Paste web cookie" },
-                                                kind: secure,
-                                                submit: clear
-                                            ) => app.online_login(draft.netease_cookie)
-                                            Button(id: online_login, label: tr! { "zh-Hans" => "Cookie 登录", "en" => "Sign in with cookie" }, icon: "person.crop.circle", prominence: prominent, enabled: app.lua_enabled) => app.online_login(draft.netease_cookie)
-                                        }
-                                    }
+                                }
+                                if app.lua_enabled && !app.online_qr_supported && !app.online_cookie_supported {
+                                    Text(content: tr! { "zh-Hans" => "当前在线插件没有声明可用的登录方式。", "en" => "The active online plugin declares no supported sign-in method." }, style: caption, emphasis: secondary)
                                 }
                             }
                         }
                     }
-                    Text(content: tr! { "zh-Hans" => "需要先在设置 → Lua 插件中启用 Lua 并打开在线音乐插件的开关。当前此页只支持 Cookie 登录；扫码、短信、密码登录与歌单、收藏写入暂未接入界面。", "en" => "Enable Lua under Settings > Lua plugins and switch on the online music plugin first. Only cookie sign-in is wired in this page; QR, SMS and password login plus playlist and favorite writes are not wired into the UI yet." }, style: caption, emphasis: secondary)
+                    Text(content: tr! { "zh-Hans" => "需要先在设置 → Lua 插件中启用 Lua 并打开在线音乐插件的开关。扫码与 Cookie 登录都通过插件自己的存储保存登录凭据，不会写入界面状态或日志；短信、密码登录与歌单写入暂未接入界面。", "en" => "Enable Lua under Settings > Lua plugins and switch on the online music plugin first. QR and cookie sign-in store credentials only in the plugin's own storage, never in snapshots or logs; SMS and password login plus playlist writes are not wired into the UI yet." }, style: caption, emphasis: secondary)
                     if app.online_status != "" {
                         Text(content: app.online_status, style: caption, emphasis: secondary)
                     }
@@ -2997,10 +3368,10 @@ pub fn player_bar(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
         Stack(variant: bar) {
             Column(gap: 6, padding_x: 22, padding_y: 12) {
                 Row(gap: 14, align: center) {
-                    Column(width: 200) {
+                    Column(width: 230) {
                         if app.has_current {
-                            Row(gap: 10, align: center) {
-                                Button(id: bar_open_now, label: tr! { "zh-Hans" => "打开正在播放页：{title}", "en" => "Open now playing: {title}"; title: app.current_title }, variant: barcover) {
+                            Button(id: bar_open_now, label: tr! { "zh-Hans" => "打开正在播放页：{title}", "en" => "Open now playing: {title}"; title: app.current_title }, variant: barcover, width: fill) {
+                                Row(gap: 10, align: center) {
                                     if app.has_cover {
                                         Image(source: app.cover, label: app.current_album, width: 46, height: 46, fit: cover, corner: 9)
                                     } else {
@@ -3010,14 +3381,14 @@ pub fn player_bar(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                                             }
                                         }
                                     }
-                                } => app.go(Page::NowPlaying)
-                                Column(gap: 2) {
-                                    Text(content: app.current_title, style: body, bold: true, lines: 1)
-                                    Text(content: app.current_artist, style: caption, emphasis: secondary, lines: 1)
+                                    Column(gap: 2) {
+                                        Text(content: app.current_title, style: body, bold: true, lines: 1)
+                                        Text(content: app.current_artist, style: caption, emphasis: secondary, lines: 1)
+                                    }
                                 }
-                            }
+                            } => app.go(Page::NowPlaying)
                         } else {
-                            Row(gap: 10, align: center) {
+                            Row(gap: 10, padding_x: 4, align: center) {
                                 Stack(variant: thumb_ph, width: 46, height: 46) {
                                     Column(width: 46, height: 46, align: center, padding_y: 10) {
                                         Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: body, color: accent, bold: true)
@@ -3040,16 +3411,6 @@ pub fn player_bar(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                                 IconButton(id: bar_play, icon: "play.fill", label: tr! { "zh-Hans" => "播放", "en" => "Play" }, variant: playbtn, height: 40, font_size: 17) => app.toggle_pause()
                             }
                             IconButton(id: bar_next, icon: "forward.fill", label: tr! { "zh-Hans" => "下一首", "en" => "Next" }, prominence: plain) => app.next_track()
-                            if app.play_mode == PlaybackMode::Shuffle {
-                                IconButton(id: bar_mode_shuffle, icon: "shuffle", label: tr! { "zh-Hans" => "切换播放模式", "en" => "Change play mode" }, prominence: plain) => app.cycle_mode()
-                            } else if app.play_mode == PlaybackMode::RepeatOne {
-                                IconButton(id: bar_mode_repeat_one, icon: "repeat.1", label: tr! { "zh-Hans" => "切换播放模式", "en" => "Change play mode" }, prominence: plain) => app.cycle_mode()
-                            } else if app.play_mode == PlaybackMode::Sequence {
-                                IconButton(id: bar_mode_sequence, icon: "line.3.horizontal", label: tr! { "zh-Hans" => "切换播放模式", "en" => "Change play mode" }, prominence: plain) => app.cycle_mode()
-                            } else {
-                                IconButton(id: bar_mode, icon: "repeat", label: tr! { "zh-Hans" => "切换播放模式", "en" => "Change play mode" }, prominence: plain) => app.cycle_mode()
-                            }
-                            Text(content: app.mode_label, style: caption, emphasis: secondary)
                             Spacer
                         }
                         if app.page != Page::NowPlaying {

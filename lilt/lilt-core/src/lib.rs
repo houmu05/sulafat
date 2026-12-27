@@ -127,6 +127,8 @@ delegate_commands! {
     fn play_recent(id: String);
     fn play_daily(id: String);
     fn toggle_favorite(id: String);
+    fn open_source_detail(id: String);
+    fn close_source_detail();
     fn open_album(album: String);
     fn open_artist(artist: String);
     fn create_playlist(name: String);
@@ -169,8 +171,11 @@ delegate_commands! {
     fn clear_lua_console();
     fn search_online(query: String);
     fn play_online_track(id: String);
+    fn download_current();
     fn online_login(cookie: String);
     fn online_logout();
+    fn start_qr_login();
+    fn cancel_qr_login();
     fn refresh_online_session();
     fn check_update(current: String);
     fn export_error_log(current: String);
