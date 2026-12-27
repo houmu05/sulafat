@@ -275,12 +275,6 @@ Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三
   Write-Utf8 (Join-Path $stage 'BUILD-INFO.json') (($info | ConvertTo-Json) + "`n")
 
   Write-Host '==> Isolated smoke test of the staged package'
-  $smoke = Join-Path $work 'smoke'
-  New-Item -ItemType Directory -Path (Join-Path $smoke 'library') -Force | Out-Null
-  New-Item -ItemType Directory -Path (Join-Path $smoke 'data\plugins\sulafat-example') -Force | Out-Null
-  Get-ChildItem -LiteralPath (Join-Path $lilt 'fixtures\music') -Filter '*.wav' |
-    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $smoke 'library') }
-  Copy-Item -Path (Join-Path $root 'examples\plugins\sulafat-example\*') -Destination (Join-Path $smoke 'data\plugins\sulafat-example') -Force
   $saved = @{}
   foreach ($name in @('LILT_DATA_DIR', 'LILT_LIBRARY_DIR', 'LILT_NO_AUTOSCAN', 'BERN_APPEARANCE', 'TEMP', 'TMP', 'BERN_IPC_DIR')) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -288,23 +282,29 @@ Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三
   $proc = $null
   $smokeRun = $null
   try {
-    $env:LILT_DATA_DIR = Join-Path $smoke 'data'
-    $env:LILT_LIBRARY_DIR = Join-Path $smoke 'library'
     $env:BERN_APPEARANCE = 'dark'
     # The build uses a long workspace-local TEMP for Cargo; the app's IPC
     # socket is derived from TEMP on Windows and must stay under 100 bytes.
     $env:TEMP = $originalTemp
     $env:TMP = $originalTmp
-    [Environment]::SetEnvironmentVariable('BERN_IPC_DIR', $null, 'Process')
-    [Environment]::SetEnvironmentVariable('LILT_NO_AUTOSCAN', $null, 'Process')
+    Remove-Item -LiteralPath 'Env:BERN_IPC_DIR' -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath 'Env:LILT_NO_AUTOSCAN' -ErrorAction SilentlyContinue
 
-    # WinUI / Bern long-path issue: the workspace path contains Chinese text
-    # and the staged tree is deep. Run the smoke instance from a short ASCII
-    # path so both the executable and bin\lilt.exe stay well under the
-    # Windows Unix-socket path limit (otherwise startup can fail with 10013
-    # or the CLI cannot discover the running engine).
+    # WinUI / Bern 100-byte path limit: the app exe, CLI, data dir, fixture
+    # library and TEMP must all live under a short ASCII path. Keep the smoke
+    # copy and its data/library under the short temp directory, never under
+    # the workspace artifacts directory.
     $smokeRun = Join-Path $env:TEMP ('Sulafat-smoke-' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
     Copy-Item -LiteralPath $stage -Destination $smokeRun -Recurse
+    $smokeLibrary = Join-Path $smokeRun 'library'
+    $smokeData = Join-Path $smokeRun 'data'
+    New-Item -ItemType Directory -Path $smokeLibrary -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $smokeData 'plugins\sulafat-example') -Force | Out-Null
+    Get-ChildItem -LiteralPath (Join-Path $lilt 'fixtures\music') -Filter '*.wav' |
+      ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $smokeLibrary }
+    Copy-Item -Path (Join-Path $root 'examples\plugins\sulafat-example\*') -Destination (Join-Path $smokeData 'plugins\sulafat-example') -Force
+    $env:LILT_DATA_DIR = $smokeData
+    $env:LILT_LIBRARY_DIR = $smokeLibrary
     $smokeExe = Join-Path $smokeRun 'lilt.exe'
     $cli = Join-Path $smokeRun 'bin\lilt.exe'
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -359,7 +359,7 @@ Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三
     $luaOff = Read-State $cli
     if ($luaOff.lua_enabled -or $luaOff.has_plugins) { throw 'Packaged app did not clear the Lua plugin list when disabled' }
 
-    $shot = Join-Path $smoke 'smoke-window.png'
+    $shot = Join-Path $smokeRun 'smoke-window.png'
     Invoke-Native 'packaged window screenshot' { & $cli window screenshot --output $shot 2>&1 | Out-Null }
     if (-not (Test-Path -LiteralPath $shot) -or (Get-Item -LiteralPath $shot).Length -lt 5000) {
       throw 'Packaged app did not produce a window screenshot'
@@ -372,7 +372,11 @@ Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三
     Start-Sleep -Milliseconds 300
     if ($smokeRun -and (Test-Path -LiteralPath $smokeRun)) { Remove-Item -LiteralPath $smokeRun -Recurse -Force -ErrorAction SilentlyContinue }
     foreach ($name in $saved.Keys) {
-      [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
+      if ($null -eq $saved[$name] -or $saved[$name] -eq '') {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+      } else {
+        Set-Item -LiteralPath "Env:$name" -Value $saved[$name]
+      }
     }
   }
 
