@@ -375,6 +375,7 @@ delegate_commands! {
     fn play_online_track(id: String);
     fn download_current();
     fn online_login(cookie: String);
+    fn select_online_gateway(id: String);
     fn online_logout();
     fn start_qr_login();
     fn cancel_qr_login();

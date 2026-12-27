@@ -14,8 +14,8 @@ use lilt_domain::{
 };
 use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
-    self, AlbumCard, Appearance, ArtistRow, ConsoleTab, LibraryTab, LyricLine, OnlineQuality,
-    OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab,
+    self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, ConsoleTab, LibraryTab, LyricLine,
+    OnlineQuality, OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow, SearchTab,
     SettingsSection, Snapshot, SortKey, SourceRow, StorePluginRow, TrackRow,
 };
 use serde::{Deserialize, Serialize};
@@ -352,6 +352,10 @@ struct Persist {
     exit_minimize: Option<bool>,
     #[serde(default)]
     online_quality: Option<String>,
+    /// Plugin id chosen for account sign-in when several login-capable
+    /// gateways are enabled. `None` keeps the legacy first-capable fallback.
+    #[serde(default)]
+    account_gateway: Option<String>,
     /// Installed plugin ids the user switched off in Settings > Lua plugins.
     #[serde(default)]
     disabled_plugins: Vec<String>,
@@ -646,17 +650,17 @@ fn data_dir() -> PathBuf {
     // call made outside the engine) must not be cached forever; a later
     // engine-context call gets to fix it.
     let env_override = std::env::var_os("LILT_DATA_DIR").is_some_and(|v| !v.is_empty());
-    if env_override || resolved != PathBuf::from(".lilt-data") {
+    if env_override || resolved != *".lilt-data" {
         let _ = DATA_DIR.set(resolved.clone());
     }
     resolved
 }
 
 fn resolve_data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LILT_DATA_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Some(dir) = std::env::var_os("LILT_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
     }
     #[cfg(target_os = "android")]
     if let Some(ext) = bern::platform::external_files_dir() {
@@ -1667,10 +1671,10 @@ fn read_lua_setting() -> bool {
 }
 
 fn default_music_folder() -> String {
-    if let Ok(dir) = std::env::var("LILT_LIBRARY_DIR") {
-        if !dir.trim().is_empty() {
-            return dir;
-        }
+    if let Ok(dir) = std::env::var("LILT_LIBRARY_DIR")
+        && !dir.trim().is_empty()
+    {
+        return dir;
     }
     #[cfg(target_os = "android")]
     {
@@ -1820,6 +1824,8 @@ impl Default for Backend {
                 plugin_note: String::new(),
                 online_tracks: Vec::new(),
                 has_online_tracks: false,
+                account_gateways: Vec::new(),
+                show_account_gateway_picker: false,
                 online_status: "尚未搜索在线来源。".into(),
                 online_provider: String::new(),
                 online_qr_supported: false,
@@ -2019,11 +2025,10 @@ impl Backend {
                 let id = track.id.clone();
                 self.by_id.insert(id.clone(), self.library.len());
                 self.library.push(indexed.clone());
-                if !self.persist.added_at.contains_key(&id) {
-                    self.persist
-                        .added_at
-                        .insert(id, now_secs().saturating_mul(1000));
-                }
+                self.persist
+                    .added_at
+                    .entry(id)
+                    .or_insert_with(|| now_secs().saturating_mul(1000));
                 self.opened_tracks.push(indexed);
                 track
             };
@@ -2297,15 +2302,14 @@ impl Backend {
     }
 
     fn find_online_record_for_local(&self, local_id: &str) -> Option<OnlineFavoriteRecord> {
-        if let Some(link) = self.persist.local_online_links.get(local_id) {
-            if let Some(record) = self
+        if let Some(link) = self.persist.local_online_links.get(local_id)
+            && let Some(record) = self
                 .persist
                 .online_favorites
                 .iter()
                 .find(|record| record.id == link.id)
-            {
-                return Some(record.clone());
-            }
+        {
+            return Some(record.clone());
         }
         let index = self.by_id.get(local_id).copied()?;
         let track = &self.library[index].track;
@@ -2339,13 +2343,12 @@ impl Backend {
                 continue;
             }
             let mut matched: Option<OnlineFavoriteRecord> = None;
-            if let Some(link) = self.persist.local_online_links.get(local_id) {
-                if let Some(record) = records
+            if let Some(link) = self.persist.local_online_links.get(local_id)
+                && let Some(record) = records
                     .iter()
                     .find(|record| record.id == link.id && !used.contains(&record.id))
-                {
-                    matched = Some(record.clone());
-                }
+            {
+                matched = Some(record.clone());
             }
             if matched.is_none() {
                 matched = records
@@ -2582,18 +2585,14 @@ impl Backend {
             return Ok((title_matches[0].2.id.clone(), title_matches[0].1.clone()));
         }
         if title_matches.len() > 1 {
-            if let Some(track) = self.queue.current() {
-                if track.display_album() == album {
-                    if let Some(index) = self.by_id.get(&track.id) {
-                        if let Some((_, indices, card)) =
-                            entries.iter().find(|(_, indices, card)| {
-                                card.title == album && indices.contains(index)
-                            })
-                        {
-                            return Ok((card.id.clone(), indices.clone()));
-                        }
-                    }
-                }
+            if let Some(track) = self.queue.current()
+                && track.display_album() == album
+                && let Some(index) = self.by_id.get(&track.id)
+                && let Some((_, indices, card)) = entries
+                    .iter()
+                    .find(|(_, indices, card)| card.title == album && indices.contains(index))
+            {
+                return Ok((card.id.clone(), indices.clone()));
             }
             return Err(CommandError::new(
                 "ambiguous_album",
@@ -2672,8 +2671,8 @@ impl Backend {
                     .cmp(&sort_rank(&ib.track.title))
                     .then_with(|| ia.fields.title_sort.cmp(&ib.fields.title_sort))
                     .then_with(|| ia.fields.artist_sort.cmp(&ib.fields.artist_sort)),
-                SortKey::Artist => sort_rank(&ia.track.display_artist())
-                    .cmp(&sort_rank(&ib.track.display_artist()))
+                SortKey::Artist => sort_rank(ia.track.display_artist())
+                    .cmp(&sort_rank(ib.track.display_artist()))
                     .then_with(|| ia.fields.artist_sort.cmp(&ib.fields.artist_sort))
                     .then_with(|| ia.fields.title_sort.cmp(&ib.fields.title_sort)),
                 SortKey::FavoriteTime => self
@@ -3527,26 +3526,24 @@ impl Backend {
                 self.state.cover = MediaSource::file(&cover);
                 cover_path = Some(cover);
             }
-            if let Some(cover) = &item.cover {
-                if let Some(key) = cover_hash(cover) {
-                    if !thumb_file_exists(&key, THUMB_DETAIL_SIDE) {
-                        if let Some(queue) = &self.thumb_queue {
-                            queue.enqueue(key, THUMB_DETAIL_SIDE, cover.clone(), 0);
-                        }
-                    }
-                }
+            if let Some(cover) = &item.cover
+                && let Some(key) = cover_hash(cover)
+                && !thumb_file_exists(&key, THUMB_DETAIL_SIDE)
+                && let Some(queue) = &self.thumb_queue
+            {
+                queue.enqueue(key, THUMB_DETAIL_SIDE, cover.clone(), 0);
             }
             self.state.current_meta = item.meta.clone();
             self.current_lyrics = item.lyrics.clone();
             self.state.lyric_source = item.lyric_source.clone();
         }
         if let Some(info) = &online_info {
-            if let Some(cover) = &info.cover_path {
-                if cover.is_file() {
-                    self.state.has_cover = true;
-                    self.state.cover = MediaSource::file(cover);
-                    cover_path = Some(cover.clone());
-                }
+            if let Some(cover) = &info.cover_path
+                && cover.is_file()
+            {
+                self.state.has_cover = true;
+                self.state.cover = MediaSource::file(cover);
+                cover_path = Some(cover.clone());
             }
             if !info.meta.is_empty() {
                 self.state.current_meta = info.meta.clone();
@@ -3904,60 +3901,151 @@ impl Backend {
         })
     }
 
-    fn gateway_supports_auth(&self, method: &str) -> Option<usize> {
-        let mut declared = false;
-        for (index, runtime) in self.plugin_runtimes.iter().enumerate() {
+    fn any_gateway_declares_auth(&self) -> bool {
+        self.plugin_runtimes.iter().any(|runtime| {
             let manifest = runtime.manifest();
+            manifest
+                .provider
+                .as_deref()
+                .is_some_and(|provider| !provider.is_empty())
+                && self
+                    .plugin_provider_info
+                    .get(&manifest.id)
+                    .is_some_and(|info| !info.auth.is_empty())
+        })
+    }
+
+    fn gateway_display_name(&self, index: usize) -> String {
+        let manifest = self.plugin_runtimes[index].manifest();
+        self.plugin_provider_info
+            .get(&manifest.id)
+            .map(|info| info.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| manifest.name.clone())
+    }
+
+    fn gateway_supports_auth_at(&self, index: usize, method: &str) -> bool {
+        let Some(runtime) = self.plugin_runtimes.get(index) else {
+            return false;
+        };
+        let manifest = runtime.manifest();
+        if manifest
+            .provider
+            .as_deref()
+            .is_none_or(|provider| provider.is_empty())
+        {
+            return false;
+        }
+        let auth = self
+            .plugin_provider_info
+            .get(&manifest.id)
+            .map(|info| info.auth.as_slice())
+            .unwrap_or(&[]);
+        if auth.is_empty() {
+            // Legacy descriptors that declare no auth methods are treated like
+            // a single unknown gateway, preserving the old fallback behavior.
+            return !self.any_gateway_declares_auth();
+        }
+        auth.iter().any(|item| item.eq_ignore_ascii_case(method))
+    }
+
+    fn gateway_login_capable(&self, index: usize) -> bool {
+        let Some(runtime) = self.plugin_runtimes.get(index) else {
+            return false;
+        };
+        let manifest = runtime.manifest();
+        if manifest
+            .provider
+            .as_deref()
+            .is_none_or(|provider| provider.is_empty())
+        {
+            return false;
+        }
+        let auth = self
+            .plugin_provider_info
+            .get(&manifest.id)
+            .map(|info| info.auth.as_slice())
+            .unwrap_or(&[]);
+        if auth.is_empty() {
+            return !self.any_gateway_declares_auth();
+        }
+        // Any declared sign-in method (including future ones) makes a gateway
+        // selectable; exportCookie is a capability flag, not a sign-in flow.
+        auth.iter()
+            .any(|method| !method.eq_ignore_ascii_case("exportCookie"))
+    }
+
+    fn account_gateway_candidates(&self) -> Vec<usize> {
+        let mut candidates = Vec::new();
+        for index in 0..self.plugin_runtimes.len() {
+            let manifest = self.plugin_runtimes[index].manifest();
             if manifest
                 .provider
                 .as_deref()
-                .is_none_or(|provider| provider.is_empty())
+                .is_some_and(|provider| !provider.is_empty())
+                && self.gateway_login_capable(index)
             {
-                continue;
-            }
-            if let Some(info) = self.plugin_provider_info.get(&manifest.id) {
-                if !info.auth.is_empty() {
-                    declared = true;
-                    if info
-                        .auth
-                        .iter()
-                        .any(|item| item.eq_ignore_ascii_case(method))
-                    {
-                        return Some(index);
-                    }
-                }
+                candidates.push(index);
             }
         }
-        if declared {
-            None
-        } else {
-            self.gateway_with_provider_index()
-        }
+        candidates
     }
 
     fn account_gateway_index(&self) -> Option<usize> {
-        self.gateway_supports_auth("cookie")
-            .or_else(|| self.gateway_supports_auth("qr"))
+        if let Some(selected) = self.persist.account_gateway.as_deref()
+            && let Some(index) = self
+                .plugin_runtimes
+                .iter()
+                .position(|runtime| runtime.manifest().id == selected)
+            && self.gateway_login_capable(index)
+        {
+            return Some(index);
+        }
+        let candidates = self.account_gateway_candidates();
+        candidates
+            .iter()
+            .copied()
+            .find(|&index| self.gateway_supports_auth_at(index, "cookie"))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&index| self.gateway_supports_auth_at(index, "qr"))
+            })
+            .or_else(|| candidates.first().copied())
             .or_else(|| self.gateway_with_provider_index())
     }
 
+    fn account_gateway_supports(&self, method: &str) -> bool {
+        self.account_gateway_index()
+            .is_some_and(|index| self.gateway_supports_auth_at(index, method))
+    }
+
     fn refresh_online_provider_name(&mut self) {
-        let index = self
-            .account_gateway_index()
-            .or_else(|| self.searchable_gateway_indexes().into_iter().next());
+        let active = self.account_gateway_index();
+        let mut rows = Vec::new();
+        for index in self.account_gateway_candidates() {
+            let manifest = self.plugin_runtimes[index].manifest();
+            rows.push(AccountGatewayRow {
+                id: manifest.id.clone(),
+                name: self.gateway_display_name(index),
+                provider: manifest.provider.clone().unwrap_or_default(),
+                qr_supported: self.gateway_supports_auth_at(index, "qr"),
+                cookie_supported: self.gateway_supports_auth_at(index, "cookie"),
+                selected: active == Some(index),
+            });
+        }
+        self.state.show_account_gateway_picker = rows.len() > 1;
+        self.state.account_gateways = rows;
+        let index = active.or_else(|| self.searchable_gateway_indexes().into_iter().next());
         let name = index
-            .map(|index| {
-                let manifest = self.plugin_runtimes[index].manifest();
-                self.plugin_provider_info
-                    .get(&manifest.id)
-                    .map(|info| info.name.clone())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| manifest.name.clone())
-            })
+            .map(|index| self.gateway_display_name(index))
             .unwrap_or_default();
         self.state.online_provider = name;
-        self.state.online_qr_supported = self.gateway_supports_auth("qr").is_some();
-        self.state.online_cookie_supported = self.gateway_supports_auth("cookie").is_some();
+        self.state.online_qr_supported =
+            active.is_some_and(|index| self.gateway_supports_auth_at(index, "qr"));
+        self.state.online_cookie_supported =
+            active.is_some_and(|index| self.gateway_supports_auth_at(index, "cookie"));
     }
 
     fn online_source_name(song: &OnlineSong) -> String {
@@ -4030,12 +4118,18 @@ impl Backend {
         if cookie.trim().is_empty() {
             return Err(CommandError::new("empty_cookie", "请先粘贴 Cookie"));
         }
-        let Some(index) = self.gateway_supports_auth("cookie") else {
+        let Some(index) = self.account_gateway_index() else {
             return Err(CommandError::new(
                 "plugin_missing",
-                "当前在线插件不支持 Cookie 登录",
+                "未找到可用的在线音乐 Lua 插件",
             ));
         };
+        if !self.gateway_supports_auth_at(index, "cookie") {
+            return Err(CommandError::new(
+                "plugin_auth_unsupported",
+                "当前登录平台不支持 Cookie 登录",
+            ));
+        }
         let Some(gateway) = self.gateway_at(index) else {
             return Err(CommandError::new(
                 "plugin_missing",
@@ -4068,6 +4162,60 @@ impl Backend {
             ));
         }
         self.state.feedback = "正在登录在线音乐账号…".into();
+        Ok(())
+    }
+
+    fn select_online_gateway(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.lua_enabled {
+            return Err(CommandError::new(
+                "lua_disabled",
+                "先在设置中启用 Lua 插件并安装在线音乐插件",
+            ));
+        }
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err(CommandError::new("plugin_id_missing", "缺少插件 ID"));
+        }
+        let Some(index) = self
+            .plugin_runtimes
+            .iter()
+            .position(|runtime| runtime.manifest().id == id)
+        else {
+            return Err(CommandError::new(
+                "plugin_missing",
+                "未找到这个在线音乐插件",
+            ));
+        };
+        if !self.gateway_login_capable(index) {
+            return Err(CommandError::new(
+                "plugin_auth_unsupported",
+                "这个插件没有声明可用的登录方式",
+            ));
+        }
+        let already_selected = self.persist.account_gateway.as_deref() == Some(id.as_str())
+            && self.account_gateway_index() == Some(index);
+        if already_selected {
+            return Ok(());
+        }
+        self.persist.account_gateway = Some(id);
+        self.save_persist();
+        self.cancel_qr_login_state();
+        self.clear_online_account();
+        if !self.persist.online_favorites.is_empty() {
+            self.persist.online_favorites.clear();
+            self.save_persist();
+            self.state.current_favorite = self.is_favorite_for_track(&self.state.current_id);
+            self.rebuild_view();
+        }
+        self.refresh_online_provider_name();
+        let _ = self.refresh_online_session();
+        if self.state.page == Page::Settings
+            && self.state.settings_section == SettingsSection::Account
+            && self.gateway_supports_auth_at(index, "qr")
+        {
+            let _ = self.start_qr_login_internal();
+        }
         Ok(())
     }
 
@@ -4502,17 +4650,17 @@ impl Backend {
             Ok(()) => {
                 if resume_ms > 0 {
                     let target = resume_ms.min(self.current_duration_ms);
-                    if let Some(handle) = &self.audio {
-                        if handle.seek(target).is_ok() {
-                            self.base_position_ms = target;
-                            self.state.progress = if self.current_duration_ms > 0 {
-                                ((target as i128 * 1000) / self.current_duration_ms as i128) as i64
-                            } else {
-                                0
-                            };
-                            self.state.position_label = format_duration(target);
-                            self.sync_lyrics_forced(target);
-                        }
+                    if let Some(handle) = &self.audio
+                        && handle.seek(target).is_ok()
+                    {
+                        self.base_position_ms = target;
+                        self.state.progress = if self.current_duration_ms > 0 {
+                            ((target as i128 * 1000) / self.current_duration_ms as i128) as i64
+                        } else {
+                            0
+                        };
+                        self.state.position_label = format_duration(target);
+                        self.sync_lyrics_forced(target);
                     }
                 }
                 self.state.online_status = format!(
@@ -4555,12 +4703,12 @@ impl Backend {
         if !self.state.has_current || self.state.current_id != track_id {
             return;
         }
-        if let Some(path) = &cover_path {
-            if path.is_file() {
-                self.state.has_cover = true;
-                self.state.cover = MediaSource::file(path);
-                self.set_palette_for_cover(Some(path));
-            }
+        if let Some(path) = &cover_path
+            && path.is_file()
+        {
+            self.state.has_cover = true;
+            self.state.cover = MediaSource::file(path);
+            self.set_palette_for_cover(Some(path));
         }
         match lyric {
             Ok(lyric) => {
@@ -4797,24 +4945,21 @@ impl Backend {
     }
 
     fn favorite_gateways(&self, need_search: bool) -> Vec<OnlineGateway> {
-        let mut gateways = Vec::new();
-        for index in 0..self.plugin_runtimes.len() {
-            let manifest = self.plugin_runtimes[index].manifest();
-            if manifest.provider.as_deref().is_none_or(str::is_empty) {
-                continue;
-            }
-            let capabilities = manifest.normalized_capabilities();
-            if !capabilities.iter().any(|item| item == "favorites") {
-                continue;
-            }
-            if need_search && !capabilities.iter().any(|item| item == "search") {
-                continue;
-            }
-            if let Some(gateway) = self.gateway_at(index) {
-                gateways.push(gateway);
-            }
+        let Some(index) = self.account_gateway_index() else {
+            return Vec::new();
+        };
+        let manifest = self.plugin_runtimes[index].manifest();
+        if manifest.provider.as_deref().is_none_or(str::is_empty) {
+            return Vec::new();
         }
-        gateways
+        let capabilities = manifest.normalized_capabilities();
+        if !capabilities.iter().any(|item| item == "favorites") {
+            return Vec::new();
+        }
+        if need_search && !capabilities.iter().any(|item| item == "search") {
+            return Vec::new();
+        }
+        self.gateway_at(index).into_iter().collect()
     }
 
     fn start_online_favorites_sync(&mut self) {
@@ -5090,7 +5235,8 @@ impl Backend {
     }
 
     fn qr_gateway_index(&self) -> Option<usize> {
-        self.gateway_supports_auth("qr")
+        self.account_gateway_index()
+            .filter(|&index| self.gateway_supports_auth_at(index, "qr"))
     }
 
     fn cancel_qr_login_state(&mut self) {
@@ -5114,12 +5260,23 @@ impl Backend {
             return Err(CommandError::new("lua_disabled", message));
         }
         let Some(index) = self.qr_gateway_index() else {
-            let message = "未找到可用的在线音乐 Lua 插件".to_string();
+            let message = if self.account_gateway_index().is_some() {
+                "当前登录平台不支持二维码登录，请改选支持扫码的平台或使用 Cookie 登录".to_string()
+            } else {
+                "未找到可用的在线音乐 Lua 插件".to_string()
+            };
             self.state.qr_state = "error".into();
             self.state.qr_status = message.clone();
             self.state.qr_has_image = false;
             self.state.qr_image = MediaSource::new("");
-            return Err(CommandError::new("plugin_missing", message));
+            return Err(CommandError::new(
+                if self.account_gateway_index().is_some() {
+                    "plugin_auth_unsupported"
+                } else {
+                    "plugin_missing"
+                },
+                message,
+            ));
         };
         let Some(gateway) = self.gateway_at(index) else {
             let message = "未找到可用的在线音乐 Lua 插件".to_string();
@@ -5714,6 +5871,7 @@ fn search_lyric_song(
 /// Worker-side lyric lookup: rebuilds an isolated runtime from the package
 /// (same effective network allow-list and isolated storage), searches the
 /// gateway for the local track, then asks `lyrics` for the best hit.
+#[allow(clippy::too_many_arguments)]
 fn lookup_online_lyric_worker(
     source: &PluginSource,
     options: RuntimeOptions,
@@ -6102,10 +6260,10 @@ fn run_online_favorites_worker(
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for item in items {
-        if let Some(song) = online_song_from_item(item, plugin_id, provider, plugin_name) {
-            if seen.insert(song.id.clone()) {
-                records.push(OnlineFavoriteRecord::from_song(&song, now_secs()));
-            }
+        if let Some(song) = online_song_from_item(item, plugin_id, provider, plugin_name)
+            && seen.insert(song.id.clone())
+        {
+            records.push(OnlineFavoriteRecord::from_song(&song, now_secs()));
         }
     }
     Ok(records)
@@ -6560,31 +6718,55 @@ fn qr_reed_solomon(data: &[u8], ecc_len: usize) -> Vec<u8> {
 }
 
 fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
-    const SIZE: usize = 37;
-    const DATA_CODEWORDS: usize = 108;
-    const ECC_CODEWORDS: usize = 26;
+    // Level-L Reed-Solomon block layout for versions 1..=10:
+    // (ecc codewords per block, group1 blocks, group1 data codewords,
+    //  group2 blocks, group2 data codewords).
+    const QR_L: [(usize, usize, usize, usize, usize); 10] = [
+        (7, 1, 19, 0, 0),
+        (10, 1, 34, 0, 0),
+        (15, 1, 55, 0, 0),
+        (20, 1, 80, 0, 0),
+        (26, 1, 108, 0, 0),
+        (18, 2, 68, 0, 0),
+        (20, 2, 78, 0, 0),
+        (24, 2, 97, 0, 0),
+        (30, 2, 116, 0, 0),
+        (18, 2, 68, 2, 69),
+    ];
     let bytes = text.as_bytes();
-    if bytes.len() > 106 {
-        return None;
-    }
+    let version = (1usize..=10).find(|&ver| {
+        let (_, g1_blocks, g1_data, g2_blocks, g2_data) = QR_L[ver - 1];
+        let data_capacity = g1_blocks * g1_data + g2_blocks * g2_data;
+        let count_bits = if ver <= 9 { 8 } else { 16 };
+        let count_limit = if ver <= 9 { 255 } else { 65535 };
+        bytes.len() <= count_limit && 4 + count_bits + bytes.len() * 8 <= data_capacity * 8
+    })?;
+    let (ecc_len, g1_blocks, g1_data, g2_blocks, g2_data) = QR_L[version - 1];
+    let data_capacity = g1_blocks * g1_data + g2_blocks * g2_data;
+    let size = 17 + version * 4;
+
     let mut bits: Vec<bool> = Vec::new();
     for bit in [0b0, 0b1, 0b0, 0b0] {
         bits.push(bit != 0);
     }
-    for shift in (0..8).rev() {
-        bits.push(((bytes.len() >> shift) & 1) != 0);
+    if version <= 9 {
+        for shift in (0..8).rev() {
+            bits.push(((bytes.len() >> shift) & 1) != 0);
+        }
+    } else {
+        for shift in (0..16).rev() {
+            bits.push(((bytes.len() >> shift) & 1) != 0);
+        }
     }
     for &byte in bytes {
         for shift in (0..8).rev() {
             bits.push(((byte >> shift) & 1) != 0);
         }
     }
-    let capacity_bits = DATA_CODEWORDS * 8;
+    let capacity_bits = data_capacity * 8;
     let terminator = (capacity_bits - bits.len()).min(4);
-    for _ in 0..terminator {
-        bits.push(false);
-    }
-    while bits.len() % 8 != 0 {
+    bits.extend(std::iter::repeat_n(false, terminator));
+    while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
     let mut data: Vec<u8> = bits
@@ -6598,20 +6780,46 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
         })
         .collect();
     let mut pad = true;
-    while data.len() < DATA_CODEWORDS {
+    while data.len() < data_capacity {
         data.push(if pad { 0xEC } else { 0x11 });
         pad = !pad;
     }
-    let ecc = qr_reed_solomon(&data, ECC_CODEWORDS);
-    let mut codewords = data;
-    codewords.extend_from_slice(&ecc);
 
-    let mut modules = vec![vec![false; SIZE]; SIZE];
-    let mut reserved = vec![vec![false; SIZE]; SIZE];
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut cursor = 0usize;
+    for _ in 0..g1_blocks {
+        blocks.push(data[cursor..cursor + g1_data].to_vec());
+        cursor += g1_data;
+    }
+    for _ in 0..g2_blocks {
+        blocks.push(data[cursor..cursor + g2_data].to_vec());
+        cursor += g2_data;
+    }
+    let ecc_blocks: Vec<Vec<u8>> = blocks
+        .iter()
+        .map(|block| qr_reed_solomon(block, ecc_len))
+        .collect();
+    let mut codewords: Vec<u8> = Vec::new();
+    let max_data_len = blocks.iter().map(Vec::len).max().unwrap_or(0);
+    for offset in 0..max_data_len {
+        for block in &blocks {
+            if offset < block.len() {
+                codewords.push(block[offset]);
+            }
+        }
+    }
+    for offset in 0..ecc_len {
+        for block in &ecc_blocks {
+            codewords.push(block[offset]);
+        }
+    }
+
+    let mut modules = vec![vec![false; size]; size];
+    let mut reserved = vec![vec![false; size]; size];
     for (ox, oy) in [
         (0isize, 0isize),
-        (SIZE as isize - 7, 0),
-        (0, SIZE as isize - 7),
+        (size as isize - 7, 0),
+        (0, size as isize - 7),
     ] {
         for dy in -1..=7isize {
             for dx in -1..=7isize {
@@ -6622,31 +6830,60 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
                         || dy == 0
                         || dy == 6
                         || ((2..=4).contains(&dx) && (2..=4).contains(&dy)));
-                qr_set(&mut modules, &mut reserved, ox + dx, oy + dy, dark, SIZE);
+                qr_set(&mut modules, &mut reserved, ox + dx, oy + dy, dark, size);
             }
         }
     }
-    let align_x = SIZE as isize - 7;
-    let align_y = SIZE as isize - 7;
-    for dy in -2..=2isize {
-        for dx in -2..=2isize {
-            let dark = dx.abs().max(dy.abs()) != 1;
-            qr_set(
-                &mut modules,
-                &mut reserved,
-                align_x + dx,
-                align_y + dy,
-                dark,
-                SIZE,
-            );
+    for i in 8..size - 8 {
+        let dark = i % 2 == 0;
+        qr_set(&mut modules, &mut reserved, i as isize, 6, dark, size);
+        qr_set(&mut modules, &mut reserved, 6, i as isize, dark, size);
+    }
+    let align_positions: &[isize] = match version {
+        1 => &[],
+        2 => &[6, 18],
+        3 => &[6, 22],
+        4 => &[6, 26],
+        5 => &[6, 30],
+        6 => &[6, 34],
+        7 => &[6, 22, 38],
+        8 => &[6, 24, 42],
+        9 => &[6, 26, 46],
+        _ => &[6, 28, 50],
+    };
+    let last = align_positions.len().saturating_sub(1);
+    if align_positions.len() > 1 {
+        for i in 0..align_positions.len() {
+            for j in 0..align_positions.len() {
+                if (i == 0 && j == 0) || (i == 0 && j == last) || (i == last && j == 0) {
+                    continue;
+                }
+                let cx = align_positions[i];
+                let cy = align_positions[j];
+                for dy in -2..=2isize {
+                    for dx in -2..=2isize {
+                        let dark = dx.abs().max(dy.abs()) != 1;
+                        qr_set(&mut modules, &mut reserved, cx + dx, cy + dy, dark, size);
+                    }
+                }
+            }
         }
     }
-    for i in 8..SIZE - 8 {
-        let dark = i % 2 == 0;
-        qr_set(&mut modules, &mut reserved, i as isize, 6, dark, SIZE);
-        qr_set(&mut modules, &mut reserved, 6, i as isize, dark, SIZE);
+    if version >= 7 {
+        let mut remainder = version as u32;
+        for _ in 0..12 {
+            remainder = (remainder << 1) ^ ((remainder >> 11) * 0x1F25);
+        }
+        let version_bits = ((version as u32) << 12) | (remainder & 0xFFF);
+        for i in 0..18u32 {
+            let dark = ((version_bits >> i) & 1) != 0;
+            let a = size as isize - 11 + (i % 3) as isize;
+            let b = (i / 3) as isize;
+            qr_set(&mut modules, &mut reserved, a, b, dark, size);
+            qr_set(&mut modules, &mut reserved, b, a, dark, size);
+        }
     }
-    let format_data: u16 = (0b01 << 3) | 0;
+    let format_data: u16 = 0b01 << 3;
     let mut remainder = format_data;
     for _ in 0..10 {
         remainder = (remainder << 1) ^ ((remainder >> 9) * 0x537);
@@ -6660,12 +6897,12 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
             8,
             i as isize,
             format_bit(i),
-            SIZE,
+            size,
         );
     }
-    qr_set(&mut modules, &mut reserved, 8, 7, format_bit(6), SIZE);
-    qr_set(&mut modules, &mut reserved, 8, 8, format_bit(7), SIZE);
-    qr_set(&mut modules, &mut reserved, 7, 8, format_bit(8), SIZE);
+    qr_set(&mut modules, &mut reserved, 8, 7, format_bit(6), size);
+    qr_set(&mut modules, &mut reserved, 8, 8, format_bit(7), size);
+    qr_set(&mut modules, &mut reserved, 7, 8, format_bit(8), size);
     for i in 9..15 {
         qr_set(
             &mut modules,
@@ -6673,17 +6910,17 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
             14 - i as isize,
             8,
             format_bit(i),
-            SIZE,
+            size,
         );
     }
     for i in 0..8 {
         qr_set(
             &mut modules,
             &mut reserved,
-            SIZE as isize - 1 - i as isize,
+            size as isize - 1 - i as isize,
             8,
             format_bit(i),
-            SIZE,
+            size,
         );
     }
     for i in 8..15 {
@@ -6691,30 +6928,30 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
             &mut modules,
             &mut reserved,
             8,
-            SIZE as isize - 15 + i as isize,
+            size as isize - 15 + i as isize,
             format_bit(i),
-            SIZE,
+            size,
         );
     }
     qr_set(
         &mut modules,
         &mut reserved,
         8,
-        SIZE as isize - 8,
+        size as isize - 8,
         true,
-        SIZE,
+        size,
     );
 
     let total_bits = codewords.len() * 8;
     let mut bit_index = 0usize;
-    let mut right = SIZE as isize - 1;
+    let mut right = size as isize - 1;
     while right >= 1 {
         if right == 6 {
             right = 5;
         }
         let upward = ((right + 1) & 2) == 0;
-        for vert in 0..SIZE {
-            let y = if upward { SIZE - 1 - vert } else { vert };
+        for vert in 0..size {
+            let y = if upward { size - 1 - vert } else { vert };
             for offset in 0..2 {
                 let x = (right - offset) as usize;
                 if reserved[y][x] {
@@ -6725,7 +6962,7 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
                 } else {
                     false
                 };
-                if (x + y) % 2 == 0 {
+                if (x + y).is_multiple_of(2) {
                     dark = !dark;
                 }
                 modules[y][x] = dark;
@@ -6935,10 +7172,10 @@ fn append_console_logs(target: &mut String, addition: &str) {
             .map(|(index, _)| index)
             .unwrap_or(target.len());
         *target = target[byte_index..].to_string();
-        if let Some(newline) = target.find('\n') {
-            if target.len() > newline + 1 {
-                *target = target[newline + 1..].to_string();
-            }
+        if let Some(newline) = target.find('\n')
+            && target.len() > newline + 1
+        {
+            *target = target[newline + 1..].to_string();
         }
     }
 }
@@ -6998,10 +7235,10 @@ fn cluster_matches(
     if !album_artist.is_empty() && cluster.album_artists.contains(album_artist) {
         return true;
     }
-    if let Some(cover) = cover_key {
-        if cluster.cover_keys.contains(cover) {
-            return true;
-        }
+    if let Some(cover) = cover_key
+        && cluster.cover_keys.contains(cover)
+    {
+        return true;
     }
     if !tokens.is_disjoint(&cluster.artist_tokens) {
         return true;
@@ -7099,7 +7336,7 @@ fn cluster_same_title(library: &[IndexedTrack], indices: &[usize]) -> Vec<Vec<us
             cluster.artist_tokens.extend(tokens);
             cluster
                 .compact_artists
-                .extend((!compact.is_empty()).then(|| compact));
+                .extend((!compact.is_empty()).then_some(compact));
             cluster.indices.push(index);
             clusters.push(cluster);
             continue;
@@ -7122,7 +7359,7 @@ fn cluster_same_title(library: &[IndexedTrack], indices: &[usize]) -> Vec<Vec<us
         cluster.artist_tokens.extend(tokens);
         cluster
             .compact_artists
-            .extend((!compact.is_empty()).then(|| compact));
+            .extend((!compact.is_empty()).then_some(compact));
         cluster.indices.push(index);
     }
     clusters
@@ -7717,6 +7954,7 @@ impl lilt::Commands for Backend {
         if self.state.settings_section == SettingsSection::Account {
             let _ = self.refresh_online_session();
             if self.lua_enabled
+                && self.account_gateway_supports("qr")
                 && !self.state.online_logged_in
                 && !matches!(
                     self.state.qr_state.as_str(),
@@ -8471,9 +8709,7 @@ impl lilt::Commands for Backend {
                     .then_with(|| fa.artist_sort.cmp(&fb.artist_sort))
                     .then_with(|| fa.title_sort.cmp(&fb.title_sort))
             }),
-            SortKey::Added => {
-                tagged.sort_by(|(_, a), (_, b)| self.added_at(&b.id).cmp(&self.added_at(&a.id)))
-            }
+            SortKey::Added => tagged.sort_by_key(|(_, a)| std::cmp::Reverse(self.added_at(&a.id))),
             SortKey::FavoriteTime => tagged.sort_by(|(_, a), (_, b)| {
                 self.favorite_time(&b.id).cmp(&self.favorite_time(&a.id))
             }),
@@ -8768,6 +9004,7 @@ impl lilt::Commands for Backend {
             self.cancel_qr_login_state();
             self.clear_online_results();
             self.clear_online_account();
+            self.refresh_online_provider_name();
             self.state.plugin_consent_pending = false;
             self.state.lua_status = "Lua 插件已关闭；打开开关后列出本地插件。".into();
         }
@@ -9173,6 +9410,10 @@ impl lilt::Commands for Backend {
         Backend::online_login(self, cookie)
     }
 
+    fn select_online_gateway(&mut self, id: String) -> Result<(), CommandError> {
+        Backend::select_online_gateway(self, id)
+    }
+
     fn online_logout(&mut self) -> Result<(), CommandError> {
         Backend::online_logout(self)
     }
@@ -9293,23 +9534,23 @@ fn fill_scanned(
     let properties = tagged.properties();
     let duration_ms = properties.duration().as_millis() as u64;
     let mut meta_parts = vec![ext.to_ascii_uppercase()];
-    if let Some(rate) = properties.sample_rate() {
-        if rate > 0 {
-            meta_parts.push(format!("{:.1} kHz", rate as f64 / 1000.0));
-        }
+    if let Some(rate) = properties.sample_rate()
+        && rate > 0
+    {
+        meta_parts.push(format!("{:.1} kHz", rate as f64 / 1000.0));
     }
-    if let Some(depth) = properties.bit_depth() {
-        if depth > 0 {
-            meta_parts.push(format!("{depth} bit"));
-        }
+    if let Some(depth) = properties.bit_depth()
+        && depth > 0
+    {
+        meta_parts.push(format!("{depth} bit"));
     }
     scanned.meta = meta_parts.join(" · ");
     scanned.track.duration_ms = duration_ms;
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-        if let Some(title) = tag.title() {
-            if !title.trim().is_empty() {
-                scanned.track.title = title.into_owned();
-            }
+        if let Some(title) = tag.title()
+            && !title.trim().is_empty()
+        {
+            scanned.track.title = title.into_owned();
         }
         if let Some(artist) = tag.artist() {
             scanned.track.artist = artist.into_owned();
@@ -9329,10 +9570,10 @@ fn fill_scanned(
         // Artwork: cache the first embedded picture beside the user's library data.
         if let Some(picture) = tag.pictures().first() {
             let data = picture.data();
-            if !data.is_empty() {
-                if let Some(cover) = cache_cover(data) {
-                    scanned.cover = Some(cover);
-                }
+            if !data.is_empty()
+                && let Some(cover) = cache_cover(data)
+            {
+                scanned.cover = Some(cover);
             }
         }
 
@@ -9345,11 +9586,11 @@ fn fill_scanned(
             }
         }
     }
-    if scanned.lyrics.is_empty() {
-        if let Some(lines) = sidecar {
-            scanned.lyrics = lines;
-            scanned.lyric_source = "同名 LRC".into();
-        }
+    if scanned.lyrics.is_empty()
+        && let Some(lines) = sidecar
+    {
+        scanned.lyrics = lines;
+        scanned.lyric_source = "同名 LRC".into();
     }
 }
 
@@ -9519,7 +9760,7 @@ fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
         .unwrap_or("未知曲目")
         .to_string();
     let mut scanned = scanned_placeholder(&path_str, &fallback_title, ext);
-    let Ok(tagged) = Probe::open(path).and_then(|probe| probe.read().map_err(Into::into)) else {
+    let Ok(tagged) = Probe::open(path).and_then(|probe| probe.read()) else {
         return scanned;
     };
     let sidecar = read_sidecar_lrc(path);
@@ -9763,14 +10004,18 @@ fn read_sidecar_lrc(audio: &Path) -> Option<Vec<LyricEntry>> {
 fn decode_text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
@@ -9918,10 +10163,10 @@ fn apply_translation_lrc(lines: &mut [LyricEntry], translation: &str) {
         if let Some(best) = translated
             .iter()
             .min_by_key(|item| item.time_ms.abs_diff(line.time_ms))
+            && best.time_ms.abs_diff(line.time_ms) <= 1_000
+            && !best.text.trim().is_empty()
         {
-            if best.time_ms.abs_diff(line.time_ms) <= 1_000 && !best.text.trim().is_empty() {
-                line.translation = Some(best.text.clone());
-            }
+            line.translation = Some(best.text.clone());
         }
     }
 }
@@ -10135,20 +10380,21 @@ fn finalize_lyric_entries(mut entries: Vec<LyricEntry>) -> Vec<LyricEntry> {
     entries.sort_by_key(|entry| entry.time_ms);
     let mut merged: Vec<LyricEntry> = Vec::new();
     for entry in entries {
-        if let Some(last) = merged.last_mut() {
-            if last.time_ms == entry.time_ms && entry.time_ms > 0 {
-                if !entry.text.is_empty() && entry.text != last.text {
-                    if let Some(existing) = &mut last.translation {
-                        if !existing.contains(entry.text.as_str()) {
-                            existing.push_str(" / ");
-                            existing.push_str(&entry.text);
-                        }
-                    } else {
-                        last.translation = Some(entry.text);
+        if let Some(last) = merged.last_mut()
+            && last.time_ms == entry.time_ms
+            && entry.time_ms > 0
+        {
+            if !entry.text.is_empty() && entry.text != last.text {
+                if let Some(existing) = &mut last.translation {
+                    if !existing.contains(entry.text.as_str()) {
+                        existing.push_str(" / ");
+                        existing.push_str(&entry.text);
                     }
+                } else {
+                    last.translation = Some(entry.text);
                 }
-                continue;
             }
+            continue;
         }
         merged.push(entry);
     }
@@ -10345,7 +10591,7 @@ fn normalize_accent((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     if h < 0.0 {
         h += 360.0;
     }
-    let s = s.max(0.45).min(0.82);
+    let s = s.clamp(0.45, 0.82);
     let l = l.clamp(0.54, 0.70);
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
@@ -10418,12 +10664,16 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
     let rgb = match info.color_type {
         png::ColorType::Rgb => out.to_vec(),
         png::ColorType::Rgba => out
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect(),
         png::ColorType::Grayscale => out.iter().flat_map(|&v| [v, v, v]).collect(),
         png::ColorType::GrayscaleAlpha => out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[0], p[0]])
             .collect(),
         png::ColorType::Indexed => return None,
@@ -11596,10 +11846,10 @@ mod tests {
     }
 
     #[test]
-    fn qr_image_generator_builds_version5_png_and_login_requires_lua() {
+    fn qr_image_generator_builds_versioned_png_and_login_requires_lua() {
         let url = "https://music.163.com/login?codekey=abc123";
         let modules = qr_generate_matrix(url).unwrap();
-        assert_eq!(modules.len(), 37);
+        assert_eq!(modules.len(), 29);
         assert_eq!(
             qr_reed_solomon(&[0x10, 0x20, 0x30, 0x44, 0x55], 26),
             vec![
@@ -11610,12 +11860,37 @@ mod tests {
         assert!(modules[0][0] && modules[0][6] && modules[6][0]);
         assert!(!modules[1][1]);
         assert!(modules[3][3]);
-        assert!(qr_generate_matrix(&"a".repeat(107)).is_none());
+        let matrix_hash = |modules: &[Vec<bool>]| {
+            let mut hash = 0xcbf29ce484222325u64;
+            for row in modules {
+                for &bit in row {
+                    hash ^= u64::from(bit);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+            hash
+        };
+        assert_eq!(matrix_hash(&modules), 0x8ca839c7f0c78023);
+        assert_eq!(qr_generate_matrix(&"a".repeat(107)).unwrap().len(), 41);
+        assert!(qr_generate_matrix(&"a".repeat(272)).is_none());
+
+        // Bilibili scan URLs are ~139 bytes and need a larger version than 5.
+        let bili = format!(
+            "https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&callback=close&qrcode_key={}&from=main_web",
+            "a".repeat(32)
+        );
+        let bili_modules = qr_generate_matrix(&bili).unwrap();
+        assert_eq!(bili_modules.len(), 45);
+        assert_eq!(matrix_hash(&bili_modules), 0x68472078d7af33f5);
 
         let png = qr_png_bytes(url).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
-        assert_eq!(width, 360);
+        assert_eq!(width, 296);
+        let bili_png = qr_png_bytes(&bili).unwrap();
+        assert_eq!(&bili_png[..8], b"\x89PNG\r\n\x1a\n");
+        let bili_width = u32::from_be_bytes(bili_png[16..20].try_into().unwrap());
+        assert_eq!(bili_width, 424);
 
         assert_eq!(qr_check_code(&serde_json::json!(803)), Some(803));
         assert_eq!(
@@ -11629,6 +11904,120 @@ mod tests {
         assert!(error.message.contains("Lua"));
         assert_eq!(backend.state.qr_state, "error");
         assert!(!backend.state.qr_has_image);
+    }
+
+    #[test]
+    fn account_gateway_selection_persists_and_scopes_login_capabilities() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-gateways-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let write_gateway = |folder: &str, id: &str, provider: &str, name: &str, auth: &str| {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("manifest.json"),
+                format!(
+                    r#"{{"id":"{id}","name":"{name}","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"{provider}","entry":"entry.lua","capabilities":["search","favorites"],"auth":[{auth}],"permissions":{{"network":[],"storage":false}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("entry.lua"),
+                format!(
+                    r#"return {{
+  call = function(op)
+    if op == "describe" then
+      return {{ providers = {{ {{ id = "{provider}", name = "{name}", auth = {{ {auth} }}, capabilities = {{ "search", "favorites" }} }} }} }}
+    elseif op == "session" then
+      return nil
+    elseif op == "logout" then
+      return true
+    end
+    error("unsupported operation: " .. tostring(op))
+  end,
+}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_gateway("gateway-a", "test.gateway.a", "ga", "网关 A", "\"cookie\"");
+        write_gateway("gateway-b", "test.gateway.b", "gb", "网关 B", "\"qr\"");
+        write_gateway("gateway-c", "test.gateway.c", "gc", "网关 C", "\"sms\"");
+
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        for (folder, id) in [
+            ("gateway-a", "test.gateway.a"),
+            ("gateway-b", "test.gateway.b"),
+            ("gateway-c", "test.gateway.c"),
+        ] {
+            let source = PluginSource::load_dir(&root.join(folder)).unwrap();
+            let mut runtime = PluginRuntime::new(&source).unwrap();
+            let described = runtime.describe().unwrap();
+            if let Some(info) =
+                parse_provider_describe(&described, runtime.manifest().provider.as_deref())
+            {
+                backend.plugin_provider_info.insert(id.to_string(), info);
+            }
+            backend.plugin_runtimes.push(runtime);
+        }
+        backend.refresh_online_provider_name();
+        assert_eq!(backend.state.account_gateways.len(), 3);
+        assert!(backend.state.show_account_gateway_picker);
+        // Legacy fallback still prefers the cookie-capable gateway first.
+        assert_eq!(backend.account_gateway_index(), Some(0));
+        assert!(backend.state.online_cookie_supported);
+        assert!(!backend.state.online_qr_supported);
+        assert_eq!(
+            backend
+                .state
+                .account_gateways
+                .iter()
+                .find(|row| row.selected)
+                .map(|row| row.id.as_str()),
+            Some("test.gateway.a")
+        );
+
+        Backend::select_online_gateway(&mut backend, "test.gateway.b".into()).unwrap();
+        assert_eq!(
+            backend.persist.account_gateway.as_deref(),
+            Some("test.gateway.b")
+        );
+        assert_eq!(backend.account_gateway_index(), Some(1));
+        assert_eq!(backend.state.online_provider, "网关 B");
+        assert!(backend.state.online_qr_supported);
+        assert!(!backend.state.online_cookie_supported);
+        assert_eq!(
+            backend
+                .state
+                .account_gateways
+                .iter()
+                .find(|row| row.selected)
+                .map(|row| row.id.as_str()),
+            Some("test.gateway.b")
+        );
+        let error =
+            <Backend as lilt::Commands>::online_login(&mut backend, "cookie=x".into()).unwrap_err();
+        assert!(error.message.contains("Cookie"));
+
+        // Any future sign-in method (for example SMS) is a selectable gateway
+        // without adding platform-specific code to the host.
+        Backend::select_online_gateway(&mut backend, "test.gateway.c".into()).unwrap();
+        assert_eq!(backend.account_gateway_index(), Some(2));
+        assert_eq!(backend.state.online_provider, "网关 C");
+        assert!(!backend.state.online_qr_supported);
+        assert!(!backend.state.online_cookie_supported);
+        Backend::select_online_gateway(&mut backend, "test.gateway.b".into()).unwrap();
+        assert_eq!(backend.account_gateway_index(), Some(1));
+        assert_eq!(backend.state.online_provider, "网关 B");
+        assert!(Backend::select_online_gateway(&mut backend, "missing".into()).is_err());
+        backend.refresh_online_provider_name();
+        assert_eq!(backend.account_gateway_index(), Some(1));
+        assert_eq!(backend.state.online_provider, "网关 B");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

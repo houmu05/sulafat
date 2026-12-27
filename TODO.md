@@ -5,6 +5,25 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 清理 clippy 警告并接入 cargo-deny 检查
+
+- [~] **[FEAT-025] 接入 `cargo deny` 依赖审计配置**：新增 `lilt/deny.toml` 许可白名单（0BSD、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2-Clause、BSD-3-Clause、GPL-3.0-or-later、MIT、MPL-2.0、Unicode-3.0、Unlicense、Zlib）；`.tools/cargo` 安装 `cargo-deny 0.22.3`。验证：`cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok`（仅 duplicate 版本 warning，退出码 0）；**未接入 CI**。
+- [x] **[FIX-028] 修复 clippy `-D warnings` 45 处失败**：`lilt-audio` 修复 `unnecessary_unwrap` 与 `collapsible_if`（2 处）；`lilt-backend` 自动修复 39 处、手工修复 5 处（`too_many_arguments` allow、`repeat_n`、去多余括号、`sort_by_key`+`Reverse`、`clamp`）。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 通过，离线 `cargo test --locked --offline --workspace` **109 passed / 3 ignored**（无新增单测）。
+
+## 2026-12-27 账户登录平台选择与长链接二维码修复（预览待确认）
+
+- [~] **[FEAT-024] 多插件登录平台选择**：协议新增 `AccountGatewayRow`、`Snapshot.account_gateways`/`show_account_gateway_picker` 与命令 `select_online_gateway(id)`；后端 `Persist.account_gateway` 持久化并统一让登录/二维码/会话/退出/在线喜欢按所选平台生效，切换时清空旧平台二维码、账号与在线喜欢缓存并刷新会话；网关候选完全由已启用插件的 manifest `provider` 与 `describe.providers[]`（name/auth）动态生成，无平台 ID/名称硬编码，接受任意已声明登录方式（排除仅 `exportCookie`），未来新增 Lua 插件自动进入列表；UI 在多个可登录网关时于设置→账户用 `ForEach + Flow` 显示可换行的「登录平台」胶囊按钮（`account_gateway_on`/`account_gateway`，`Button.plat`/`plat_on`）；新增 backend 单测 `account_gateway_selection_persists_and_scopes_login_capabilities`（cookie/qr/sms 三模拟网关）；原生预览图 `vibe_images/sulafat-account-gateway-preview.png`（**界面改动待用户确认，未提交/未合并**）。验证：离线 `cargo test --locked --offline --workspace` **109 passed / 3 ignored**（backend 47）、`cargo fmt --all --check`、`bern check --target windows` **50 components / 3 windows**、`bern build --target windows --release` 通过；隔离实例（`C:\Users\houmu\sv8`，`sulafat.bilibili`+`sulafat.netease`，`Flow` 泛化前构建）原生实测默认选中哔哩哔哩，点击网易云音乐后 `online_provider` 切换、`account_gateway` 持久化、二维码刷新，再切回哔哩哔哩成功。**未验证**：`Flow` 泛化后的多平台换行原生复测（本机安装版实例占用单实例锁），真实账号登录后的跨平台会话/退出/喜欢同步，Android 设备。
+- [~] **[FIX-027] 长链接二维码生成失败（哔哩哔哩扫码报“登录链接过长”）**：`qr_generate_matrix` 扩展为 Version 1–10 Level L 自动选版，支持多块 RS 交织、V7+ Version Info 与对齐图形；139 字节 Bilibili URL 生成 V7（45×45/424px PNG），NetEase URL 生成 V3（29×29/296px PNG）。验证：QR 单测通过并与 Python `qrcode`（EC L/mask 0/8-bit byte）V3/V7 矩阵哈希比对一致；隔离实例账户页生成并显示 Bilibili 二维码（`qr_state=waiting`）；**未用手机实际扫码确认登录**。
+
+## 2026-12-27 移动端 compact 界面适配（预览待确认）
+
+- [~] **[FEAT-023] 移动端 compact 界面改版**：仅改 `lilt/lilt-ui/src/lib.rs` 的 compact 分支：悬浮圆角 Tab Dock（选中 accent 胶囊含图标+文字、未选中仅图标）、圆角迷你播放条卡片、搜索页全宽输入+独立搜索/清除行+分类胶囊+居中空态、音乐库分类 Flow 胶囊（`lib_tab_*`/`_on`）、歌单新建/重命名输入与按钮纵向堆叠、正在播放页顶栏折叠/歌曲信息/歌词↔封面切换（`LiltDraft.now_lyrics_view`、`now_show_lyrics`/`now_show_cover`）+ 底部常驻迷你曲目/进度/`now_controls_compact` 控制区，并拆出 `now_actions_compact`；参考移动端设计图但不照搬不存在模块，未改桌面路径与协议。预览图 `vibe_images/sulafat-android-mobile-refresh-preview.png`（源 `sulafat-android-mobile-refresh-mockup.html`，HTML 静态渲染，非 Android 真机截图），**界面改动待用户确认，未提交/未合并**。验证：`cargo fmt -p lilt-ui --check`、`cargo check --locked --offline -p lilt-ui`、双端 `bern check` **50 components / 3 windows**、离线测试当前工作树 **109 passed / 3 ignored**（含同工作区并发未提交的 backend 47 网关改动；本 UI 轮未新增单测）。**未验证**：Android 真机/模拟器、Windows 原生 compact 交互与实拍。
+- [~] **[FIX-026] 移动端窄屏拥挤与控件错位**：搜索页输入/按钮同排挤压与长状态文案导致顶部拥挤（改为全宽输入+操作行+分类胶囊+单一空态卡片）；歌单新建/重命名输入与按钮同排截断（compact 纵向堆叠+全宽主按钮）；音乐库顶部分类 Picker 改触控胶囊；正在播放 compact 控制区夹在内容中部/固定 320 歌词框（改为顶栏切换封面/歌词 + 底部常驻迷你曲目、进度与播放控制）。验证同 FEAT-023；**未做 Android 真机/模拟器与 Windows 原生窗口回归**。
+
+## 2026-12-27 新增哔哩哔哩 Lua 插件（sulafat.bilibili）
+
+- [~] **[FEAT-022] 哔哩哔哩 Lua 网关（`sulafat.bilibili` v0.1.0）**：在独立插件仓库 `../sulafat-plugins/plugins/sulafat.bilibili/` 实现 `manifest.json` + `entry.lua` + `bili/*`（WBI 签名搜索、DASH 音频取流与档位映射、站内字幕/LRCLIB 歌词 LRC 输出、QR/Cookie 登录、收藏夹读写、UP 主/热门/排行/评论/电台等）；9 项网络白名单含 `*.bilivideo.{com,cn}:8082` 媒体端口；匿名 `Set-Cookie` 不污染登录 Cookie；新增可选联网测试 `lilt/crates/lilt-lua/tests/live_bilibili.rs`；更新插件仓库 `README.md`/`AGENTS.md` 并复制到 `%LOCALAPPDATA%\Lilt\plugins\sulafat.bilibili`。验证：live 测试 `LILT_BILIBILI_PLUGIN=... cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture` **1 passed**（describe、qrKey/qrUrl、无效 Cookie 40/401、search 5/3 首、stream standard/exhigh、`download_media` 下载 1,305,890 字节 m4a、`lyrics` 命中 2045 字节 LRC；合集视频匿名无字幕返回 code 70）；离线 `cargo test --locked --offline --workspace` **108 passed / 3 ignored**、`cargo fmt --all --check` 通过。**未验证**：真实账号扫码/Cookie 登录、登录态站内字幕、收藏/歌单写入联调、原生应用内重新加载/网络授权/播放与歌词界面。
+
 ## 2026-12-27 移动端 compact 静态预览图
 
 - [~] **移动端 compact 布局静态预览**：新增 `vibe_images/sulafat-android-compact-preview.png`（源 `sulafat-android-compact-mockup.html`），展示音乐库顶部分类 Picker、迷你播放条、底部五 Tab 与正在播放 compact 页（含透明返回按钮/音质胶囊）；**HTML 静态渲染，非 Android 真机/模拟器截图**。

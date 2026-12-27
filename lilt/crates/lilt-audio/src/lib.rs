@@ -330,14 +330,7 @@ impl Playback {
                 Pump::Waiting
             });
         }
-        if self.resampler.is_none() {
-            let frames = available.min(CHUNK_FRAMES);
-            for sample in self.pending.drain(..frames * 2) {
-                producer
-                    .push(sample)
-                    .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
-            }
-        } else {
+        if let Some(resampler) = self.resampler.as_mut() {
             let mut left = vec![0.0f32; CHUNK_FRAMES];
             let mut right = vec![0.0f32; CHUNK_FRAMES];
             let take = available.min(CHUNK_FRAMES);
@@ -348,10 +341,7 @@ impl Playback {
             self.pending.drain(..take * 2);
             // Zero-pad the final partial chunk. The tail is silence, not audio data.
             let input = [left, right];
-            let output = self
-                .resampler
-                .as_mut()
-                .expect("resampler")
+            let output = resampler
                 .process(&input, None)
                 .map_err(|e| AudioError::Decode(e.to_string()))?;
             let out_frames = output[0].len().min(output[1].len());
@@ -361,6 +351,13 @@ impl Playback {
                     .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
                 producer
                     .push(output[1][i])
+                    .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
+            }
+        } else {
+            let frames = available.min(CHUNK_FRAMES);
+            for sample in self.pending.drain(..frames * 2) {
+                producer
+                    .push(sample)
                     .map_err(|_| AudioError::Decode("ring refused a sample".into()))?;
             }
         }
@@ -657,12 +654,13 @@ where
                     }
                     let mut left = 0.0;
                     let mut right = 0.0;
-                    if gain > 0.0001 && consumer.slots() >= 2 {
-                        if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
-                            left = l;
-                            right = r;
-                            shared.rendered_frames.fetch_add(1, Ordering::Relaxed);
-                        }
+                    if gain > 0.0001
+                        && consumer.slots() >= 2
+                        && let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop())
+                    {
+                        left = l;
+                        right = r;
+                        shared.rendered_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     for (index, sample) in frame.iter_mut().enumerate() {
                         let value = match index {

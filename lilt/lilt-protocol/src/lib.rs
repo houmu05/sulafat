@@ -316,6 +316,21 @@ pub mod lilt {
         pub installed: bool,
     }
 
+    /// One enabled online plugin that supports account sign-in.
+    #[value]
+    pub struct AccountGatewayRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub provider: String,
+        pub qr_supported: bool,
+        pub cookie_supported: bool,
+        /// True for the gateway currently used for sign-in and account sync.
+        pub selected: bool,
+    }
+
     /// A complete, immutable view of backend state at one revision.
     ///
     /// The native GUI renders this snapshot. Commands go to the backend, and
@@ -346,6 +361,11 @@ pub mod lilt {
         pub plugin_store: Vec<StorePluginRow>,
         #[keyed(id)]
         pub online_tracks: Vec<OnlineTrackRow>,
+        /// Enabled online gateways that can be chosen for account sign-in.
+        #[keyed(id)]
+        pub account_gateways: Vec<AccountGatewayRow>,
+        /// True when more than one login-capable gateway is enabled.
+        pub show_account_gateway_picker: bool,
         #[content]
         pub status: String,
         #[content]
@@ -742,6 +762,9 @@ pub mod lilt {
         /// The value is forwarded to the plugin's own storage and never enters
         /// a snapshot or event.
         fn online_login(&mut self, cookie: String) -> Result<(), CommandError>;
+        /// Choose which enabled login-capable online plugin is used for
+        /// sign-in, session checks and account-bound sync.
+        fn select_online_gateway(&mut self, id: String) -> Result<(), CommandError>;
         /// Log out of the NetEase gateway and clear the visible account mark.
         fn online_logout(&mut self) -> Result<(), CommandError>;
         /// Generate a new login QR code and start polling it in the background.
