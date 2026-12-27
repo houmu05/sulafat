@@ -1,6 +1,6 @@
 # 网易云音乐 Lua 网关（`sulafat.netease`）
 
-日期：2026-12-25 · 插件版本：`0.2.0`
+日期：2026-12-27 · 插件版本：`0.2.1`
 
 ## 1. 仓库与授权边界
 
@@ -22,7 +22,7 @@ Sulafat 不再内嵌或自动安装任何网易云插件。安装步骤：
 sulafat-plugins/
 ├─ README.md / AGENTS.md / LICENSE
 └─ plugins/sulafat.netease/
-   ├─ manifest.json        v0.2.0；4 个网络白名单主机；capabilities/auth/qualities
+   ├─ manifest.json        v0.2.1；4 个网络白名单主机；capabilities/auth/qualities
    ├─ entry.lua            Lazer Lua API v1 操作表 + 错误映射 + describe
    └─ ncm/
       ├─ config.lua        主机、加密常量、UA、客户端档案、音质阶梯与 caps
@@ -62,7 +62,7 @@ sulafat-plugins/
 ```
 
 - 别名归一化：`low/128` → `standard`；`medium/192` → `higher`；`high/320` → `exhigh`；`flac/lossless/999` → `lossless`；`hires/hi-res/sky` → `hires`；缺省用 `exhigh`。
-- 会员判定（`model.membership(profile)`）：`vipRights.redplus` 中 `rights == true` 且 `vipCode == 300` → `svip`；`vipRights.associator.rights == true`、`vipType == 11` 或有效 `musicPackage` → `vip`；否则 `free`。`/api/w/nuser/account/get` 结果缓存 5 分钟，失败时可回退旧缓存。
+- 会员判定（`model.membership(profile)` + `model.membership_info(vip.data)`）：`/api/w/nuser/account/get` 的 `profile` 不带 `vipRights`，先按 `vipType == 11/110`（黑胶 VIP）→ `vip`、或 `vipRights.redplus(vipCode=300)` → `svip` 兜底；随后 `account.fetch_user` 调用参考 `ncm-api-rs` 的 `vip_info_v2`（`/api/music-vip-membership/client/vip/info`），按 `expireTime > now` 的有效权益判定：`redplus`（`vipCode=300`）有效 → `svip`，`associator`/`musicPackage` 有效 → `vip`，全部过期 → `free`；请求失败时回退 `vipType` 判定。结果缓存 5 分钟，失败时可回退旧缓存。
 - `stream(id, quality)`：把请求音质封顶到 `caps[membership]`，然后在阶梯上从目标向下逐级调用 `/api/song/enhance/player/url/v1`（`{ids:"[id]", level, encodeType:"flac"}`）；跳过无播放地址的结果；`freeTrialInfo` 试用片段直接按不可用处理（错误码 70）；HTTP 链接升级为 HTTPS；成功返回 `url/suffix/transcoded/headers({Referer})/contentType/bitRate/size/quality/membership`。
 - 应用侧：`Snapshot.online_quality` / `set_online_quality` / `Persist.online_quality` 默认 `Exhigh`；设置→音频 `online_quality_picker` 可选五档；`play_online_track` 传入所选音质，缓存音频到 `<data>/streams/netease/<id>.<suffix>`（上限 48 MiB），并用实际返回的 `quality` 显示“标准 128 kbps / 较高 192 kbps / 极高 320 kbps / 无损 FLAC / Hi-Res”文案。
 
@@ -88,7 +88,7 @@ sulafat-plugins/
 
 未验证 / 未接入：
 
-- **VIP/SVIP 真实音质提升未实测**：无真实会员账号；会员判定规则与 caps 仅离线单测，未实测 VIP→无损、SVIP→Hi-Res。
+- **VIP/SVIP 界面内真实音质提升未完整复测**：2026-12-27 已用本机真实 VIP 账号（`vipType=110`）修正判定并联网探针验证 `stream(lossless)` 返回 FLAC（`bitRate=1774392`），但未在应用播放页/下载按钮上重新点击并复查文件属性。
 - 专辑、艺术家、歌单读写、收藏同步、推荐/首页、排行榜、电台、评论/点赞、一起听、播放上报等操作**未做真实联网联调**；`loginPassword`/`loginCaptcha`/`sendCaptcha` 未实测。
 - 音质 Picker 只通过编译校验（`bern check` 两目标、`cargo check -p lilt-ui`），未做 Windows 原生点击/截图验收；默认 `exhigh` 在未登录时会被网关降到 `higher`。
 - 未重建发行包；插件仓库已推送至 <https://github.com/houmu05/sulafat-plugins>。

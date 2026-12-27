@@ -5,6 +5,15 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 发布 v0.4.1-alpha.3
+
+- [~] **发布 v0.4.1-alpha.3**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.3`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.3 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.2.md`。验证：离线 `cargo test --locked --offline --workspace` **100 passed / 2 ignored**、`bern check --target windows` **42 components / 1 window**、`bern build --target windows --release` 通过；本地打包脚本的隔离冒烟被本机已运行安装版实例的全局互斥锁 `Local\Bern.dev.lilt.player` 阻塞，**本地 alpha.3 ZIP 未产出**；已推送 tag `v0.4.1-alpha.3`，CI 结果待补。
+- [x] **冒烟前置条件记录**：`AGENTS.md` §6.1 注明打包冒烟前须关闭已运行的 Sulafat 实例，否则副本启动即退出或冒烟连到真实实例。
+
+## 2026-12-27 黑胶 VIP 会员判定修复
+
+- [~] **[FIX-018] 黑胶 VIP（`vipType=110`）误判为免费账号导致无损下载变 192 kbps MP3**：`sulafat.netease/ncm/model.lua` 的 `M.membership` 增加 `vipType == 110 → vip`；参考 `SPlayer-Dev/ncm-api-rs` 增加 `vip_info_v2`（`/api/music-vip-membership/client/vip/info`）按到期时间区分有效 `redplus→SVIP` 与 `associator/musicPackage→VIP`，失败回退 `vipType`；同步到本机已安装插件，插件 `manifest.json` 版本升至 `0.2.1` 并更新插件仓库 `AGENTS.md` 与 `docs/PLUGINS-NETEASE.md`。验证：真实黑胶 VIP 账号联网探针 `session.membership=vip`，`stream(lossless)` 返回 `quality=lossless / suffix=flac / bitRate=1774392`；**未在应用内重新点击下载复查文件属性（需重载插件/重启应用）**。
+
 ## 2026-12-27 在线歌词富文本 JSON 行解析修复
 
 - [~] **[FIX-017] 网易云新版富文本歌词 JSON 行解析**：`parse_online_lyrics` 预处理 `{"c":[{"tx":...}]}` 行，拼接 `tx` 文本（丢弃 `li`/`or`），无时间戳时进入纯文本回退并保留后续普通歌词；带 `t` 毫秒时间戳时还原为 LRC 时间轴行；覆盖所有插件来源，无需修改 `sulafat.netease`/`lazer.netease`。验证：`cargo fmt -p lilt-backend --check`（工作区未跟踪探针文件已排除）、离线 `cargo test --workspace` **100 passed / 2 ignored**（backend 39 passed）；**未联网重拉曲目做原生界面验证**。
