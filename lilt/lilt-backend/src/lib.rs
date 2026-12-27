@@ -64,6 +64,7 @@ struct LyricEntry {
     words: Vec<LyricWord>,
 }
 
+#[derive(Clone)]
 struct IndexedTrack {
     track: Track,
     fields: SearchFields,
@@ -528,6 +529,7 @@ struct ProviderDescribe {
 pub struct Backend {
     state: Snapshot,
     library: Vec<IndexedTrack>,
+    opened_tracks: Vec<IndexedTrack>,
     filtered: Vec<usize>,
     by_id: HashMap<String, usize>,
     queue: Queue,
@@ -1662,9 +1664,9 @@ fn default_music_folder() -> String {
     }
     #[cfg(target_os = "android")]
     {
-        // The shared Music folder every Android phone mounts; the scan guard
-        // in begin_scan explains the all-files grant when it is missing.
-        return "/storage/emulated/0/Music".into();
+        // Android picks the library through the system document tree picker
+        // (SAF); there is no implicit folder without an explicit grant.
+        return String::new();
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -1685,6 +1687,7 @@ impl Default for Backend {
         let (lyric_tx, lyric_rx) = mpsc::channel();
         let (online_task_tx, online_task_rx) = mpsc::channel();
         let (_thumb_tx, thumb_rx) = mpsc::channel();
+        let default_folder = default_music_folder();
         Self {
             state: Snapshot {
                 tracks: Vec::new(),
@@ -1700,7 +1703,8 @@ impl Default for Backend {
                 plugin_store: Vec::new(),
                 status: "尚未扫描音乐文件夹".into(),
                 feedback: String::new(),
-                folder: default_music_folder(),
+                folder_label: folder_label(&default_folder),
+                folder: default_folder,
                 query: String::new(),
                 scanning: false,
                 page: Page::Home,
@@ -1813,12 +1817,12 @@ impl Default for Backend {
                 data_dir: String::new(),
                 platform_label: platform_label(),
                 storage_android: cfg!(target_os = "android"),
-                storage_allowed: true,
                 update_note: String::new(),
                 log_export_note: String::new(),
                 backend_revision: 0,
             },
             library: Vec::new(),
+            opened_tracks: Vec::new(),
             filtered: Vec::new(),
             by_id: HashMap::new(),
             queue: Queue::default(),
@@ -1964,6 +1968,64 @@ impl Backend {
         self.revision
     }
 
+    /// Play local files handed to the app by the system (Windows "Open with"
+    /// or `[[app.opens]]`). Files outside the scanned library folder stay in
+    /// the library for the session and are restored after a rescan.
+    pub fn open_files(&mut self, paths: Vec<String>) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let mut tracks = Vec::new();
+        for raw in paths {
+            let path = PathBuf::from(raw.trim());
+            let Some(ext) = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if !AUDIO_EXTENSIONS.contains(&ext.as_str()) || !path.is_file() {
+                continue;
+            }
+            let indexed = index_scanned(scan_one(&path, &ext));
+            let existing = self
+                .library
+                .iter()
+                .position(|item| same_track_path(&item.track.id, &indexed.track.id));
+            let track = if let Some(index) = existing {
+                self.library[index].track.clone()
+            } else {
+                let track = indexed.track.clone();
+                let id = track.id.clone();
+                self.by_id.insert(id.clone(), self.library.len());
+                self.library.push(indexed.clone());
+                if !self.persist.added_at.contains_key(&id) {
+                    self.persist
+                        .added_at
+                        .insert(id, now_secs().saturating_mul(1000));
+                }
+                self.opened_tracks.push(indexed);
+                track
+            };
+            if tracks.iter().any(|queued: &Track| queued.id == track.id) {
+                continue;
+            }
+            tracks.push(track);
+        }
+        if tracks.is_empty() {
+            let message = "无法打开：不是受支持的本地音频文件。".to_string();
+            self.state.feedback = message.clone();
+            return Err(CommandError::new("unsupported_file", message));
+        }
+        self.queue.replace(tracks, 0);
+        self.navigate(Page::NowPlaying);
+        self.rebuild_view();
+        let result = self.load_current();
+        if let Err(error) = &result {
+            self.state.feedback = error.message.clone();
+        }
+        result
+    }
+
     /// Commands and `wake` run with a host waker installed. Start the worker
     /// threads lazily here: `Default` has no waker and anything started there
     /// could finish without ever waking the engine.
@@ -1980,14 +2042,22 @@ impl Backend {
         self.persist = load_persist();
         self.favorites = self.persist.favorites.iter().cloned().collect();
         if let Some(folder) = self.persist.library_folder.clone() {
-            if !folder.trim().is_empty() {
+            let legacy_android_path = cfg!(target_os = "android")
+                && !is_saf_url(&folder)
+                && folder.starts_with("/storage/");
+            if legacy_android_path {
+                // Earlier builds saved a hard-coded shared path that needed
+                // all-files access; Android now requires a SAF folder grant.
+                self.persist.library_folder = None;
+                self.state.folder.clear();
+            } else if !folder.trim().is_empty() {
                 self.state.folder = folder;
             }
         }
         self.state.data_dir = data_dir().display().to_string();
         self.state.platform_label = platform_label();
         self.state.storage_android = cfg!(target_os = "android");
-        self.state.storage_allowed = bern::platform::all_files_allowed();
+        self.state.folder_label = folder_label(&self.state.folder);
         self.state.plugin_dir = plugins_dir().display().to_string();
         if let Some(percent) = self.persist.volume {
             let percent = percent.clamp(0, 100);
@@ -2021,7 +2091,10 @@ impl Backend {
             self.state.lua_status = "Lua 插件已关闭；打开开关后列出本地插件。".into();
         }
         if std::env::var("LILT_NO_AUTOSCAN").ok().as_deref() != Some("1") {
-            if let Err(error) = self.begin_scan(String::new()) {
+            if self.state.folder.trim().is_empty() {
+                self.state.feedback =
+                    "还没有选择媒体库文件夹：请到 设置 → 存储 点「选择媒体库文件夹」。".into();
+            } else if let Err(error) = self.begin_scan(String::new()) {
                 self.state.feedback = error.message.clone();
             }
         }
@@ -2045,32 +2118,53 @@ impl Backend {
         } else {
             folder.trim().to_string()
         };
-        // Android only reads shared storage by path once the user granted
-        // "all files access"; elsewhere the check is compile-time true.
-        if folder.starts_with("/storage/") && !bern::platform::all_files_allowed() {
+        if folder.trim().is_empty() {
             return Err(CommandError::new(
-                "storage_denied",
-                "还没有共享存储权限：到 设置 → 存储 点“前往授权”并允许所有文件访问后重试。",
+                "library_folder_missing",
+                "还没有选择媒体库文件夹：请到 设置 → 存储 点「选择媒体库文件夹」。",
             ));
         }
-        let path = PathBuf::from(&folder);
-        if !path.is_dir() {
+        let saf = is_saf_url(&folder);
+        #[cfg(target_os = "android")]
+        if !saf && folder.starts_with("/storage/") {
             return Err(CommandError::new(
-                "folder_missing",
-                format!("文件夹不存在：{folder}"),
+                "saf_required",
+                "Android 请通过系统文件夹选择器选择媒体库文件夹（无需所有文件访问权限）。",
             ));
         }
+        let path = if saf {
+            None
+        } else {
+            let path = PathBuf::from(&folder);
+            if !path.is_dir() {
+                return Err(CommandError::new(
+                    "folder_missing",
+                    format!("文件夹不存在：{folder}"),
+                ));
+            }
+            Some(path)
+        };
+        let label = folder_label(&folder);
         self.persist.library_folder = Some(folder.clone());
         self.save_persist();
         self.state.scanning = true;
         self.state.folder = folder.clone();
-        self.state.feedback = format!("正在扫描 {folder} …");
+        self.state.folder_label = label.clone();
+        self.state.feedback = if saf {
+            format!("正在扫描媒体库文件夹 {label} …")
+        } else {
+            format!("正在扫描 {folder} …")
+        };
         let tx = self.scan_tx.clone();
         let wake = self.wake.clone();
+        let scan_url = folder.clone();
         thread::Builder::new()
             .name("lilt-scan".into())
             .spawn(move || {
-                let result = scan_folder(&path);
+                let result = match path {
+                    Some(path) => scan_folder(&path),
+                    None => scan_saf_folder(&scan_url),
+                };
                 let _ = tx.send(result);
                 if let Some(wake) = wake {
                     wake();
@@ -2082,24 +2176,16 @@ impl Backend {
 
     fn apply_scan(&mut self, scanned: Vec<ScannedTrack>) {
         let count = scanned.len();
-        self.library = scanned
-            .into_iter()
-            .map(|item| {
-                let fields =
-                    search_fields(&item.track.title, &item.track.artist, &item.track.album);
-                IndexedTrack {
-                    track: item.track,
-                    fields,
-                    cover: item.cover,
-                    lyrics: item.lyrics,
-                    lyric_source: item.lyric_source,
-                    meta: item.meta,
-                    track_no: item.track_no,
-                    year: item.year,
-                    album_artist: item.album_artist,
-                }
-            })
-            .collect();
+        self.library = scanned.into_iter().map(index_scanned).collect();
+        for extra in &self.opened_tracks {
+            if !self
+                .library
+                .iter()
+                .any(|item| same_track_path(&item.track.id, &extra.track.id))
+            {
+                self.library.push(extra.clone());
+            }
+        }
         self.by_id = self
             .library
             .iter()
@@ -3336,10 +3422,15 @@ impl Backend {
                     .unwrap_or_else(|| "没有音频输出".into()),
             ));
         };
+        let audio_path = if is_saf_url(path) {
+            materialize_document(path)?
+        } else {
+            PathBuf::from(path)
+        };
         self.base_position_ms = 0;
         self.current_duration_ms = track.duration_ms;
         audio
-            .load(path, 0)
+            .load(&audio_path, 0)
             .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
         audio.set_volume(self.volume).ok();
         audio
@@ -4611,15 +4702,11 @@ impl Backend {
         } else {
             self.state.folder.clone()
         };
-        if self.state.storage_android
-            && folder.starts_with("/storage/")
-            && !self.state.storage_allowed
-        {
+        if folder.trim().is_empty() || is_saf_url(&folder) {
             let message =
-                "还没有共享存储权限：到 设置 → 存储 点“前往授权”并允许所有文件访问后重试。"
-                    .to_string();
+                "当前媒体库使用系统文件夹授权（SAF），暂不支持直接下载到媒体库目录。".to_string();
             self.state.download_note = message.clone();
-            return Err(CommandError::new("storage_denied", message));
+            return Err(CommandError::new("download_unsupported", message));
         }
         let dir = PathBuf::from(&folder).join("Sulafat Downloads");
         let quality_key = online_quality_key(&self.state.online_quality).to_string();
@@ -5339,8 +5426,8 @@ impl Backend {
             self.state.plugin_consent_pending
         ));
         out.push_str(&format!(
-            "storage_android: {} · storage_allowed: {} · online_logged_in: {}\n",
-            self.state.storage_android, self.state.storage_allowed, self.state.online_logged_in
+            "storage_android: {} · online_logged_in: {}\n",
+            self.state.storage_android, self.state.online_logged_in
         ));
         if let Some(error) = &self.audio_error {
             out.push_str(&format!("audio_error: {}\n", clean(error)));
@@ -6400,6 +6487,28 @@ fn qr_set(
     reserved[y][x] = true;
 }
 
+fn qr_reed_solomon(data: &[u8], ecc_len: usize) -> Vec<u8> {
+    let mut generator = vec![1u8];
+    for i in 0..ecc_len {
+        let root = qr_gf_pow2(i as u8);
+        let mut next = vec![0u8; generator.len() + 1];
+        for (j, &coefficient) in generator.iter().enumerate() {
+            next[j] ^= qr_gf_mul(coefficient, root);
+            next[j + 1] ^= coefficient;
+        }
+        generator = next;
+    }
+    let mut ecc = vec![0u8; ecc_len];
+    for &byte in data {
+        let factor = byte ^ ecc[0];
+        for i in 0..ecc_len - 1 {
+            ecc[i] = ecc[i + 1] ^ qr_gf_mul(generator[ecc_len - 1 - i], factor);
+        }
+        ecc[ecc_len - 1] = qr_gf_mul(generator[0], factor);
+    }
+    ecc
+}
+
 fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
     const SIZE: usize = 37;
     const DATA_CODEWORDS: usize = 108;
@@ -6443,24 +6552,7 @@ fn qr_generate_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
         data.push(if pad { 0xEC } else { 0x11 });
         pad = !pad;
     }
-    let mut generator = vec![1u8];
-    for i in 0..ECC_CODEWORDS {
-        let root = qr_gf_pow2(i as u8);
-        let mut next = vec![0u8; generator.len() + 1];
-        for (j, &coefficient) in generator.iter().enumerate() {
-            next[j] ^= qr_gf_mul(coefficient, root);
-            next[j + 1] ^= coefficient;
-        }
-        generator = next;
-    }
-    let mut ecc = vec![0u8; ECC_CODEWORDS];
-    for &byte in &data {
-        let factor = byte ^ ecc[0];
-        for i in 0..ECC_CODEWORDS - 1 {
-            ecc[i] = ecc[i + 1] ^ qr_gf_mul(generator[i + 1], factor);
-        }
-        ecc[ECC_CODEWORDS - 1] = qr_gf_mul(generator[ECC_CODEWORDS], factor);
-    }
+    let ecc = qr_reed_solomon(&data, ECC_CODEWORDS);
     let mut codewords = data;
     codewords.extend_from_slice(&ecc);
 
@@ -7143,20 +7235,6 @@ impl lilt::Engine for Backend {
 
     fn wake(&mut self) {
         self.ensure_initialized();
-        if self.state.storage_android {
-            let allowed = bern::platform::all_files_allowed();
-            if allowed != self.state.storage_allowed {
-                self.state.storage_allowed = allowed;
-                if allowed {
-                    self.state.feedback = "已获得所有文件访问权限，可以扫描音乐文件夹了。".into();
-                    if self.library.is_empty() && !self.state.scanning {
-                        if let Err(error) = self.begin_scan(String::new()) {
-                            self.state.feedback = error.message.clone();
-                        }
-                    }
-                }
-            }
-        }
         while let Ok(result) = self.scan_rx.try_recv() {
             self.state.scanning = false;
             match result {
@@ -7388,28 +7466,15 @@ impl lilt::Commands for Backend {
         self.begin_scan(folder)
     }
 
+    fn scan_document(&mut self, folder: MediaSource) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.begin_scan(folder.url)
+    }
+
     fn rescan(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
         let folder = self.state.folder.clone();
         self.begin_scan(folder)
-    }
-
-    fn grant_storage(&mut self) -> Result<(), CommandError> {
-        self.ensure_initialized();
-        if !self.state.storage_android {
-            self.state.feedback = "当前平台直接读取本地文件，无需额外授权。".into();
-            self.state.storage_allowed = true;
-            return Ok(());
-        }
-        bern::platform::ask_all_files()
-            .map_err(|error| CommandError::new("grant_failed", error.to_string()))?;
-        self.state.storage_allowed = bern::platform::all_files_allowed();
-        self.state.feedback = if self.state.storage_allowed {
-            "已获得所有文件访问权限。".into()
-        } else {
-            "请在系统页面开启「所有文件访问」，返回应用后会自动刷新。".into()
-        };
-        Ok(())
     }
 
     fn check_update(&mut self, current: String) -> Result<(), CommandError> {
@@ -8738,6 +8803,173 @@ impl lilt::Commands for Backend {
 // Scanning: tags, artwork cache and local lyrics
 // ---------------------------------------------------------------------------
 
+fn index_scanned(item: ScannedTrack) -> IndexedTrack {
+    let fields = search_fields(&item.track.title, &item.track.artist, &item.track.album);
+    IndexedTrack {
+        track: item.track,
+        fields,
+        cover: item.cover,
+        lyrics: item.lyrics,
+        lyric_source: item.lyric_source,
+        meta: item.meta,
+        track_no: item.track_no,
+        year: item.year,
+        album_artist: item.album_artist,
+    }
+}
+
+fn same_track_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    cfg!(windows) && a.eq_ignore_ascii_case(b)
+}
+
+fn is_saf_url(value: &str) -> bool {
+    value.trim_start().starts_with("content://")
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Short display text for `folder`: SAF tree/document URIs show their decoded
+/// document path rather than the raw percent-encoded grant.
+fn folder_label(folder: &str) -> String {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("content://") {
+        let last = rest.rsplit('/').next().unwrap_or(rest);
+        let decoded = percent_decode_text(last);
+        return decoded
+            .split_once(':')
+            .map(|(_, path)| path.to_string())
+            .unwrap_or(decoded);
+    }
+    trimmed.to_string()
+}
+
+fn scanned_placeholder(id: &str, fallback_title: &str, ext: &str) -> ScannedTrack {
+    ScannedTrack {
+        track: Track {
+            id: id.to_string(),
+            title: fallback_title.to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            origin: TrackOrigin::Local {
+                path: id.to_string(),
+            },
+        },
+        cover: None,
+        lyrics: Vec::new(),
+        lyric_source: String::new(),
+        meta: ext.to_ascii_uppercase(),
+        track_no: 0,
+        year: None,
+        album_artist: String::new(),
+    }
+}
+
+fn fill_scanned(
+    scanned: &mut ScannedTrack,
+    tagged: lofty::file::TaggedFile,
+    ext: &str,
+    sidecar: Option<Vec<LyricEntry>>,
+) {
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::Accessor;
+
+    let properties = tagged.properties();
+    let duration_ms = properties.duration().as_millis() as u64;
+    let mut meta_parts = vec![ext.to_ascii_uppercase()];
+    if let Some(rate) = properties.sample_rate() {
+        if rate > 0 {
+            meta_parts.push(format!("{:.1} kHz", rate as f64 / 1000.0));
+        }
+    }
+    if let Some(depth) = properties.bit_depth() {
+        if depth > 0 {
+            meta_parts.push(format!("{depth} bit"));
+        }
+    }
+    scanned.meta = meta_parts.join(" · ");
+    scanned.track.duration_ms = duration_ms;
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        if let Some(title) = tag.title() {
+            if !title.trim().is_empty() {
+                scanned.track.title = title.into_owned();
+            }
+        }
+        if let Some(artist) = tag.artist() {
+            scanned.track.artist = artist.into_owned();
+        }
+        if let Some(album) = tag.album() {
+            scanned.track.album = album.into_owned();
+        }
+        if let Some(album_artist) = tag.get_string(&lofty::tag::ItemKey::AlbumArtist) {
+            let album_artist = album_artist.trim();
+            if !album_artist.is_empty() {
+                scanned.album_artist = album_artist.to_string();
+            }
+        }
+        scanned.track_no = tag.track().unwrap_or(0);
+        scanned.year = tag.year();
+
+        // Artwork: cache the first embedded picture beside the user's library data.
+        if let Some(picture) = tag.pictures().first() {
+            let data = picture.data();
+            if !data.is_empty() {
+                if let Some(cover) = cache_cover(data) {
+                    scanned.cover = Some(cover);
+                }
+            }
+        }
+
+        // Lyrics: embedded first, then a same-name .lrc beside the audio file.
+        if let Some(embedded) = tag.get_string(&lofty::tag::ItemKey::Lyrics) {
+            let lines = parse_lrc(embedded);
+            if !lines.is_empty() {
+                scanned.lyrics = lines;
+                scanned.lyric_source = "内嵌歌词".into();
+            }
+        }
+    }
+    if scanned.lyrics.is_empty() {
+        if let Some(lines) = sidecar {
+            scanned.lyrics = lines;
+            scanned.lyric_source = "同名 LRC".into();
+        }
+    }
+}
+
 fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
     let mut files: Vec<(PathBuf, String)> = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
@@ -8797,10 +9029,105 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
     Ok(indexed.into_iter().map(|(_, track)| track).collect())
 }
 
-fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
-    use lofty::file::{AudioFile, TaggedFileExt};
+fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
+    let entries = bern::files::walk(root, |entry| {
+        if entry.folder {
+            return !entry.name.starts_with('.');
+        }
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.ends_with(".lrc") {
+            return true;
+        }
+        lower
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| AUDIO_EXTENSIONS.contains(&ext))
+    })
+    .map_err(|error| {
+        if matches!(error.code.as_str(), "source_unavailable" | "not_a_folder") {
+            "无法读取所选媒体库文件夹，可能授权已失效；请重新选择媒体库文件夹。".to_string()
+        } else if error.code == "unreadable_source" {
+            "当前环境不支持读取系统文件夹授权（SAF）的媒体库。".to_string()
+        } else {
+            format!("扫描媒体库文件夹失败：{}", error.message)
+        }
+    })?;
+    let mut lrc_by_path: HashMap<String, String> = HashMap::new();
+    let mut audio: Vec<(String, String, String, String)> = Vec::new();
+    for entry in entries {
+        if entry.folder {
+            continue;
+        }
+        let Some((_, ext)) = entry.name.rsplit_once('.') else {
+            continue;
+        };
+        let ext = ext.to_ascii_lowercase();
+        if ext == "lrc" {
+            lrc_by_path.insert(entry.path.to_lowercase(), entry.url);
+        } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+            audio.push((entry.url, entry.path, entry.name, ext));
+        }
+    }
+    let mut tracks = Vec::with_capacity(audio.len());
+    for (url, relative_path, name, ext) in audio {
+        let lrc_key = format!(
+            "{}.lrc",
+            relative_path
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(relative_path.as_str())
+        )
+        .to_lowercase();
+        let lrc_url = lrc_by_path.get(&lrc_key).map(String::as_str);
+        tracks.push(scan_saf_one(&url, &name, &ext, lrc_url));
+    }
+    Ok(tracks)
+}
+
+fn scan_saf_one(url: &str, name: &str, ext: &str, lrc_url: Option<&str>) -> ScannedTrack {
+    use lofty::file::FileType;
     use lofty::probe::Probe;
-    use lofty::tag::Accessor;
+
+    let fallback_title = name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(name)
+        .trim();
+    let fallback_title = if fallback_title.is_empty() {
+        "未知曲目"
+    } else {
+        fallback_title
+    };
+    let mut scanned = scanned_placeholder(url, fallback_title, ext);
+    let Ok(file) = bern::files::open(url) else {
+        return scanned;
+    };
+    let file_type = if ext == "oga" {
+        Some(FileType::Vorbis)
+    } else {
+        FileType::from_ext(ext)
+    };
+    let Some(file_type) = file_type else {
+        return scanned;
+    };
+    let probe = Probe::new(std::io::BufReader::new(file)).set_file_type(file_type);
+    let Ok(tagged) = probe.read() else {
+        return scanned;
+    };
+    let sidecar = lrc_url.and_then(read_saf_lrc);
+    fill_scanned(&mut scanned, tagged, ext, sidecar);
+    scanned
+}
+fn read_saf_lrc(url: &str) -> Option<Vec<LyricEntry>> {
+    use std::io::Read;
+    let file = bern::files::open(url).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    let lines = parse_lrc(&decode_text(&bytes));
+    if lines.is_empty() { None } else { Some(lines) }
+}
+
+fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
+    use lofty::probe::Probe;
 
     let path_str = path.display().to_string();
     let fallback_title = path
@@ -8808,91 +9135,73 @@ fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
         .and_then(|s| s.to_str())
         .unwrap_or("未知曲目")
         .to_string();
-    let mut scanned = ScannedTrack {
-        track: Track {
-            id: path_str.clone(),
-            title: fallback_title.clone(),
-            artist: String::new(),
-            album: String::new(),
-            duration_ms: 0,
-            origin: TrackOrigin::Local {
-                path: path_str.clone(),
-            },
-        },
-        cover: None,
-        lyrics: Vec::new(),
-        lyric_source: String::new(),
-        meta: ext.to_ascii_uppercase(),
-        track_no: 0,
-        year: None,
-        album_artist: String::new(),
-    };
+    let mut scanned = scanned_placeholder(&path_str, &fallback_title, ext);
     let Ok(tagged) = Probe::open(path).and_then(|probe| probe.read().map_err(Into::into)) else {
         return scanned;
     };
-    let properties = tagged.properties();
-    let duration_ms = properties.duration().as_millis() as u64;
-    let mut meta_parts = vec![ext.to_ascii_uppercase()];
-    if let Some(rate) = properties.sample_rate() {
-        if rate > 0 {
-            meta_parts.push(format!("{:.1} kHz", rate as f64 / 1000.0));
-        }
-    }
-    if let Some(depth) = properties.bit_depth() {
-        if depth > 0 {
-            meta_parts.push(format!("{depth} bit"));
-        }
-    }
-    scanned.meta = meta_parts.join(" · ");
-    scanned.track.duration_ms = duration_ms;
-    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
-        return scanned;
-    };
-    if let Some(title) = tag.title() {
-        if !title.trim().is_empty() {
-            scanned.track.title = title.into_owned();
-        }
-    }
-    if let Some(artist) = tag.artist() {
-        scanned.track.artist = artist.into_owned();
-    }
-    if let Some(album) = tag.album() {
-        scanned.track.album = album.into_owned();
-    }
-    if let Some(album_artist) = tag.get_string(&lofty::tag::ItemKey::AlbumArtist) {
-        let album_artist = album_artist.trim();
-        if !album_artist.is_empty() {
-            scanned.album_artist = album_artist.to_string();
-        }
-    }
-    scanned.track_no = tag.track().unwrap_or(0);
-    scanned.year = tag.year();
-
-    // Artwork: cache the first embedded picture beside the user's library data.
-    if let Some(picture) = tag.pictures().first() {
-        let data = picture.data();
-        if !data.is_empty() {
-            if let Some(cover) = cache_cover(data) {
-                scanned.cover = Some(cover);
-            }
-        }
-    }
-
-    // Lyrics: embedded first, then a same-name .lrc beside the audio file.
-    if let Some(embedded) = tag.get_string(&lofty::tag::ItemKey::Lyrics) {
-        let lines = parse_lrc(embedded);
-        if !lines.is_empty() {
-            scanned.lyrics = lines;
-            scanned.lyric_source = "内嵌歌词".into();
-        }
-    }
-    if scanned.lyrics.is_empty() {
-        if let Some(lines) = read_sidecar_lrc(path) {
-            scanned.lyrics = lines;
-            scanned.lyric_source = "同名 LRC".into();
-        }
-    }
+    let sidecar = read_sidecar_lrc(path);
+    fill_scanned(&mut scanned, tagged, ext, sidecar);
     scanned
+}
+
+fn materialize_document(url: &str) -> Result<PathBuf, CommandError> {
+    let cache_dir = data_dir().join("streams").join("saf");
+    materialize_document_to(&cache_dir, url)
+}
+
+fn materialize_document_to(cache_dir: &Path, url: &str) -> Result<PathBuf, CommandError> {
+    let name = MediaSource::new(url).file_name().unwrap_or_default();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| {
+            let clean: String = ext
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                "audio".to_string()
+            } else {
+                clean
+            }
+        })
+        .unwrap_or_else(|| "audio".to_string());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    let key = format!("{:016x}", hasher.finish());
+    let target = cache_dir.join(format!("{key}.{ext}"));
+    if target.is_file() {
+        return Ok(target);
+    }
+    fs::create_dir_all(cache_dir).map_err(|error| {
+        CommandError::new("audio_failed", format!("无法创建音频缓存目录：{error}"))
+    })?;
+    let mut source = bern::files::open(url).map_err(|error| {
+        CommandError::new(
+            "audio_failed",
+            format!("无法打开系统文件夹中的音频：{}", error.message),
+        )
+    })?;
+    let temp = cache_dir.join(format!(".{key}.{ext}.tmp-{}", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    let mut output = fs::File::create(&temp)
+        .map_err(|error| CommandError::new("audio_failed", format!("无法写入音频缓存：{error}")))?;
+    if let Err(error) = std::io::copy(&mut source, &mut output) {
+        let _ = fs::remove_file(&temp);
+        return Err(CommandError::new(
+            "audio_failed",
+            format!("缓存音频失败：{error}"),
+        ));
+    }
+    drop(output);
+    if fs::rename(&temp, &target).is_err() {
+        let _ = fs::remove_file(&temp);
+        if !target.is_file() {
+            return Err(CommandError::new("audio_failed", "无法保存音频缓存"));
+        }
+    }
+    Ok(target)
 }
 
 static NEXT_TMP_FILE: AtomicU64 = AtomicU64::new(0);
@@ -9752,6 +10061,119 @@ fn decode_jpeg(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_label_decodes_saf_tree_and_document_uris() {
+        assert_eq!(
+            folder_label("content://com.android.externalstorage.documents/tree/primary%3AMusic"),
+            "Music"
+        );
+        assert_eq!(
+            folder_label(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2FAlbum%20A%2F01.flac"
+            ),
+            "Music/Album A/01.flac"
+        );
+        assert_eq!(folder_label("  "), "");
+        assert_eq!(folder_label("C:\\Music"), "C:\\Music");
+    }
+
+    #[test]
+    fn saf_scan_walks_tree_and_reads_sidecar_lrc() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-saf-scan-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let wav = dir.join("sub").join("Song One.wav");
+        write_test_wav(&wav);
+        fs::write(dir.join("sub").join("Song One.lrc"), "[00:01.00]Hello\n").unwrap();
+        let root_url = bern::resources::file_url(&dir);
+        let tracks = scan_saf_folder(&root_url).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].track.title, "Song One");
+        assert_eq!(tracks[0].track.id, bern::resources::file_url(&wav));
+        assert_eq!(tracks[0].lyrics.len(), 1);
+        assert_eq!(tracks[0].lyrics[0].text, "Hello");
+        assert_eq!(tracks[0].lyric_source, "同名 LRC");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saf_document_materializes_once_into_private_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-saf-cache-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Track.flac");
+        fs::write(&source, b"audio-bytes").unwrap();
+        let url = bern::resources::file_url(&source);
+        let cache = dir.join("cache");
+        let first = materialize_document_to(&cache, &url).unwrap();
+        assert!(first.is_file());
+        assert_eq!(fs::read(&first).unwrap(), b"audio-bytes");
+        let second = materialize_document_to(&cache, &url).unwrap();
+        assert_eq!(first, second);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_wav(path: &Path) {
+        let sample_rate = 8_000u32;
+        let channels = 1u16;
+        let bits = 16u16;
+        let data_len = 1_600u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(bytes.len() + data_len as usize, 0);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn opened_external_file_joins_library_queue_and_survives_rescan() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let path = std::env::temp_dir().join(format!(
+            "lilt-open-{}-{}.flac",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::write(&path, b"not-a-real-flac").unwrap();
+        let path_text = path.display().to_string();
+        // Unit tests have no audio output; library and queue changes still apply.
+        let _ = backend.open_files(vec![path_text.clone()]);
+        assert_eq!(backend.library.len(), 1);
+        assert_eq!(backend.library[0].track.id, path_text);
+        assert!(backend.by_id.contains_key(&path_text));
+        assert_eq!(
+            backend.queue.current().map(|track| track.id.as_str()),
+            Some(path_text.as_str())
+        );
+        assert_eq!(backend.state.page, Page::NowPlaying);
+
+        backend.apply_scan(Vec::new());
+        assert_eq!(backend.library.len(), 1);
+        assert_eq!(backend.library[0].track.id, path_text);
+        let _ = fs::remove_file(&path);
+
+        let error = backend
+            .open_files(vec!["C:/definitely/missing.txt".into()])
+            .unwrap_err();
+        assert_eq!(error.code, "unsupported_file");
+    }
 
     #[test]
     fn lrc_parses_multiple_stamps_and_strips_word_tags() {
@@ -10692,6 +11114,13 @@ mod tests {
         let url = "https://music.163.com/login?codekey=abc123";
         let modules = qr_generate_matrix(url).unwrap();
         assert_eq!(modules.len(), 37);
+        assert_eq!(
+            qr_reed_solomon(&[0x10, 0x20, 0x30, 0x44, 0x55], 26),
+            vec![
+                0x19, 0x35, 0x65, 0x50, 0x85, 0x42, 0xea, 0xcc, 0x07, 0xb7, 0x80, 0xb0, 0x43, 0x2c,
+                0xaa, 0xad, 0xae, 0xf8, 0x48, 0xf5, 0x54, 0x8f, 0xb1, 0xce, 0xb6, 0xf8
+            ]
+        );
         assert!(modules[0][0] && modules[0][6] && modules[6][0]);
         assert!(!modules[1][1]);
         assert!(modules[3][3]);

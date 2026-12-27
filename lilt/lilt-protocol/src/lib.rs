@@ -352,6 +352,9 @@ pub mod lilt {
         pub feedback: String,
         #[content]
         pub folder: String,
+        /// Short display label for `folder` (SAF tree URIs are decoded).
+        #[content]
+        pub folder_label: String,
         #[content]
         pub query: String,
         pub scanning: bool,
@@ -559,12 +562,9 @@ pub mod lilt {
         /// Build platform label, e.g. "Windows x64" or "Android arm64".
         #[content]
         pub platform_label: String,
-        /// True on Android builds, where scanning shared storage needs the
-        /// all-files grant surfaced on 设置 → 存储.
+        /// True on Android builds, where the library folder is chosen through
+        /// the system folder picker (SAF).
         pub storage_android: bool,
-        /// Whether the OS currently lets the engine read arbitrary paths.
-        /// Always true off Android.
-        pub storage_allowed: bool,
         /// Result line for the About page update check (idle, checking,
         /// newest release comparison or a failure summary).
         #[content]
@@ -595,12 +595,10 @@ pub mod lilt {
         fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError>;
         /// Start scanning a folder in the background. An empty folder means the default music folder.
         fn scan(&mut self, folder: String) -> Result<(), CommandError>;
+        /// Start scanning a folder picked by the system folder picker (SAF on Android).
+        fn scan_document(&mut self, folder: MediaSource) -> Result<(), CommandError>;
         /// Scan the folder the engine already holds.
         fn rescan(&mut self) -> Result<(), CommandError>;
-        /// On Android, open the system page that lets the app read every file
-        /// on shared storage (needed to scan music folders by path). Other
-        /// platforms need no such grant and report that directly.
-        fn grant_storage(&mut self) -> Result<(), CommandError>;
         fn search(&mut self, query: String) -> Result<(), CommandError>;
         fn clear_search(&mut self) -> Result<(), CommandError>;
         fn next_page(&mut self) -> Result<(), CommandError>;

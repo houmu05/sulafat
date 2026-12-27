@@ -12,6 +12,13 @@ background_audio = true
 [app.icon]
 default = "assets/sulafat.png"
 
+# Adds Sulafat to Windows "Open with", the Explorer context menu, Linux
+# .desktop MimeType entries, macOS document types and Android intents.
+# LiltEngine::wake reads handed files through bern::files::take_opened().
+[[app.opens]]
+files = [".flac", ".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac"]
+menu = { "zh-Hans" = "用 Sulafat 打开", "en" = "Open with Sulafat" }
+
 [resources]
 paths = ["assets/sulafat.png"]
 
@@ -64,6 +71,6 @@ platform = "android"
 # the active NDK sysroot into app/src/main/jniLibs/<abi>/, so it lands in the
 # APK's lib/arm64-v8a. Without it the process dies at startup with
 # UnsatisfiedLinkError: dlopen failed: library "libc++_shared.so" not found.
-# all_files_access = true declares MANAGE_EXTERNAL_STORAGE so the engine can
-# scan shared music folders by path after ask_all_files() (see 设置 → 存储).
-android = { min_sdk = 28, network = true, cxx_runtime = true, all_files_access = true }
+# The library folder is picked through the system document tree picker (SAF),
+# so no all-files access (MANAGE_EXTERNAL_STORAGE) is requested.
+android = { min_sdk = 28, network = true, cxx_runtime = true }

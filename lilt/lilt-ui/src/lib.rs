@@ -257,6 +257,8 @@ pub struct LiltDraft {
     pub chosen: Vec<String>,
     /// Folder to scan. Empty means the default music folder.
     pub folder: String,
+    /// Folder chosen with the system folder picker (SAF tree on Android).
+    pub picked_folder: MediaSource,
     /// Search text, applied with the Search button or Return.
     pub search: String,
     /// Whether the right-hand queue drawer is open.
@@ -1052,7 +1054,7 @@ pub fn home_page(app: lilt::Client) -> impl View {
                 Stack(variant: note) {
                     Column(gap: 4, padding: 14) {
                         Text(content: tr! { "zh-Hans" => "每日推荐会在扫描本地曲库后出现", "en" => "Daily picks appear after your local library is scanned" }, style: body, bold: true)
-                        Text(content: tr! { "zh-Hans" => "把音乐放进 Music 文件夹后重新扫描，或到设置中指定其他文件夹。", "en" => "Put music in your Music folder and rescan, or choose another folder in Settings." }, style: caption, emphasis: secondary)
+                        Text(content: tr! { "zh-Hans" => "把音乐放进媒体库文件夹后重新扫描，或到设置中指定文件夹。", "en" => "Put music in your library folder and rescan, or choose a folder in Settings." }, style: caption, emphasis: secondary)
                     }
                 }
             }
@@ -1095,7 +1097,7 @@ pub fn home_page(app: lilt::Client) -> impl View {
                 Stack(variant: panel) {
                     Column(gap: 8, padding: 24) {
                         Text(content: tr! { "zh-Hans" => "还没有本地专辑", "en" => "No local albums yet" }, style: headline, bold: true)
-                        Text(content: tr! { "zh-Hans" => "默认扫描当前用户的 Music 文件夹。把音乐放进去后点“重新扫描”，或到设置里指定其他文件夹。", "en" => "The default scan reads your Music folder. Add music and rescan, or choose another folder in Settings." }, style: body, emphasis: secondary)
+                        Text(content: tr! { "zh-Hans" => "把音乐放进媒体库文件夹后点“重新扫描”，或到设置里选择文件夹。", "en" => "Add music to your library folder and rescan, or choose a folder in Settings." }, style: body, emphasis: secondary)
                         Row(gap: 8, align: center) {
                             Button(id: empty_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", prominence: prominent, enabled: !app.scanning) => app.rescan()
                             Button(id: empty_settings, label: tr! { "zh-Hans" => "打开设置", "en" => "Open settings" }, icon: "gearshape") => app.go(Page::Settings)
@@ -3460,65 +3462,46 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                         Row(gap: 8, align: center) {
                             Text(content: tr! { "zh-Hans" => "当前文件夹", "en" => "Current folder" }, style: body, emphasis: secondary)
                             Spacer
-                            Text(content: app.folder, style: caption, emphasis: secondary, lines: 1)
-                        }
-                        Adaptive(id: storage_scan_row) {
-                            Layout(size: expanded) {
-                                Row(gap: 8, align: center) {
-                                    TextInput(
-                                        id: folder_input,
-                                        label: tr! { "zh-Hans" => "音乐文件夹", "en" => "Music folder" },
-                                        label_hidden: true,
-                                        value: draft.folder,
-                                        prompt: tr! { "zh-Hans" => "输入新的音乐文件夹；留空使用默认 Music 文件夹", "en" => "Enter a music folder; blank uses the default Music folder" }
-                                    ) => app.scan(draft.folder)
-                                    Button(id: scan_folder, label: tr! { "zh-Hans" => "扫描这个文件夹", "en" => "Scan this folder" }, icon: "folder", prominence: prominent, enabled: !app.scanning) => app.scan(draft.folder)
-                                    Button(id: rescan_folder, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
-                                }
-                            }
-                            Layout(size: compact) {
-                                Column(gap: 8) {
-                                    TextInput(
-                                        id: folder_input,
-                                        label: tr! { "zh-Hans" => "音乐文件夹", "en" => "Music folder" },
-                                        label_hidden: true,
-                                        value: draft.folder,
-                                        prompt: tr! { "zh-Hans" => "输入新的音乐文件夹；留空使用默认 Music 文件夹", "en" => "Enter a music folder; blank uses the default Music folder" }
-                                    ) => app.scan(draft.folder)
-                                    Column(gap: 8) {
-                                        Button(id: scan_folder, label: tr! { "zh-Hans" => "扫描这个文件夹", "en" => "Scan this folder" }, icon: "folder", prominence: prominent, width: fill, enabled: !app.scanning) => app.scan(draft.folder)
-                                        Button(id: rescan_folder, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", width: fill, enabled: !app.scanning) => app.rescan()
-                                    }
-                                }
+                            if app.folder_label == "" {
+                                Text(content: tr! { "zh-Hans" => "尚未选择媒体库文件夹", "en" => "No library folder chosen" }, style: caption, emphasis: secondary, lines: 1)
+                            } else {
+                                Text(content: app.folder_label, style: caption, emphasis: secondary, lines: 1)
                             }
                         }
                         if app.storage_android {
-                            Divider
-                            Adaptive(id: storage_permission_row) {
+                            Column(gap: 8) {
+                                Text(content: tr! { "zh-Hans" => "通过系统文件夹选择器授权媒体库文件夹（SAF），不需要「所有文件访问」权限；授权在应用重启后保留。", "en" => "Pick the library folder with the system folder picker (SAF). No all-files access is needed and the grant survives restarts." }, style: caption, emphasis: secondary)
+                                Button(id: pick_folder, label: tr! { "zh-Hans" => "选择媒体库文件夹", "en" => "Choose library folder" }, icon: "folder", prominence: prominent, width: fill, enabled: !app.scanning, pick: draft.picked_folder, files: "folder") => app.scan_document(draft.picked_folder)
+                                Button(id: rescan_folder_android, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", width: fill, enabled: !app.scanning) => app.rescan()
+                            }
+                        } else {
+                            Adaptive(id: storage_scan_row) {
                                 Layout(size: expanded) {
-                                    Row(gap: 10, align: center) {
-                                        Column(gap: 2) {
-                                            Text(content: tr! { "zh-Hans" => "共享存储权限", "en" => "Shared storage access" }, style: body, bold: true)
-                                            if app.storage_allowed {
-                                                Text(content: tr! { "zh-Hans" => "已获得「所有文件访问」，可以直接扫描手机上的音乐文件夹（默认 /storage/emulated/0/Music）。", "en" => "All-files access is granted, so music folders on shared storage (default /storage/emulated/0/Music) can be scanned." }, style: caption, emphasis: secondary)
-                                            } else {
-                                                Text(content: tr! { "zh-Hans" => "扫描共享存储需要「所有文件访问」权限；点前往授权并在系统页开启，返回后自动刷新。", "en" => "Scanning shared storage needs the all-files access grant. Choose Open settings, enable it, and the status refreshes when you return." }, style: caption, emphasis: secondary)
-                                            }
-                                        }
-                                        Button(id: grant_storage_btn, label: tr! { "zh-Hans" => "前往授权", "en" => "Open settings" }, icon: "folder", prominence: prominent, enabled: !app.storage_allowed) => app.grant_storage()
+                                    Row(gap: 8, align: center) {
+                                        TextInput(
+                                            id: folder_input,
+                                            label: tr! { "zh-Hans" => "音乐文件夹", "en" => "Music folder" },
+                                            label_hidden: true,
+                                            value: draft.folder,
+                                            prompt: tr! { "zh-Hans" => "输入新的音乐文件夹；留空使用默认 Music 文件夹", "en" => "Enter a music folder; blank uses the default Music folder" }
+                                        ) => app.scan(draft.folder)
+                                        Button(id: scan_folder, label: tr! { "zh-Hans" => "扫描这个文件夹", "en" => "Scan this folder" }, icon: "folder", prominence: prominent, enabled: !app.scanning) => app.scan(draft.folder)
+                                        Button(id: rescan_folder, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
                                     }
                                 }
                                 Layout(size: compact) {
                                     Column(gap: 8) {
-                                        Column(gap: 2) {
-                                            Text(content: tr! { "zh-Hans" => "共享存储权限", "en" => "Shared storage access" }, style: body, bold: true)
-                                            if app.storage_allowed {
-                                                Text(content: tr! { "zh-Hans" => "已获得「所有文件访问」，可以直接扫描手机上的音乐文件夹（默认 /storage/emulated/0/Music）。", "en" => "All-files access is granted, so music folders on shared storage (default /storage/emulated/0/Music) can be scanned." }, style: caption, emphasis: secondary)
-                                            } else {
-                                                Text(content: tr! { "zh-Hans" => "扫描共享存储需要「所有文件访问」权限；点前往授权并在系统页开启，返回后自动刷新。", "en" => "Scanning shared storage needs the all-files access grant. Choose Open settings, enable it, and the status refreshes when you return." }, style: caption, emphasis: secondary)
-                                            }
+                                        TextInput(
+                                            id: folder_input,
+                                            label: tr! { "zh-Hans" => "音乐文件夹", "en" => "Music folder" },
+                                            label_hidden: true,
+                                            value: draft.folder,
+                                            prompt: tr! { "zh-Hans" => "输入新的音乐文件夹；留空使用默认 Music 文件夹", "en" => "Enter a music folder; blank uses the default Music folder" }
+                                        ) => app.scan(draft.folder)
+                                        Column(gap: 8) {
+                                            Button(id: scan_folder, label: tr! { "zh-Hans" => "扫描这个文件夹", "en" => "Scan this folder" }, icon: "folder", prominence: prominent, width: fill, enabled: !app.scanning) => app.scan(draft.folder)
+                                            Button(id: rescan_folder, label: tr! { "zh-Hans" => "重新扫描当前曲库", "en" => "Rescan current library" }, icon: "arrow.clockwise", width: fill, enabled: !app.scanning) => app.rescan()
                                         }
-                                        Button(id: grant_storage_btn, label: tr! { "zh-Hans" => "前往授权", "en" => "Open settings" }, icon: "folder", prominence: prominent, width: fill, enabled: !app.storage_allowed) => app.grant_storage()
                                     }
                                 }
                             }

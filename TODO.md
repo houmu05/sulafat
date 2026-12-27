@@ -5,6 +5,19 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 二维码登录 RS 纠错码修复
+
+- [~] **[FIX-020] 登录二维码无法识别**：`lilt/lilt-backend/src/lib.rs` 的 `qr_generate_matrix` 的 Version 5-L Reed-Solomon 纠错码生成多项式系数索引方向写反，数据码字正确但 26 字节纠错码全错（解码截图 URL 数据区正确、RS 校验子 25/26 非零），标准扫码器因此拒识；抽出 `qr_reed_solomon(data, ecc_len)` 按标准 LFSR 修复并新增标准向量回归断言。验证：离线 `cargo test --locked --offline --workspace` **105 passed / 2 ignored**、`cargo fmt --all --check` 通过，独立 Python 校验修复后码字 26 个校验子全零；**未在原生应用内重新生成二维码并用手机实测扫码**。
+
+## 2026-12-27 Android SAF 媒体库选择（移除所有文件访问权限）
+
+- [~] **[FEAT-017] Android SAF 媒体库**：`lilt/Bern.toml` 移除 `all_files_access = true`（清单无 `MANAGE_EXTERNAL_STORAGE`）；协议移除 `grant_storage`/`storage_allowed`，新增 `scan_document(MediaSource)` 与 `Snapshot.folder_label`；Android 设置→存储改为 `pick_folder`（`Button(pick: draft.picked_folder, files: "folder")` → 系统 `OpenDocumentTree` + Bern 自动持久授权）+ `rescan_folder_android`，移除共享存储权限块；后端 `scan_saf_folder` 用 `bern::files::walk`/`open` 扫描 SAF 树与同名 `.lrc`，播放前 `materialize_document` 缓存到 `<data>/streams/saf/`；旧版 `/storage/...` 已保存路径初始化时清除；SAF 媒体库下载返回 `download_unsupported`。验证：离线 `cargo test --workspace` **105 passed / 2 ignored**（backend 43，新增 SAF 标签/扫描/缓存 3 单测）、`cargo fmt --all --check`、`bern check` 双端 **42 components / 1 window**、`cargo check --target aarch64-linux-android -p lilt-core`、`bern build --target windows --release` 通过；UI 预览图 `vibe_images/sulafat-android-saf-storage-preview.png` **待用户确认**；**未在 Android 真机/模拟器验证选择器、持久授权、walk 与播放缓存**。
+
+## 2026-12-27 系统“打开方式”文件关联与 Repo Wiki/文档基线更新
+
+- [~] **[FEAT-016] 系统“打开方式”/外部音频文件直接播放**：`lilt/Bern.toml` 新增 `[[app.opens]]`（`.flac`/`.mp3`/`.wav`/`.ogg`/`.oga`/`.m4a`/`.aac` + 右键菜单“用 Sulafat 打开”）；`LiltEngine::wake` 消费 `bern::files::take_opened()` → `file_path()` → `Backend::open_files`，加入曲库与会话 `opened_tracks`（重扫后保留）、替换队列、跳转正在播放页并播放；新增 `lilt-core`/backend 单测。验证：离线 `cargo test --workspace` **102 passed / 2 ignored**（backend 40、core 4）、`cargo fmt --all --check`、`bern check --target windows` 与 `--target android` 均 **42 components / 1 window**、`bern build --target windows --release` 通过；**未原生安装/点击“打开方式”实测**（本机已安装 0.4.1-alpha.2 未含 opens 且持有单实例互斥锁）；Android `content:` URI 未接入。
+- [~] **[FIX-019] Repo Wiki 计划与 AGENTS 基线修正**：重写 `.qoder/repowiki/wiki_plan.yaml` 移除已删除的 `legacy-desktop/`/`spikes/`/`scripts/package-windows-test.ps1` 引用，同步 42 组件/102 测试基线、Windows `setup.exe` 安装器（`%LOCALAPPDATA%\Programs\Lilt`、卸载项 `dev.lilt.player`、文件关联仅安装版注册）、外部 `sulafat.netease` 插件与会员判定基线、知识卡边界；同步修正 `AGENTS.md` §2/§3.1/§3.2/§3.4/§5/§6.3/§7/§9。**Repo Wiki 页面尚未在 Qoder 知识中心重新生成**（`list_wiki` 返回 `wiki_not_generated`）。
+
 ## 2026-12-27 发布 v0.4.1-alpha.3
 
 - [~] **发布 v0.4.1-alpha.3**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.3`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.3 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.2.md`。验证：离线 `cargo test --locked --offline --workspace` **100 passed / 2 ignored**、`bern check --target windows` **42 components / 1 window**、`bern build --target windows --release` 通过；短 Windows `TEMP` 且无运行中实例时本地打包与隔离冒烟通过（`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:01; paused=True; resumed=True; lua=已加载 · API v1; screenshot=115412 bytes`，ZIP 7,058,357 bytes，SHA-256 `49097221…00e1`）；已推送 tag `v0.4.1-alpha.3`（`faadb69`）触发 CI run **52074509809**，结果待 CI 完成。

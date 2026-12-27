@@ -216,7 +216,7 @@ Adaptive(root_shell)
 
 ### 9.3 存储与权限 UI（关联改动）
 
-- 设置→存储文案去硬编码：平台名来自快照 `platform_label`（如 `Android arm64` / `Windows x64`），路径来自运行时 `data_dir`；Android 额外显示“共享存储权限”块，`grant_storage_btn`（“前往授权”）跳系统所有文件访问页，已授权时按钮禁用并说明。
+- 设置→存储文案去硬编码：平台名来自快照 `platform_label`（如 `Android arm64` / `Windows x64`），路径来自运行时 `data_dir`；Android 额外显示“共享存储权限”块，`grant_storage_btn`（“前往授权”）跳系统所有文件访问页，已授权时按钮禁用并说明。（2026-12-27 FEAT-017 更新：Android 改用系统文件夹选择器 SAF 选择媒体库，设置→存储显示 `folder_label` 与 `pick_folder`/`rescan_folder_android`，不再申请全部文件访问，上述权限块已移除；预览图 `vibe_images/sulafat-android-saf-storage-preview.png`，真机未验证。）
 - 扫描输入框在 compact 下全宽、按钮分行；未授权扫 `/storage/` 返回 `storage_denied` 提示而不是空扫描。
 
 ### 9.4 验证边界（诚实记录）

@@ -8,6 +8,7 @@
 //! and remote clients; the same event log is available to in-process clients.
 
 use bern::CommandError;
+use bern::media::MediaSource;
 use bern::now_playing::{Command as NowPlayingCommand, NowPlaying};
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
@@ -73,6 +74,13 @@ fn read_artwork(source: &bern::media::MediaSource) -> Option<Arc<Vec<u8>>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     (!bytes.is_empty()).then(|| Arc::new(bytes))
+}
+
+fn opened_paths_from_urls(urls: Vec<String>) -> Vec<String> {
+    urls.into_iter()
+        .filter_map(|url| bern::files::file_path(&url))
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
 }
 
 impl LiltEngine {
@@ -233,6 +241,15 @@ impl LiltEngine {
         }
     }
 
+    /// Play files the system handed the app through `[[app.opens]]`.
+    fn apply_opened_files(&mut self) {
+        let paths = opened_paths_from_urls(bern::files::take_opened());
+        if paths.is_empty() {
+            return;
+        }
+        let _ = self.backend.open_files(paths);
+    }
+
     /// Latest immutable snapshot used by the native GUI.
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -257,6 +274,7 @@ impl lilt::Engine for LiltEngine {
     fn wake(&mut self) {
         <Backend as lilt::Engine>::wake(&mut self.backend);
         self.apply_now_playing_commands();
+        self.apply_opened_files();
         self.refresh_snapshot();
     }
 }
@@ -291,8 +309,8 @@ delegate_commands! {
     fn set_appearance(appearance: Appearance);
     fn set_online_quality(quality: OnlineQuality);
     fn scan(folder: String);
+    fn scan_document(folder: MediaSource);
     fn rescan();
-    fn grant_storage();
     fn search(query: String);
     fn clear_search();
     fn next_page();
@@ -401,5 +419,17 @@ mod tests {
         assert_eq!(seek_permille(999.0, 240.0), Some(1000));
         assert_eq!(seek_permille(-5.0, 240.0), Some(0));
         assert_eq!(seek_permille(10.0, 0.0), None);
+    }
+
+    #[test]
+    fn opened_file_urls_become_local_paths() {
+        let path = std::env::temp_dir().join("Sulafat 夜曲.flac");
+        let path_text = path.to_string_lossy().into_owned();
+        let inputs = vec![
+            bern::resources::file_url(&path),
+            "https://example.com/a.flac".to_string(),
+            "content://com.android.externalstorage.documents/document/a.flac".to_string(),
+        ];
+        assert_eq!(opened_paths_from_urls(inputs), vec![path_text]);
     }
 }
