@@ -14,6 +14,14 @@
 - 历史轮次记录只追加，不改旧编号的含义。
 - **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
 
+## 2026-12-27 在线歌词富文本 JSON 行解析修复
+
+**新增功能**
+- 无（本轮为在线歌词解析修复）。
+
+**修复**
+- [FIX-017] 网易云新版 `/api/song/lyric/v1` 返回的富文本 JSON 歌词行（`{"c":[{"tx":"作词: "},{"tx":"ariiol","li":"...","or":"..."}]}`）被当作普通歌词原样显示 → `lilt-backend/src/lib.rs` 的 `parse_online_lyrics` 新增 `parse_rich_lyric_line` 预处理：识别 `{"c":[{"tx":...}]}` 行并拼接全部 `tx` 文本（丢弃 `li`/`or`），无时间戳时进入纯文本回退并与其他普通歌词行按顺序保留；行内带 `t` 毫秒时间戳时通过 `format_lrc_timestamp` 还原为 `[mm:ss.mmm]` 时间轴行。修复位于后端解析层，覆盖 `sulafat.netease`、`lazer.netease` 等所有经 `parse_online_lyrics_value` 读取 `lrc`/`wordByWord` 的插件，无需改插件（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：`cargo fmt -p lilt-backend --check`（工作区另有一个未跟踪的 `lua` 探针文件，已排除在检查外）、离线 `cargo test --workspace` **100 passed / 2 ignored**（backend 39 passed，新增富文本行+普通歌词与 `t` 时间戳单测）；**未联网重拉该曲目做原生界面复核**）。
+
 ## 2026-12-27 发布 v0.4.1-alpha.2（正在播放页、Android 紧凑布局、系统媒体控件）
 
 **新增功能**

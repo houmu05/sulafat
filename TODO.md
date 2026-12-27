@@ -5,6 +5,10 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 在线歌词富文本 JSON 行解析修复
+
+- [~] **[FIX-017] 网易云新版富文本歌词 JSON 行解析**：`parse_online_lyrics` 预处理 `{"c":[{"tx":...}]}` 行，拼接 `tx` 文本（丢弃 `li`/`or`），无时间戳时进入纯文本回退并保留后续普通歌词；带 `t` 毫秒时间戳时还原为 LRC 时间轴行；覆盖所有插件来源，无需修改 `sulafat.netease`/`lazer.netease`。验证：`cargo fmt -p lilt-backend --check`（工作区未跟踪探针文件已排除）、离线 `cargo test --workspace` **100 passed / 2 ignored**（backend 39 passed）；**未联网重拉曲目做原生界面验证**。
+
 ## 2026-12-27 发布 v0.4.1-alpha.2
 
 - [~] **发布 v0.4.1-alpha.2**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.2`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.2 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.md`。验证：`cargo fmt --all --check`、离线 `cargo test --workspace` **100 passed / 2 ignored**、`cargo check -p lilt-ui`、`cargo check --target aarch64-linux-android -p lilt-core`、双端 `bern check` **42 components / 1 window**、Windows release 构建通过；`pwsh -File scripts/build-windows-beta.ps1 -Version 0.4.1-alpha.2` 本地打包与隔离冒烟通过（ZIP 7,056,647 bytes，SHA-256 `ad2ca664…caaf`）；实拍与 SMTC 实测见 `docs/BETA-RELEASE.md`。已推送 tag `v0.4.1-alpha.2`（提交 `a106785`）触发 CI run **52069478075**；**Android 真机未测；CI 结果待完成。**

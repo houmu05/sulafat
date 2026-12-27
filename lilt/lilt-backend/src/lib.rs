@@ -9096,14 +9096,66 @@ fn lyric_permille(time_ms: u64, duration_ms: u64) -> i64 {
     }
 }
 
+fn parse_rich_lyric_line(line: &str) -> Option<(Option<u64>, String)> {
+    if !line.starts_with('{') || !line.ends_with('}') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let segments = value.get("c")?.as_array()?;
+    let mut text = String::new();
+    for segment in segments {
+        if let Some(part) = segment.get("tx").and_then(serde_json::Value::as_str) {
+            text.push_str(part);
+        }
+    }
+    let time_ms = match value.get("t") {
+        Some(serde_json::Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_f64().map(|v| v.max(0.0) as u64)),
+        Some(serde_json::Value::String(raw)) => parse_ms_number(raw),
+        _ => None,
+    };
+    Some((time_ms, text.trim().to_string()))
+}
+
+fn format_lrc_timestamp(time_ms: u64) -> String {
+    let minutes = time_ms / 60_000;
+    let seconds = (time_ms % 60_000) / 1000;
+    let millis = time_ms % 1000;
+    format!("[{minutes:02}:{seconds:02}.{millis:03}]")
+}
+
 fn parse_online_lyrics(text: &str) -> Vec<LyricEntry> {
-    let lines = parse_lrc(text);
+    // Newer NetEase responses can mix rich-text JSON lines
+    // (`{"c":[{"tx":"..."}]}`, optionally with a `t` millisecond stamp) into
+    // `lrc.lyric`. Flatten each to plain text or an LRC timestamped line before
+    // parsing so both `lrc` and `wordByWord` consumers are covered.
+    let mut normalized = String::new();
+    for raw in text.lines() {
+        match parse_rich_lyric_line(raw.trim()) {
+            Some((Some(time_ms), content)) => {
+                normalized.push_str(&format_lrc_timestamp(time_ms));
+                normalized.push_str(&content);
+                normalized.push('\n');
+            }
+            Some((None, content)) => {
+                normalized.push_str(&content);
+                normalized.push('\n');
+            }
+            None => {
+                normalized.push_str(raw);
+                normalized.push('\n');
+            }
+        }
+    }
+    let lines = parse_lrc(&normalized);
     if !lines.is_empty() {
         return lines;
     }
     // Unsynchronized lyrics (plain lines, or LRC without timestamps): keep the
     // text so the now-playing view can still show it.
-    text.lines()
+    normalized
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .filter(|line| !(line.starts_with('[') && line.ends_with(']')))
@@ -9985,6 +10037,29 @@ mod tests {
         assert_eq!(plain.len(), 2);
         assert_eq!(plain[0].text, "第一行");
         assert_eq!(plain[1].text, "第二行");
+        let rich = concat!(
+            "{\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"ariiol\",",
+            "\"li\":\"http://p1.music.126.net/a.jpg\",",
+            "\"or\":\"orpheus://nm/artist/home?id=1\"}]}\n",
+            "{\"c\":[{\"tx\":\"作曲: \"},{\"tx\":\"ariiol\"}]}\n",
+            "\n第一行歌词\n第二行歌词\n"
+        );
+        let rich_lines = parse_online_lyrics(rich);
+        assert_eq!(rich_lines.len(), 4);
+        assert_eq!(rich_lines[0].text, "作词: ariiol");
+        assert_eq!(rich_lines[1].text, "作曲: ariiol");
+        assert_eq!(rich_lines[2].text, "第一行歌词");
+        assert_eq!(rich_lines[3].text, "第二行歌词");
+        let timed_rich = concat!(
+            "{\"t\":1500,\"c\":[{\"tx\":\"Hello \"},{\"tx\":\"world\"}]}\n",
+            "{\"t\":3000,\"c\":[{\"tx\":\"第二句\"}]}\n"
+        );
+        let timed = parse_online_lyrics(timed_rich);
+        assert_eq!(timed.len(), 2);
+        assert_eq!(timed[0].time_ms, 1500);
+        assert_eq!(timed[0].text, "Hello world");
+        assert_eq!(timed[1].time_ms, 3000);
+        assert_eq!(timed[1].text, "第二句");
     }
 
     #[test]
