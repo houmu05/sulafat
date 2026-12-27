@@ -8,17 +8,31 @@
 //! and remote clients; the same event log is available to in-process clients.
 
 use bern::CommandError;
+use bern::now_playing::{Command as NowPlayingCommand, NowPlaying};
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
     self, Appearance, ConsoleTab, LibraryTab, OnlineQuality, Page, SearchTab, SettingsSection,
     Snapshot, SortKey,
 };
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Instant;
+
+struct NowPlayingMirror {
+    key: String,
+    position: f64,
+    at: Instant,
+    artwork_url: String,
+    artwork: Option<Arc<Vec<u8>>>,
+}
 
 /// In-process protocol adapter. This is what Bern constructs as `LiltEngine`.
 pub struct LiltEngine {
     backend: Backend,
     snapshot: Snapshot,
     events: Vec<BackendEvent>,
+    now_playing: Option<NowPlayingMirror>,
+    now_playing_active: bool,
 }
 
 impl Default for LiltEngine {
@@ -29,8 +43,36 @@ impl Default for LiltEngine {
             backend,
             snapshot,
             events: Vec::new(),
+            now_playing: None,
+            now_playing_active: false,
         }
     }
+}
+
+fn parse_duration_seconds(label: &str) -> f64 {
+    let mut total = 0.0;
+    for part in label.split(':') {
+        total = total * 60.0 + part.trim().parse::<f64>().unwrap_or(0.0);
+    }
+    total.max(0.0)
+}
+
+fn seek_permille(seconds: f64, duration: f64) -> Option<i64> {
+    if duration <= 0.0 {
+        return None;
+    }
+    Some(
+        ((seconds.max(0.0) / duration) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as i64,
+    )
+}
+
+fn read_artwork(source: &bern::media::MediaSource) -> Option<Arc<Vec<u8>>> {
+    let mut file = source.open().ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    (!bytes.is_empty()).then(|| Arc::new(bytes))
 }
 
 impl LiltEngine {
@@ -53,7 +95,142 @@ impl LiltEngine {
             let overflow = self.events.len() - 64;
             self.events.drain(..overflow);
         }
+        self.sync_now_playing();
         Some(event)
+    }
+
+    /// Publish the current track to the system's now playing (SMTC on
+    /// Windows, MediaSession/notification on Android, MPRIS on Linux).
+    fn sync_now_playing(&mut self) {
+        if !self.snapshot.has_current {
+            if self.now_playing_active {
+                bern::now_playing::update(None);
+                self.now_playing_active = false;
+                self.now_playing = None;
+            }
+            return;
+        }
+        let duration = parse_duration_seconds(&self.snapshot.duration_label);
+        let progress = self.snapshot.progress.clamp(0, 1000) as f64;
+        let position = duration * progress / 1000.0;
+        let playing = self.snapshot.playing;
+        let cover_url = if self.snapshot.has_cover {
+            self.snapshot.cover.url.clone()
+        } else {
+            String::new()
+        };
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            self.snapshot.current_id,
+            self.snapshot.current_title,
+            self.snapshot.current_artist,
+            self.snapshot.current_album,
+            if playing { 1 } else { 0 },
+            if self.snapshot.current_favorite { 1 } else { 0 },
+            self.snapshot.duration_label,
+            cover_url,
+        );
+        let now = Instant::now();
+        let mut publish = true;
+        if let Some(last) = &self.now_playing
+            && last.key == key
+        {
+            let elapsed = now.duration_since(last.at).as_secs_f64();
+            publish = if playing {
+                let expected = last.position + elapsed;
+                // Windows SMTC hands clients the last timeline position; keep
+                // it fresh for lyric clients such as Lyricify Fusion.
+                #[cfg(target_os = "windows")]
+                let periodic = elapsed >= 1.0;
+                #[cfg(not(target_os = "windows"))]
+                let periodic = false;
+                periodic || (position - expected).abs() > 0.9
+            } else {
+                (position - last.position).abs() > 0.35
+            };
+        }
+        if !publish {
+            return;
+        }
+        let artwork = if cover_url.is_empty() {
+            None
+        } else if let Some(last) = &self.now_playing
+            && last.artwork_url == cover_url
+        {
+            last.artwork.clone()
+        } else {
+            read_artwork(&self.snapshot.cover)
+        };
+        let now_playing = NowPlaying {
+            title: self.snapshot.current_title.clone(),
+            artist: self.snapshot.current_artist.clone(),
+            album: self.snapshot.current_album.clone(),
+            artwork,
+            duration,
+            position,
+            playing,
+            liked: Some(self.snapshot.current_favorite),
+        };
+        bern::now_playing::update(Some(&now_playing));
+        self.now_playing_active = true;
+        self.now_playing = Some(NowPlayingMirror {
+            key,
+            position,
+            at: now,
+            artwork_url: cover_url,
+            artwork: now_playing.artwork,
+        });
+    }
+
+    /// Apply play/pause/next/previous/seek/like commands sent by the system
+    /// media controls, media keys, headsets or Lyricify/SMTC clients.
+    fn apply_now_playing_commands(&mut self) {
+        for command in bern::now_playing::take_commands() {
+            match command {
+                NowPlayingCommand::Play => {
+                    if self.snapshot.has_current && !self.snapshot.playing {
+                        let _ = <Backend as lilt::Commands>::toggle_pause(&mut self.backend);
+                        self.refresh_snapshot();
+                    }
+                }
+                NowPlayingCommand::Pause => {
+                    if self.snapshot.has_current && self.snapshot.playing {
+                        let _ = <Backend as lilt::Commands>::toggle_pause(&mut self.backend);
+                        self.refresh_snapshot();
+                    }
+                }
+                NowPlayingCommand::Toggle => {
+                    if self.snapshot.has_current {
+                        let _ = <Backend as lilt::Commands>::toggle_pause(&mut self.backend);
+                        self.refresh_snapshot();
+                    }
+                }
+                NowPlayingCommand::Next => {
+                    let _ = <Backend as lilt::Commands>::next_track(&mut self.backend);
+                    self.refresh_snapshot();
+                }
+                NowPlayingCommand::Previous => {
+                    let _ = <Backend as lilt::Commands>::previous_track(&mut self.backend);
+                    self.refresh_snapshot();
+                }
+                NowPlayingCommand::Seek(seconds) => {
+                    if self.snapshot.has_current {
+                        let duration = parse_duration_seconds(&self.snapshot.duration_label);
+                        if let Some(permille) = seek_permille(seconds, duration) {
+                            let _ = <Backend as lilt::Commands>::seek(&mut self.backend, permille);
+                            self.refresh_snapshot();
+                        }
+                    }
+                }
+                NowPlayingCommand::Like(liked) => {
+                    if self.snapshot.has_current && self.snapshot.current_favorite != liked {
+                        let id = self.snapshot.current_id.clone();
+                        let _ = <Backend as lilt::Commands>::toggle_favorite(&mut self.backend, id);
+                        self.refresh_snapshot();
+                    }
+                }
+            }
+        }
     }
 
     /// Latest immutable snapshot used by the native GUI.
@@ -79,6 +256,7 @@ impl lilt::Engine for LiltEngine {
 
     fn wake(&mut self) {
         <Backend as lilt::Engine>::wake(&mut self.backend);
+        self.apply_now_playing_commands();
         self.refresh_snapshot();
     }
 }
@@ -211,5 +389,17 @@ mod tests {
         // Draining is destructive: the observer must pull the snapshot that the
         // event announced, rather than expecting the event to carry it.
         assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn system_media_positions_convert_to_backend_permille() {
+        assert_eq!(parse_duration_seconds("3:48"), 228.0);
+        assert_eq!(parse_duration_seconds("1:02:03"), 3723.0);
+        assert_eq!(parse_duration_seconds("0:00"), 0.0);
+        assert_eq!(seek_permille(24.0, 240.0), Some(100));
+        assert_eq!(seek_permille(24.0, 228.0), Some(105));
+        assert_eq!(seek_permille(999.0, 240.0), Some(1000));
+        assert_eq!(seek_permille(-5.0, 240.0), Some(0));
+        assert_eq!(seek_permille(10.0, 0.0), None);
     }
 }
