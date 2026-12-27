@@ -9,14 +9,10 @@
 /lilt/target/
 /lilt/target-*/
 
-# Frozen legacy preview (Node + Edge/Chrome reference only)
-/legacy-desktop/
-
 # Release staging, archives and smoke-test leftovers (reproducible build outputs)
 /artifacts/release/
 /.build-*/
 /.smoke-*/
-/legacy-desktop/artifacts/release/
 
 # Local diagnostics and audit logs
 *.log

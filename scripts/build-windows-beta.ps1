@@ -23,7 +23,7 @@ still run.
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = '0.3.0-beta.4',
+  [string]$Version = '0.3.4',
   [string]$OutputDirectory,
   [switch]$SkipTests
 )

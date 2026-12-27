@@ -2,10 +2,10 @@
 
 日期：2026-12-24 · 状态：**已接受（用户明确纠正）**
 
-> 当日续作：旧 Node + Edge/Chrome 预览已整体移入 `legacy-desktop/`；正式主线 `lilt/`
+> 当日续作：旧 Node + Edge/Chrome 预览曾整体移入 `legacy-desktop/`（该目录已于 2026-12-27 移除）；正式主线 `lilt/`
 > 交付 Windows x64 原生测试版 0.3.0-beta.3（Sulafat 深色界面、本地曲库/封面/歌词/播放、
 > 共享 Rust 后端、Lazer 风格 Lua 核心 + 受限 HTTPS、网易云网关的搜索/缓存播放/歌词/Cookie 登录入口、
-> 圆角按钮与真实状态播放图标）。当前实测记录见 `docs/BETA-RELEASE.md`，界面规划见
+> 圆角按钮与真实状态播放图标）。当前版本与实测记录以 `AGENTS.md` 与 `docs/BETA-RELEASE.md` 为准，界面规划见
 > `docs/UI-UX-PLAN.md`，插件边界见 `docs/PLUGINS-NETEASE.md`；历史记录归档在 `docs/BETA-RELEASE-0.3.0-beta.1.md` 等。
 
 ## 1. 原始约束与这次偏离
@@ -42,7 +42,7 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
 | 部分 | 地位 |
 | --- | --- |
 | `lilt/`（Rust workspace、Bern 0.7.1、lilt-protocol / core / ui / domain / audio / lua） | **唯一正式主线**，后续功能在这里实现 |
-| `legacy-desktop/`（原 `desktop/`：Node 服务 + 静态 HTML/CSS/JS + Edge/Chrome 壳及其脚本、许可、演示数据） | **冻结的旁路试验**，已整体隔离到独立目录；只作 UX、文案、对象模型与匹配算法的参考，不再加功能、不再作为交付 |
+| `legacy-desktop/`（原 `desktop/`：Node 服务 + 静态 HTML/CSS/JS + Edge/Chrome 壳及其脚本、许可、演示数据） | **冻结的旁路试验**，曾整体隔离到独立目录；已于 2026-12-27 移除出工作区（需要时从 git 历史查阅），不再加功能、不再作为交付 |
 | 浏览器截图与 JS 原型 | 设计/交互参考，不是原生实现的验收证据 |
 | `docs/API.md` 和 JS 里的对象/CLI 形状 | 可参考其对象字段与“引擎命令 + 控件命令”思路；正式接口以 Bern protocol 生成的为准 |
 

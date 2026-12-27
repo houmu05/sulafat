@@ -1,12 +1,17 @@
 # Sulafat / 天琴 — 原生主线 TODO
 
 > 主线：`lilt/`（Rust + Bern 0.7.1，Windows x64 便携原生应用）。
-> 旧 Node + Edge/Chrome 预览已归档到 `legacy-desktop/`，不再扩展或交付；历史清单见
-> [`legacy-desktop/TODO.md`](legacy-desktop/TODO.md)。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
+> 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已于 2026-12-27 移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
-## 2026-12-26 变更 ID 记录（工作树；未打新包）
+## 2026-12-27 工作区整理与过时状态清理（已完成）
+
+- [x] **[FIX-009] 清理工作区遗留与过期文件**：删除 `spikes/`（含约 4.3 GB 未跟踪 `target/`）、`lilt-build/`、`package-test.cmd`、`scripts/package-windows-test.ps1` 与空 `artifacts/release/`；`legacy-desktop/` 已由用户移除，同步删除其 48 个跟踪文件、`.gitignore` 规则与文档引用；`.gitignore` 去掉旧预览规则；`.qoder/` 保持未跟踪不动。验证：`git status` 确认 73 个跟踪文件删除，`scripts/`、`.github/`、`lilt/` 无残留引用（仅文件整理，未运行构建/测试）。
+- [x] **[FIX-010] 刷新过时文档状态**：AGENTS §2/§4.2/§5/§6/§7/§8/§9 与顶部历史记录标注、TODO 顶部与旧轮次标题、README 平台/歌词/队列/许可证文案、`docs/ARCHITECTURE.md` 与 `docs/UI-UX-PLAN.md` 的旧预览说明统一更新到 `v0.3.4-rc1` 时点；`scripts/build-windows-beta.ps1` 默认标签 `0.3.0-beta.4` → `0.3.4`（保持 UTF-8 BOM + 398 CRLF，PowerShell 语法解析通过）。历史更改 ID 含义未改，仅补“已随后续版本发布”状态。
+- [x] **远程同步**：`git pull --ff-only origin main` 快进 2 个提交（`b54f0f8` README 鸣谢、`115bb1e` UI-UX-PLAN 修订）。
+
+## 2026-12-26 变更 ID 记录（已发布 v0.3.4-rc1）
 
 > 约定见 AGENTS.md §0：每轮必须列出 [FIX-NNN] 与 [FEAT-NNN]。本轮明细见 AGENTS.md 顶部 2026-12-26 块。
 
@@ -26,7 +31,7 @@
 - [x] **发布 `v0.3.4-rc1`**：tag `v0.3.4-rc1`（提交 `720dfa4`）推送，CI run **51906148680** 全部成功，GitHub Release「Sulafat 0.3.4-rc1 (multi-platform beta)」19 资产已发布；验收记录见 `docs/BETA-RELEASE.md`。
 - [~] **未完成/待决定**：外观 DPI 缩放（Bern 0.7.1 无运行时缩放 API，待用户决定）；播放引擎报告已给出，待用户决定是否更换；Android 端本轮改动仅 `bern check` 通过，未真机实测。
 
-## 2026-12-25 插件商店、更新检查网络修复、Android 返回与控制台改版（工作树；未打新包）
+## 2026-12-25 插件商店、更新检查网络修复、Android 返回与控制台改版（历史记录；后已随版本发布）
 
 - [x] **检查更新/插件商店网络修复**：`lilt-lua::app_https_get`（仅用于内置固定 GitHub 主机）跳过 DNS 公网预检，修复 fake-IP 代理（198.18.0.0/15）下报“target resolves to a non-public address”；插件 `host.http` 预检放行 198.18.0.0/15，其余私网/回环仍拒绝；`update_note_for` 处理“数值版本 + 同核心 beta tag”并映射常见网络错误为中文。
 - [x] **Android HTTPS 传输（仅编译验证）**：`lilt-lua` Android 目标新增 `jni = "0.21"`、`ndk-context = "0.1"`，`send()` 经 `ndk_context::android_context()` 调 `java.net.HttpURLConnection`（超时 15s/30s、禁重定向、头/体限制、状态与响应头读取）；`cargo check --locked --offline --target aarch64-linux-android -p lilt-lua`（NDK clang）通过；**未在真机/模拟器运行**。
@@ -66,7 +71,7 @@
 - [x] **文档**：`docs/BETA-RELEASE.md` 改写为 0.3.2-beta.1 验收记录，0.3.1 记录归档到 `docs/BETA-RELEASE-0.3.1.md`。
 - [~] **边界**：CI 构建产物未在 Windows/Android 真机实拍验收；在线音质 VIP/SVIP 提升与其他插件操作仍未真实联调。
 
-## 2026-12-25 重新授权入口、插件仓库上传 GitHub 与使用声明（工作树；未打新包）
+## 2026-12-25 重新授权入口、插件仓库上传 GitHub 与使用声明（历史记录；后已随版本发布）
 
 - [x] **拒绝后重新授权入口**：`PluginRow` 新增 `network` / `network_allowed`；后端 `plugin_network_info` 缓存原始 manifest 的白名单/meta/存储信息；`lilt-backend`/`lilt-core`/协议新增 `open_plugin_consent(id)`。设置→Lua 插件卡片在声明网络时显示 `plugin_network_btn_manage`（已允许→“网络权限”）或 `plugin_network_btn_regrant`（未授权/已拒绝→“重新授权”）按钮，点击重新弹出 `plugin_consent_modal` 并以已保存选择初始化开关，关闭后再次持久化并应用到运行时。
 - [x] **上传 GitHub**：创建公开仓库 <https://github.com/houmu05/sulafat-plugins>，推送 `main`（`ee5fbad`、`27cc5c9`、`a374e32`）。
@@ -74,7 +79,7 @@
 - [x] **验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **70 passed / 2 ignored**；`bern check --target windows` / `--target android` 均 **24 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过。
 - [~] **边界**：重新授权按钮只做了编译校验（`bern check`、`cargo check`）与离线持久化测试，未做 Windows 原生点击/截图验收；重新打开授权框/切换开关的端到端 UI 行为待实机确认；未重建发行包。
 
-## 2026-12-25 Lua 插件首次网络访问授权（工作树；未打新包）
+## 2026-12-25 Lua 插件首次网络访问授权（历史记录；后已随版本发布）
 
 - [x] **授权模型**：`Persist.plugin_network_grants: HashMap<String, bool>` 按插件持久化网络访问选择（缺失=首次待确认，true=允许，false=拒绝）；`scan_plugins()` 对声明 `permissions.network` 且无记录的启用插件清空运行时 manifest 的 `permissions.network`（`host.http` 与 `download_media` 全部拒绝），并把插件名/meta、白名单域名列表、存储权限写入 `Snapshot.plugin_consent_*`。
 - [x] **Lazer 风格授权弹窗**：新增 `plugin_consent_modal`（`Modal(width: 540)`，挂在根 `Stack`），显示插件图标/名称/`id · v版本 · provider · Lua`、网络访问权限白名单列表、`plugin_consent_allow` 开关（默认开）、本地数据存储说明与全宽 `plugin_consent_close` 关闭按钮；`set_plugin_consent_allow(allow)` 暂存开关，`confirm_plugin_consent()` 保存 true/false 并重扫（队列化下一个待确认插件）。
@@ -82,7 +87,7 @@
 - [x] **验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **70 passed / 2 ignored**（backend 12、lua 50、core 2、audio 3、domain 3；新增 `plugin_network_grants` 往返/旧 JSON 默认测试）；`bern check --target windows` 与 `--target android` 均 **24 components / 1 window**；`cargo check --locked --offline -p lilt-ui` 通过。
 - [~] **边界**：只做了编译与序列化单测，未在 Windows 原生窗口实拍授权弹窗/开关/关闭流程，也未验证拒绝后 host.http 在真实插件中的错误文案；拒绝后的界面重新授权入口见上一节；未重建发行包。
 
-## 2026-12-25 Lua 插件移出 Sulafat：独立插件仓库与移除内置分发（工作树；未打新包）
+## 2026-12-25 Lua 插件移出 Sulafat：独立插件仓库与移除内置分发（历史记录；后已随版本发布）
 
 - [x] **独立插件仓库**：在 `C:\Users\houmu\Documents\deepseek-harness\sulafat-plugins` 初始化新的独立 git 仓库（`main`）；包含 `plugins/sulafat.netease/`（`manifest.json`、`entry.lua`、`ncm/*.lua`）、`README.md`、`AGENTS.md`、GPL-3.0-or-later `LICENSE` 与 `.gitignore`。**已上传 GitHub**：<https://github.com/houmu05/sulafat-plugins>（公开仓库，`main` 已推送，含使用声明提交 `a374e32`、`79b95a2`）。
 - [x] **移除 Sulafat 内置分发**：删除 `lilt/lilt-backend/src/builtin_plugins/`；移除 `BUILTIN_NETEASE_FILES`（`include_str!`）、`install_builtin_plugins()` 与 `scan_plugins` 中的自动安装调用；Lua 插件默认不再随 Sulafat 分发，用户需手动把插件文件夹复制到插件目录。后端 `netease_runtime_index()` 仍优先选择已安装的 `sulafat.netease`，并保留 `lazer.netease` 导入脚本作为后备。
@@ -91,7 +96,7 @@
 - [x] **验证**：`cargo fmt --all`；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **69 passed / 2 ignored**（lua 50、backend 11、core 2、audio 3、domain 3；1 个离线 ignored + 1 个 live ignored）；`bern check --target windows` 与 `--target android` 均 **23 components / 1 window**；`LILT_NETEASE_PLUGIN=<sulafat-plugins/plugins/sulafat.netease> cargo test ... --test live_netease -- --ignored --nocapture` → 1 passed（搜索“周杰伦”5 首/首条《屋顶》`5257138`、歌词 1 候选、`stream` HTTPS `m701.music.126.net` mp3）。
 - [~] **边界**：插件仓库未推送远端；插件专用的离线模型/quality 单测随插件从 Sulafat 移除，插件仓库暂未建立自己的测试工具；已安装到 `%LOCALAPPDATA%\Lilt\plugins\sulafat.netease` 的旧副本不会自动删除；未重建发行包、未做 Windows 原生窗口截图验收。
 
-## 2026-12-25 Lua 插件设置：每插件启用开关与 Lua 控制台（工作树；未打新包）
+## 2026-12-25 Lua 插件设置：每插件启用开关与 Lua 控制台（历史记录；后已随版本发布）
 
 - [x] **设置项/分组命名**：设置总览卡片与 `SettingsSection::Plugins` 标签改为“Lua 插件”（保留 `settings_plugins_btn` 与 `SettingsSection::Plugins`）；账户页提示同步改为“设置 → Lua 插件”；插件页说明文案改为内置网关/单插件开关，移除“闭源插件不随包附带”的旧文案。
 - [x] **插件管理页参考 Lazer 重排**：新增 `Snapshot.plugin_count`（“N 个插件已安装”）；标题改为“插件管理”，右侧保留 Lua 总开关；提示条（图标块 + 沙箱/开关说明）、插件目录/状态/重载卡片；每个插件为卡片行：40×40 图标块、名称、`id · Lua · v版本`、权限、失败/禁用状态（仅必要时显示）、描述与右侧 `plugin_toggle` 开关；页尾保留 Lua 控制台。
@@ -114,7 +119,7 @@
 - [~] **音质 Picker 未实拍**：仅通过 `bern check` 两目标与 `cargo check -p lilt-ui`，未跑 Windows 原生窗口点击验证或截图；默认 `exhigh` 对未登录账号会被网关降到 `higher`，界面显示实际返回音质文案。
 - [ ] **待办**：有真实账号时验证 VIP/SVIP 音质提升与登录态；按需把 QR/短信/密码登录及目录/歌单操作接到 UI；补 Windows 原生截图与发行包。
 
-## 2026-12-25 许可证改为 GPL-3.0-or-later（工作树；未打新包）
+## 2026-12-25 许可证改为 GPL-3.0-or-later（历史记录；已随 v0.3.2-beta.1 起发布）
 
 - [x] **决定**：按用户要求，项目原创代码与文档许可证由 GPL-3.0-only 改为 **GPL-3.0-or-later**（“either version 3 of the License, or (at your option) any later version”）。根 `LICENSE` 仍是 GPLv3 官方全文，only/or-later 共用同一文本，未改动。
 - [x] **同步范围**：`lilt/Cargo.toml` `[workspace.package].license`（7 个成员包经 `license.workspace` 继承）；`scripts/build-windows-beta.ps1` 三处（THIRD-PARTY-NOTICES 头、`使用说明.txt` 许可证段、`BUILD-INFO.json`）；`README.md` 许可证段；`AGENTS.md` §1 工作树说明、目录树、§3.7、§7 核验口径；`docs/BETA-RELEASE.md` 0.3.1 记录与 `docs/BETA-RELEASE-0.3.0-beta.3.md` 工作树补记改为“tag 时点 only、工作树已 or-later”；下方旧“项目许可证：GPL-3.0-only”节保留为历史并加指向本节的说明。
@@ -131,7 +136,7 @@
 - [x] **发布记录归档**：`docs/BETA-RELEASE.md` 改写为 0.3.1 验收记录（19 资产、CI run 51768771281 success、debug 签名说明），beta.3 记录归档到 `docs/BETA-RELEASE-0.3.0-beta.3.md`；AGENTS.md §2 基线、§6.1a 签名条目、§9 索引同步。
 - [~] **验证边界**：检查更新的真实 GitHub 请求**未在运行中的应用里端到端验证**（仅离线单测 + 编译）；Android/Linux 上该按钮会显示传输不可用摘要；`update_pending` 并发防护未实测。**release 签名链路未经 CI 实跑**——secrets 已配、工作流已改，但首个签名 APK 要等 v0.3.2 tag 触发才能证明（apksigner 指纹守卫会兜底）；v0.3.1→v0.3.2 的 debug→release 切换需真机验证一次“卸载后装新版、之后覆盖升级不卸载”。
 
-## 2026-12-25 Android 竖屏 UI（compact 布局）与共享存储扫描硬编码（工作树；未打新包）
+## 2026-12-25 Android 竖屏 UI（compact 布局）与共享存储扫描硬编码（历史记录；已随 v0.3.1 发布）
 
 - [x] **响应式断点**：`lilt/Bern.toml` 新增 `[layouts] compact_below = 900`。手机竖屏/横屏（宽度 <900 dp）走 compact 触摸布局；Windows 窗口 `min_width = 1360`、Linux 桌面同理不会低于 900，桌面渲染路径不变；Android 忽略声明窗口宽度、按真实屏幕宽度选择布局。
 - [x] **手机外壳（`lilt-ui` 新组件）**：`root_shell` 改为 `Adaptive`：expanded 保留侧栏 + 底栏 + 队列抽屉；compact 走 `mobile_shell` = 页面滚动区（NowPlaying 全幅舞台，其余页 18 padding）+ `mini_bar` 迷你播放条（封面 38、标题/歌手、`mini_prev/mini_play/mini_pause/mini_next/mini_queue`，点击封面进正在播放，无当前曲时点击跳曲库）+ 5 tab 底栏 `tab_bar`（首页/搜索/音乐库[含专辑/艺术家]/歌单[含歌单详情]/设置，`Button.tab`/`tab_on` 样式，accent 高亮）+ 队列 `queue_sheet`（原生 `BottomSheet(detents: large, drag_indicator:)`，行/排序/上下移/移除与桌面抽屉同 id， scrim 点击或系统返回关闭）。
@@ -186,7 +191,7 @@
 - [x] **验证**：官方全文哈希/长度已核对；`cargo metadata --locked --offline --no-deps` 显示 7/7 自有包为 `GPL-3.0-only`；`cargo fmt --all --check` 通过；重新运行 `cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` 为 **62 passed / 2 ignored live**；`bern check --target windows` 通过（19 components / 1 window）；PowerShell 语法解析无错误、脚本保持 UTF-8 BOM + 398 个 CRLF。另在系统临时目录以 `-Version 0.3.0-gplcheck -SkipTests` 实跑完整打包与隔离冒烟：阶段目录含 35,149 字节 `LICENSE`、`BUILD-INFO.license = GPL-3.0-only`、使用说明“许可证”段、`THIRD-PARTY-NOTICES.md` 中 7 个自有包均为 `GPL-3.0-only`，冒烟通过；临时包随后删除，未写入 `artifacts/release`。
 - [~] **未重建发行包**：现有 `artifacts/release` 的 ZIP 是之前产物，不带这次新增的根 `LICENSE` / `BUILD-INFO.license` / 新版说明；待下次打包自动带入。本轮没有伪造新 ZIP 或新校验和。
 
-## 2026-12-25 正在播放页重设计与底栏封面入口（工作树；未打新包）
+## 2026-12-25 正在播放页重设计与底栏封面入口（历史记录；后已随版本发布）
 
 - [x] **正在播放页重设计**：`now_page` 占据内容视口，当前封面以 `blur: 72` 全幅铺底并叠 `surface.canvas` 0.72 阅读遮罩与 `accent` 0.07 薄染；左栏 400 宽放 400×400 封面、36 px 标题、歌手/专辑、收藏与查看专辑图标、完整播放控件与进度；右栏 600 宽放无卡片九行歌词（活动行 30 px bold accent，其余 24 px secondary）与歌词来源。去掉“NOW PLAYING · 歌词舞台”页眉、swatch 图例、信息说明卡与歌词面板边框。原生亮/暗截图 `artifacts/native-now-playing-20261225/now-playing-idol-{dark,light}.png`、`now-playing-lyrics-{dark,light}.png`。
 - [x] **空播放态布局**：无当前曲时同样保留可伸缩的 `ScrollView` 舞台，空状态居中显示“从第一首播放”，底栏保持贴底；复测截图 `now-playing-empty-dark.png`。修复前曾出现舞台按内容收缩、底栏浮在页面中部的问题。
@@ -194,9 +199,9 @@
 - [x] **在本轮重构的舞台上复测既有控件**：`now_page.now_favorite` 使 `current_favorite` false→true（随后恢复）、`now_page.now_pause` → `playing=false`、`now_page.now_play` → `playing=true`；`now_page.now_open_album`、`now_page.now_seek` 等 target 均出现在 `ui inspect`。`ui inspect` 同时确认 `player_bar.bar_open_now` 及其含曲名的 label。
 - [x] **原生构建/测试**：`cargo fmt --all --check` 通过；`cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` → **62 passed / 2 ignored live**（lua 49+1 ignored、backend 5、core 2、audio 3、domain 3；live_netease 另 1 ignored）；`bern check --target windows` → **19 components / 1 window**；`bern build --target windows --release` 通过。
 - [~] **验证范围**：主验收窗口 1480×920（截图 1850×1150）；最小 1360×740 实拍 `now-playing-min-dark.png`，底栏贴底、左栏需要滚动，未宣称“全控件同屏”。歌词截图使用隔离测试目录中从演示 FLAC 复制出的 Enemy/Idol 文件 + 合成同名 `.lrc` 夹具（非实际歌词、未联网、未改演示源库）；未用真实账号/网易云歌词重跑本轮视觉，也未跑全量个人曲库与多 DPI 矩阵。
-- [~] **未打新发行包**：README（只改人类向特点）、AGENTS.md、本文件、docs/UI-UX-PLAN.md §8、docs/BETA-RELEASE.md 工作树备注已同步；ZIP 与 beta.3 二进制未重建。
+- [~] **当时未打新发行包**（后已随后续版本发布）：README（只改人类向特点）、AGENTS.md、本文件、docs/UI-UX-PLAN.md §8、docs/BETA-RELEASE.md 工作树备注已同步；ZIP 与 beta.3 二进制未重建。
 
-## 2026-12-25 工作树 UI 改动（未打新包；等待架构阶段继续）
+## 2026-12-25 工作树 UI 改动（历史记录；后已随版本发布）
 
 - [x] **浅色/深色主题 + 默认跟随系统（手动切换已持久化）**：`Appearance { System, Light, Dark }` 进入协议 Snapshot，`lilt set-appearance --appearance …` 命令写入 `state.json`；原生重启后实测 `appearance=Light` 仍在；`WindowSet(appearance: app.appearance, palette: app.palette)` 实时切换；亮/暗 accent 分别做 4.5:1 对比度校正；`Bern.toml` 主题默认 `system`。原生最终构建实测手动 Light/Dark 切换与截图；系统跟随的真实 Windows 设置变更**未实测**（避免更改用户系统主题）。
 - [x] **设置页参考 Lazer**：设置总览改为两列带动态强调色图标块的大卡片 + “此刻的色调”专辑色 hero；外观子页改为标题=当前分区、说明 + 分组设置行（显示模式/当前强调色/字体）；设置页标题随当前分区变化。原生截图 `artifacts/native-ui-theme-20261225/`。
@@ -204,7 +209,7 @@
 - [x] **圆角补齐（可设项目）**：搜索分类、音乐库 tab、音乐库排序与外观显示模式的 Picker 全部用 `shape: capsule, style: chips`（独立胶囊）；不用 Bern 0.7.1 `style: segmented, shape: capsule`，因为实测暗色下选中项黑字叠白底不可读。
 - [~] **搜索框圆角未做（明确限制）**：Bern 0.7.1 的 `TextInput` 无圆角属性，`style!` 也不支持 TextInput；WinUI 原生 TextBox 仍是默认小圆角、方框可见。用户选择**撤回仅 WinUI 原生视图、保持跨平台一致**；其它平台也仍用普通 TextInput。不要声称此框已圆角。
 - [x] **音量弹层重做（由用户截图反馈触发）**：改为填满 Bern 240 DIP flyout 的横向卡（音量/百分比一行 + 横向滑条）；亮/暗均按真实原生控件打开并截图 `artifacts/native-ui-theme-20261225/volume-{light,dark}.png`。
-- [~] **未打新发行包**：README 已更新并引用新截图；旧 `docs/BETA-RELEASE.md` 是 beta.3 记录，未改写为 beta.4。Phase 1 后以 ADR 为准；最终打包/文档归档留待后续。
+- [~] **当时未打新发行包**（后已随后续版本发布）：README 已更新并引用新截图；旧 `docs/BETA-RELEASE.md` 是 beta.3 记录，未改写为 beta.4。Phase 1 后以 ADR 为准；最终打包/文档归档留待后续。
 - [ ] **下一会话**：按用户最新要求实现自有网易云 Lua、上传 GitHub 并发布 win+Android+Linux 第一个全平台 beta1；本轮已暂停，不把未完成的插件/发布写成完成。已确认 Python 可访问网易云公开搜索/详情/歌词/播放 URL 接口（`music.163.com`、`*.music.126.net`）；仓库当前无跨平台 HTTPS 传输，Android/Linux 的 `host.http` 仍不可用。
 
 ## 0.3 2026-12-24 测试版 0.3.0-beta.3：网易云插件、受限网络与 Lazer 参考 UI
@@ -283,48 +288,54 @@
 
 ## 1. 下一优先事项
 
-### A. 在线补全与在线音源（下一轮主线）
+### A. 在线能力与插件
 
-- [ ] **本地歌曲自动补全封面与歌词**：保守匹配同一首歌（标题/歌手/专辑/时长）、拒绝翻唱/钢琴版等；本地内嵌优先，缺失时才在线补全并写入本机缓存；关闭 Lua 后隐藏匹配得到的封面/歌词，只保留本地媒体。
-- [ ] 在线歌词来源（NetEase/LRCLIB 回退）与封面来源（iTunes 回退）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消；缓存与 LRU。
-- [ ] 在线歌单（如 6 张编辑歌单）与统一搜索中的在线结果（歌曲/专辑/艺术家/来源），进入同一队列与音乐库分类；与本地结果去重/标明来源。
-- [ ] 在线播放（30 秒试听或插件源流媒体）：直链过期只重解析一次、Range/缓存、失败回退本地。
-- [~] **Lua 真实音源插件**：已做 Lazer 风格离线子集（清单/包校验、通用 `call`、describe/search/lyrics/stream helper、沙箱、预算、VM 重建、包内 require、只读资源、storage 命名空间、离线 host 与 crypto 子集）；仍缺 ZIP 安装、真实 HTTP 与授权、UI/队列/音频接入。未来网络必须继续用白名单、DNS 后 `is_public_ip` 复核、跨域剥离头、超时/并发/内存限额，不要把现有策略助手当成已接线防护。
-- [ ] 保持「关掉 Lua = 纯本地播放器」：中止在途请求、阻断后续补全/在线搜索/播放、清空在线列表且不显示匹配媒体。当前测试版无在线请求，需在引入时一并实现并测试断言零请求。
-- [~] Lua 插件宿主超时/并发：单次 call/启动加载已有近似指令与墙钟预算、VM 超时重建，不再无限执行；但 `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`（最坏每插件可占到启动预算），也还没有独立 worker/崩溃隔离。
+- [x] 外部 Lua 插件接入（`sulafat.netease` 独立仓库）：公开搜索、歌词、取流、按会员等级封顶的音质选择、Cookie 登录入口；受限 HTTPS `host.http`（Windows WinHTTP）、网络授权弹窗、插件商店、插件卸载、Lua 控制台。
+- [~] **真实账号与联网回归**：真实 VIP/SVIP 音质提升与会员识别仅有离线单测（无真实凭据）；插件商店下载安装、检查更新、本地无歌词歌曲的在线歌词查找未做全量真实联网回归；写入类操作（歌单/收藏/评论/推荐/一起听等）未接 UI。
+- [ ] 登录入口扩展：把插件已实现的扫码/短信/密码登录与退出/导出 Cookie 接到账户页。
+- [ ] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）。
+- [ ] 在线歌词/封面来源回退（如第三方源）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消与缓存；保持「关掉插件 = 纯本地播放器」：中止在途请求、清空在线列表并断言零请求。
+- [~] Lua 插件宿主超时/并发：单次 call 有预算/墙钟与 VM 重建，但 `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`，无独立 worker/崩溃隔离。
+- [ ] 在线缓存 LRU/大小治理与跨重启续播在队列中的在线曲目（当前仅本地缓存副本且不持久化）。
 
 ### B. 原生体验收口
 
-- [ ] 侧栏选中项/英雄区/边缘使用与动态强调色一致的颜色（当前侧栏选中底为固定玫红，只有 accent 角色跟随）。
-- [ ] 歌单补充：从搜索/曲库多选加入、拖拽排序、说明编辑、删除二次确认；当前仅「添加当前播放」与上/下移按钮。
-- [ ] 搜索 `All` 页面只显示部分结果、无独立“查看全部”分页（各分类 tab 可看）；在线来源接入时补全。
-- [ ] 队列虚拟化与“原始顺序/加入顺序”排序恢复；当前仅按歌曲名/歌手名排序，无清零/清空队列按钮。
-- [~] 歌词页自动居中滚动与点击跳转（2026-12-25 工作树已改为全量歌词 + `ScrollView(scroll_to:)` + 点击 `seek`；无实机验收）；翻译合并、逐字 YRC/TTML 未做。
-- [ ] 键盘快捷键（空格播放/暂停、Ctrl+K 搜索等）；键盘焦点与 UIA 审计；100%/125%/150% 多尺寸截图矩阵；窗口最小宽度与右侧队列同时打开时的极端布局测试（1360 逻辑宽下当前已调窄栏宽但未逐页截图）。
+- [x] 队列/歌单拖拽排序、队列与歌单分页（50 首）、删除歌单二次确认、全量歌词跟随与点击跳转、专辑/艺术家分页（30 张）、曲目行收藏与“加入播放队列/歌单”菜单。
+- [ ] 歌单补充：从搜索/曲库多选加入、说明编辑；当前有“加入当前播放/曲目行加入歌单”。
+- [ ] 搜索 `All` 页面只显示部分结果、无独立“查看全部”分页（各分类 tab 可看）。
+- [ ] 队列虚拟化与“原始顺序/加入顺序”排序恢复；当前仅按歌曲名/歌手名排序，无清空队列按钮。
+- [ ] 翻译合并歌词、逐字 YRC/TTML。
+- [ ] 键盘快捷键（空格播放/暂停、Ctrl+K 搜索等）；键盘焦点与 UIA 审计；100%/125%/150% 多尺寸截图矩阵；窗口最小宽度与右侧队列同时打开时的极端布局测试。
 - [ ] 我喜欢/最近播放/每日推荐的更多排序与推荐策略（当前每日推荐为日期散列，不含听歌偏好）；加入“最近加入”首页区块可选。
+- [ ] 正在播放页/compact 布局的 Android 真机实拍与手感验收。
 
 ### C. 引擎、持久化与性能
 
 - [ ] 曲库索引缓存（按 mtime/大小增量）——当前每次启动都重新解析标签；扫描取消与进度百分比。
-- [ ] 封面缩略图/压缩与 LRU 清理——当前 1584 首缓存 466 MB 原图；解码封面主色只在加载当前曲目时进行（大图解码耗时/内存需测）。
-- [ ] 设置持久化补全：当前保存 `state.json`（收藏、加入/收藏时间、最近播放、歌单、音量）与 `lua.enabled`；播放模式、当前页/分页、外观偏好在重启后不保留（按需增加）。
-- [ ] 启动/空闲 10 分钟/连续播放切页后的 Working Set 与 Private 曲线；当前仅单点读数（101.7–111.1 MB WS）。设定明确内存/包体门禁（当前 exe ≈ 11.4 MB）并记录超预算复盘。
-- [ ] 持久化回归单测（重启后收藏/歌单/最近播放/音量保留）；当前仅手工重启验证（见 BETA-RELEASE §3）。
+- [x] 封面两级持久化缩略图（384/768px，2 个后台 Worker 有界调度、当前/相邻页优先、切页取消）与专辑聚类/分页；原图不再进入列表 UI。
+- [~] 缩略图缓存清理策略（LRU）；启动/空闲/连续播放后的 Working Set 与 Private 曲线仍为单点读数，需设内存/包体门禁。
+- [ ] 设置持久化补全：已保存收藏/加入与收藏时间/最近播放/歌单/音量/外观偏好/上次扫描文件夹/在线音质；播放模式、当前页/分页重启后不保留（按需增加）。
+- [ ] 持久化回归单测（重启后收藏/歌单/最近播放/音量保留）。
 - [ ] 播放格式矩阵（M4A/AAC/OGG/Opus 实听）、音频设备切换/独占/错误恢复；`seek` 边界与循环模式在结尾处的行为。
-- [ ] 全库扫描时同时重建多份 `album_entries` 的性能优化（发现、搜索、首页各调用一次）；艺术家分组每页重建；缓存派生列表。
+- [ ] 全库扫描时同时重建多份 `album_entries` 的性能优化；艺术家分组每页重建；缓存派生列表。
 
 ### D. 发行工程
 
-- [ ] MSI 安装器：Windows 现通过 Bern 原生 `setup.exe`（`lilt/Bern.toml` 的 `installer = "exe"`）交付；MSI（默认 `installer = "msi"`）此前在当前中文路径工作区因 makecab DDF 编码失败，绕过编码后 `msi_pack` 报 `MsiOpenDatabaseW` 1631，需要在 ASCII 构建目录/干净环境复查后才能提供 MSI。
-- [ ] 在另一台干净 Windows 机器解压运行（当前仅在开发机隔离数据目录+夹具库冒烟）；Win10 2004+ 单独验证。
-- [ ] 代码签名与 SmartScreen；版本号策略与更新器。
-- [ ] 将页面/冒烟测试进一步自动化（当前脚本覆盖扫描、播放进度、暂停/继续、Lua 开关+清单、截图；侧栏切页、收藏、歌单、队列、动态色板与重启持久化目前手工或 CLI 验证）。
-- [ ] 若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名），最新 `v0.3.4-rc1` 19 资产已发布。
+- [ ] MSI 安装器：当前用 Bern 原生 `setup.exe`（`installer = "exe"`）；MSI 此前在中文路径工作区因 makecab DDF 编码与 MSI 1631 失败，需在 ASCII 构建目录复查。
+- [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
+- [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
+- [ ] 将页面/冒烟测试进一步自动化；若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
+
+### E. 等待用户决定
+
+- [ ] **外观 DPI 缩放**：Bern 0.7.1 无运行时 UI 缩放/字号缩放 API，系统 DPI 已自动跟随；是否接受仅“跟随系统”或改用分页/重载方案。
+- [ ] **播放引擎**：当前为本机 Rust 引擎（Symphonia 解码 + rubato 重采样 + cpal 输出），在线插件解析后走同一引擎；是否更换。
 
 ## 2. 上下文重启后的第一件事
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）已集中到 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；`README.md` 是人类向概览，不再承载工程细节。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；测试基线为 60 通过 / 2 ignored live、`bern check` 19 components/1 window、release 构建通过。
-- 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`，不要把 `legacy-desktop/` 接回构建或交付。
-- **重启 context 后的下一步**见 `AGENTS.md` §8 第 5 条：真实账号 Cookie 登录分支仍未验证；优先手动验收登录，再扩展登录方式、歌单/收藏写入与在线队列切歌等。下一步任务清单见本文件 §1。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线为 **92 passed / 2 ignored**、`bern check` 双端 **31 components / 1 window**、release 构建通过（详见 `AGENTS.md` §7）。
+- 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已于 2026-12-27 移除，不要重新接回构建或交付。
+- **重启 context 后的下一步**见 `AGENTS.md` §8 第 5 条：等待用户决定外观 DPI 与播放引擎方向；补 Android 真机验证；有真实账号时验收登录态、VIP/SVIP 音质与更多联网插件操作。下一步任务清单见本文件 §1。
