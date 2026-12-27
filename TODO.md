@@ -7,7 +7,7 @@
 
 ## 2026-12-27 清理 clippy 警告并接入 cargo-deny 检查
 
-- [~] **[FEAT-025] 接入 `cargo deny` 依赖审计配置**：新增 `lilt/deny.toml` 许可白名单（0BSD、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2-Clause、BSD-3-Clause、GPL-3.0-or-later、MIT、MPL-2.0、Unicode-3.0、Unlicense、Zlib）；`.tools/cargo` 安装 `cargo-deny 0.22.3`。验证：`cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok`（仅 duplicate 版本 warning，退出码 0）；**未接入 CI**。
+- [~] **[FEAT-025] 接入 `cargo deny` 依赖审计配置**：新增 `lilt/deny.toml` 许可白名单（0BSD、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2-Clause、BSD-3-Clause、GPL-3.0-or-later、MIT、MPL-2.0、Unicode-3.0、Unlicense、Zlib）；`.tools/cargo` 安装 `cargo-deny 0.22.3`。验证：`cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok`（仅 duplicate 版本 warning，退出码 0）；另装 `cargo-audit 0.23.0`，`cargo audit` 为 **0 vulnerability / 9 unmaintained warning**（chrono、paste、ttf-parser、zbus_names、zvariant 等，均无可用修复升级），退出码 0；**未接入 CI**。
 - [x] **[FIX-028] 修复 clippy `-D warnings` 45 处失败**：`lilt-audio` 修复 `unnecessary_unwrap` 与 `collapsible_if`（2 处）；`lilt-backend` 自动修复 39 处、手工修复 5 处（`too_many_arguments` allow、`repeat_n`、去多余括号、`sort_by_key`+`Reverse`、`clamp`）。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 通过，离线 `cargo test --locked --offline --workspace` **109 passed / 3 ignored**（无新增单测）。
 
 ## 2026-12-27 账户登录平台选择与长链接二维码修复（预览待确认）
