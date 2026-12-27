@@ -5,6 +5,20 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 发布 v0.4.1-alpha.2
+
+- [~] **发布 v0.4.1-alpha.2**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.2`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.2 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.md`。验证：`cargo fmt --all --check`、离线 `cargo test --workspace` **100 passed / 2 ignored**、`cargo check -p lilt-ui`、`cargo check --target aarch64-linux-android -p lilt-core`、双端 `bern check` **42 components / 1 window**、Windows release 构建通过；实拍与 SMTC 实测见 `docs/BETA-RELEASE.md`。**Android 真机未测；CI 结果待完成。**
+## 2026-12-27 接入 Lyricify Fusion（SMTC）与 Android 系统媒体控件
+
+- [~] **[FEAT-015] 系统媒体控件（SMTC / Android MediaSession）**：`LiltEngine` 接入 `bern::now_playing`，同步标题/歌手/专辑/封面/时长/进度/播放状态/喜欢；Windows 播放中每秒刷新 SMTC 时间轴；`wake()` 处理系统 Play/Pause/Toggle/Next/Previous/Seek/Like 回控。验证：Windows 原生隔离实例 SMTC 会话正确显示并推进（2.3s→5.5s），暂停/继续/seek 60s/下一首回控与 CLI 状态一致；Lyricify Fusion 使用同一 SMTC 通道（本机已安装，未驱动其 UI 截图）；Android `cargo check --target aarch64-linux-android -p lilt-core` 与清单媒体服务检查通过；全量离线测试 **100 passed / 2 ignored**、双端 `bern check` **42 components / 1 window**、Windows release 构建通过；**未在 Android 真机/模拟器复测通知/锁屏/耳机键；已确认，纳入 v0.4.1-alpha.2**。
+
+## 2026-12-27 正在播放页对齐预览与 Android 紧凑布局修复（已确认，v0.4.1-alpha.2）
+
+- [~] **[FEAT-014] 宽屏正在播放页 `large` 档位**：`[layouts] expanded_below = 1800`，`now_layout` 增加 `Layout(size: large)`（540 封面、50/60 标题、46/64 歌词、27/40 译文）；所有 `window.expanded` 判断兼容 `window.large`。验证：Windows 原生隔离实例 2582×1437 实拍 `artifacts/native-now-playing-20261227/now-playing-large-dark.png`；双端 `bern check` **42 components / 1 window**；离线测试 **99 passed / 2 ignored**；已确认，纳入 v0.4.1-alpha.2。
+- [~] **[FIX-014] 桌面正在播放页对齐预览**：expanded/medium 全幅隐藏侧栏与返回按钮，封面 400、标题 36/44、单行动作、歌词栏 640、歌词 34/48、译文 20/30、行距 28、遮罩 0.82、来源随歌词滚动并隐藏滚动条；compact 使用 260 封面与紧凑字号。验证：Windows 原生实拍 `artifacts/native-now-playing-20261227/now-playing-expanded-dark.png`；`cargo fmt --all --check`、离线测试 **99 passed / 2 ignored**、`cargo check -p lilt-ui`、双端 `bern check` 与 Windows release 构建通过；**未在 Android 真机复测；已确认，v0.4.1-alpha.2**。
+- [~] **[FIX-015] Android 0.4.1 紧凑布局修复**：搜索页顶部与在线结果标题在 compact 下纵向堆叠，修复“在线来源”竖排与状态重叠；播放页 compact 改圆形返回按钮与紧凑封面/歌词字号。验证：`bern check --target android` 与 `cargo check -p lilt-ui` 通过；**未真机/模拟器截图复测；已确认，v0.4.1-alpha.2**。
+- [x] **路径限制规则**：`AGENTS.md` §1 写入“路径长度硬约束（约 100 字节）”，隔离实例统一放短 ASCII 路径并先以 `lilt.exe state` 确认存活。
+
 ## 2026-12-27 清理 CI 编译警告
 
 - [x] **[FIX-013] 清理 CI（Linux/Android）编译警告**：`lilt-lua/src/host.rs` `features()` 非 Windows 下 `mut` 无效（`#[cfg_attr(not(windows), allow(unused_mut))]`）；`lilt-audio/src/lib.rs` 删除未构造的 `AudioCommand::SetVolume` 及 match 分支、未读取的 `Playback.input_rate` 字段，仅单测使用的 `ring_rate` 字段与 `rate()` 标为 `#[cfg(test)]`；`lilt-backend/src/lib.rs` 去掉多余 `mut matches`。验证：CI run `52058161515` 已完成 job 日志仅有这 5 个警告；`cargo fmt --all --check` 通过；离线 `cargo test --workspace` **99 passed / 2 ignored**；`cargo check --target aarch64-linux-android -p lilt-audio -p lilt-lua -p lilt-backend` 无警告通过；**未推送触发新 CI 复验**。
