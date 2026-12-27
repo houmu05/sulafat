@@ -307,6 +307,12 @@ delegate_commands! {
     fn set_sort(key: SortKey);
     fn set_settings_section(section: SettingsSection);
     fn set_appearance(appearance: Appearance);
+    fn set_borderless_window(enabled: bool);
+    fn window_minimize();
+    fn window_toggle_maximize();
+    fn window_close_main();
+    fn set_exit_minimize(enabled: bool);
+    fn cancel_exit_prompt();
     fn set_online_quality(quality: OnlineQuality);
     fn scan(folder: String);
     fn scan_document(folder: MediaSource);

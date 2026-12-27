@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const PAGE_SIZE: usize = 50;
@@ -346,6 +346,11 @@ struct Persist {
     #[serde(default)]
     appearance: Option<String>,
     #[serde(default)]
+    borderless_window: bool,
+    /// None until the first exit asks; true = minimize to tray, false = quit.
+    #[serde(default)]
+    exit_minimize: Option<bool>,
+    #[serde(default)]
     online_quality: Option<String>,
     /// Installed plugin ids the user switched off in Settings > Lua plugins.
     #[serde(default)]
@@ -571,6 +576,11 @@ pub struct Backend {
     current_lyrics: Vec<LyricEntry>,
     lyric_cursor: i64,
     lua_enabled: bool,
+    window_mode_synced: Option<bool>,
+    window_sync_scheduled: bool,
+    exit_prompt_open: bool,
+    main_window_seen_open: bool,
+    exit_quit_at: Option<Instant>,
     persist: Persist,
     favorites: HashSet<String>,
     selected_album: String,
@@ -1766,6 +1776,12 @@ impl Default for Backend {
                 mode_label: "列表循环".into(),
                 play_mode: PlaybackMode::RepeatAll,
                 appearance: Appearance::System,
+                borderless_window: false,
+                borderless_window_supported: cfg!(target_os = "windows"),
+                window_maximized: false,
+                exit_minimize: false,
+                exit_choice_pending: false,
+                tray_supported: !cfg!(target_os = "android"),
                 online_quality: OnlineQuality::Exhigh,
                 library_count: "曲库为空".into(),
                 page_label: "第 1 / 1 页".into(),
@@ -1864,6 +1880,11 @@ impl Default for Backend {
             current_lyrics: Vec::new(),
             lyric_cursor: -2,
             lua_enabled: false,
+            window_mode_synced: Some(false),
+            window_sync_scheduled: false,
+            exit_prompt_open: false,
+            main_window_seen_open: false,
+            exit_quit_at: None,
             persist: Persist::default(),
             favorites: HashSet::new(),
             selected_album: String::new(),
@@ -2035,9 +2056,11 @@ impl Backend {
         }
         self.initialized = true;
         if let Some(native) = bern::wake::waker() {
+            let wake_waker = native.clone();
             self.wake = Some(Arc::new(move || {
-                let _ = native.wake();
+                let _ = wake_waker.wake();
             }));
+            start_window_watcher(native);
         }
         self.persist = load_persist();
         self.favorites = self.persist.favorites.iter().cloned().collect();
@@ -2066,6 +2089,23 @@ impl Backend {
         }
         if let Some(key) = self.persist.appearance.as_deref() {
             self.state.appearance = appearance_from_key(key);
+        }
+        self.state.borderless_window =
+            self.persist.borderless_window && self.state.borderless_window_supported;
+        if self.state.tray_supported {
+            match self.persist.exit_minimize {
+                Some(enabled) => {
+                    self.state.exit_minimize = enabled;
+                    self.state.exit_choice_pending = false;
+                }
+                None => {
+                    self.state.exit_minimize = false;
+                    self.state.exit_choice_pending = true;
+                }
+            }
+        } else {
+            self.state.exit_minimize = false;
+            self.state.exit_choice_pending = false;
         }
         if let Some(key) = self.persist.online_quality.as_deref() {
             self.state.online_quality = online_quality_from_key(key);
@@ -2567,12 +2607,13 @@ impl Backend {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, item) in self.library.iter().enumerate() {
             groups
-                .entry(item.track.display_artist().to_string())
+                .entry(artist_group_key(item.track.display_artist()))
                 .or_default()
                 .push(index);
         }
         let mut entries: Vec<(String, Vec<usize>, ArtistRow)> = Vec::new();
-        for (name, indices) in groups {
+        for (_, indices) in groups {
+            let name = artist_display_name(&self.library, &indices);
             let cover_index = indices
                 .iter()
                 .copied()
@@ -3171,11 +3212,12 @@ impl Backend {
     fn build_artist_detail(&mut self) {
         self.clear_list_state();
         self.filtered.clear();
+        let selected_key = artist_group_key(&self.selected_artist);
         let mut indices: Vec<usize> = self
             .library
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.track.display_artist() == self.selected_artist)
+            .filter(|(_, item)| artist_group_key(item.track.display_artist()) == selected_key)
             .map(|(index, _)| index)
             .collect();
         if indices.is_empty() {
@@ -3195,7 +3237,15 @@ impl Backend {
         let album_entries: Vec<(Vec<usize>, AlbumCard)> = self
             .album_entries()
             .into_iter()
-            .filter(|(_, _, card)| card.artist == self.selected_artist)
+            .filter(|(_, album_indices, card)| {
+                artist_group_key(&card.artist) == selected_key
+                    || album_indices.iter().any(|&i| {
+                        let item = &self.library[i];
+                        artist_group_key(item.track.display_artist()) == selected_key
+                            || (!item.album_artist.trim().is_empty()
+                                && artist_group_key(&item.album_artist) == selected_key)
+                    })
+            })
             .take(MAX_ALBUM_CARDS)
             .map(|(_, indices, card)| (indices, card))
             .collect();
@@ -7081,6 +7131,86 @@ fn cluster_same_title(library: &[IndexedTrack], indices: &[usize]) -> Vec<Vec<us
         .collect()
 }
 
+fn artist_group_key(text: &str) -> String {
+    let normalized = lilt_domain::normalize(text);
+    let mut tokens: Vec<String> = normalized
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ',' | '，'
+                        | '、'
+                        | '/'
+                        | '／'
+                        | '&'
+                        | '＆'
+                        | ';'
+                        | '；'
+                        | '|'
+                        | '｜'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '·'
+                        | '・'
+                        | '×'
+                        | '-'
+                        | '_'
+                )
+        })
+        .map(|raw| {
+            raw.trim_matches(|ch: char| {
+                matches!(ch, '.' | '\'' | '`' | '"' | '“' | '”' | '‘' | '’')
+            })
+            .to_string()
+        })
+        .filter(|token| !token.is_empty())
+        .filter(|token| {
+            !matches!(
+                token.as_str(),
+                "feat" | "featuring" | "ft" | "and" | "the" | "with"
+            )
+        })
+        .collect();
+    if tokens.is_empty() {
+        return normalized;
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens.join("|")
+}
+
+fn artist_has_separator(name: &str) -> bool {
+    name.chars().any(|ch| {
+        matches!(
+            ch,
+            ',' | '，' | '、' | '/' | '／' | '&' | '＆' | ';' | '；' | '|' | '｜'
+        )
+    })
+}
+
+fn artist_display_name(library: &[IndexedTrack], indices: &[usize]) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &index in indices {
+        let raw = library[index].track.display_artist().trim().to_string();
+        if !raw.is_empty() {
+            *counts.entry(raw).or_default() += 1;
+        }
+    }
+    let mut variants: Vec<(String, usize)> = counts.into_iter().collect();
+    variants.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| artist_has_separator(&b.0).cmp(&artist_has_separator(&a.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    variants
+        .into_iter()
+        .next()
+        .map(|(name, _)| name)
+        .unwrap_or_else(|| "未知艺术家".to_string())
+}
+
 fn artist_tokens(text: &str) -> HashSet<String> {
     let normalized = lilt_domain::normalize(text);
     let mut out = HashSet::new();
@@ -7228,6 +7358,177 @@ fn describe_plugin(value: &serde_json::Value) -> String {
     }
 }
 
+static WINDOW_WATCHER: OnceLock<()> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+mod native_window {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    const SW_MINIMIZE: i32 = 6;
+    const SW_MAXIMIZE: i32 = 3;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+        fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
+        fn IsZoomed(hwnd: Hwnd) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
+    }
+
+    fn main_hwnd() -> Option<Hwnd> {
+        let class: Vec<u16> = "BernWindow\0".encode_utf16().collect();
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        (!hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0).then_some(hwnd)
+    }
+
+    pub fn minimize() {
+        if let Some(hwnd) = main_hwnd() {
+            unsafe {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+
+    pub fn toggle_maximize() {
+        if let Some(hwnd) = main_hwnd() {
+            let zoomed = unsafe { IsZoomed(hwnd) } != 0;
+            unsafe {
+                ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+            }
+        }
+    }
+
+    pub fn is_maximized() -> bool {
+        main_hwnd().is_some_and(|hwnd| unsafe { IsZoomed(hwnd) } != 0)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod native_window {
+    pub fn minimize() {}
+    pub fn toggle_maximize() {}
+    pub fn is_maximized() -> bool {
+        false
+    }
+}
+
+fn main_window_signature() -> (bool, bool, bool, bool) {
+    (
+        bern::window::is_open("main"),
+        bern::window::is_open("main_borderless"),
+        bern::window::is_open("exit_prompt"),
+        native_window::is_maximized(),
+    )
+}
+
+fn start_window_watcher(waker: bern::wake::Waker) {
+    if WINDOW_WATCHER.set(()).is_err() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("lilt-window-watch".into())
+        .spawn(move || {
+            let mut last = main_window_signature();
+            loop {
+                thread::sleep(Duration::from_millis(120));
+                let next = main_window_signature();
+                if next != last {
+                    last = next;
+                    if !waker.wake() {
+                        break;
+                    }
+                }
+            }
+        });
+}
+
+impl Backend {
+    fn schedule_window_sync_wake(&mut self) {
+        if self.window_sync_scheduled {
+            return;
+        }
+        let Some(waker) = bern::wake::waker() else {
+            return;
+        };
+        self.window_sync_scheduled = true;
+        let _ = std::thread::Builder::new()
+            .name("lilt-window-sync".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                waker.wake();
+            });
+    }
+
+    fn sync_window_mode(&mut self) {
+        let desired = self.state.borderless_window && self.state.borderless_window_supported;
+        let (target, other) = if desired {
+            ("main_borderless", "main")
+        } else {
+            ("main", "main_borderless")
+        };
+        let target_open = bern::window::is_open(target);
+        let other_open = bern::window::is_open(other);
+        if self.window_mode_synced == Some(desired) {
+            if !other_open {
+                return;
+            }
+            if !target_open {
+                bern::window::open(target);
+            }
+            bern::window::close(other);
+        } else if target_open && !other_open {
+            self.window_mode_synced = Some(desired);
+            return;
+        } else {
+            if !target_open {
+                bern::window::open(target);
+            }
+            if other_open {
+                bern::window::close(other);
+            }
+        }
+        self.window_mode_synced = None;
+        self.schedule_window_sync_wake();
+    }
+
+    fn sync_exit_prompt(&mut self) {
+        if let Some(at) = self.exit_quit_at {
+            if Instant::now() >= at {
+                self.exit_quit_at = None;
+                if self.exit_prompt_open {
+                    self.exit_prompt_open = false;
+                    bern::window::close("exit_prompt");
+                }
+            } else {
+                self.schedule_window_sync_wake();
+            }
+        }
+        if !self.state.tray_supported {
+            return;
+        }
+        let main_open = bern::window::is_open("main") || bern::window::is_open("main_borderless");
+        if !self.state.exit_choice_pending {
+            self.main_window_seen_open = main_open;
+            return;
+        }
+        if main_open {
+            self.main_window_seen_open = true;
+            if self.exit_prompt_open {
+                self.exit_prompt_open = false;
+                bern::window::close("exit_prompt");
+            }
+        } else if self.main_window_seen_open
+            && !self.exit_prompt_open
+            && self.exit_quit_at.is_none()
+        {
+            self.exit_prompt_open = true;
+            bern::window::open("exit_prompt");
+        }
+    }
+}
+
 impl lilt::Engine for Backend {
     fn state(&self) -> &Snapshot {
         &self.state
@@ -7235,6 +7536,10 @@ impl lilt::Engine for Backend {
 
     fn wake(&mut self) {
         self.ensure_initialized();
+        self.window_sync_scheduled = false;
+        self.sync_window_mode();
+        self.sync_exit_prompt();
+        self.state.window_maximized = native_window::is_maximized();
         while let Ok(result) = self.scan_rx.try_recv() {
             self.state.scanning = false;
             match result {
@@ -7432,6 +7737,84 @@ impl lilt::Commands for Backend {
             self.persist.appearance = Some(key);
             self.save_persist();
         }
+        Ok(())
+    }
+
+    fn set_borderless_window(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let enabled = enabled && self.state.borderless_window_supported;
+        self.state.borderless_window = enabled;
+        if self.persist.borderless_window != enabled {
+            self.persist.borderless_window = enabled;
+            self.save_persist();
+        }
+        self.sync_window_mode();
+        Ok(())
+    }
+
+    fn window_minimize(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        native_window::minimize();
+        Ok(())
+    }
+
+    fn window_toggle_maximize(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        native_window::toggle_maximize();
+        self.state.window_maximized = native_window::is_maximized();
+        Ok(())
+    }
+
+    fn window_close_main(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if bern::window::is_open("main_borderless") {
+            bern::window::close("main_borderless");
+        } else if bern::window::is_open("main") {
+            bern::window::close("main");
+        }
+        Ok(())
+    }
+
+    fn set_exit_minimize(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.state.tray_supported {
+            self.state.exit_minimize = false;
+            self.state.exit_choice_pending = false;
+            return Ok(());
+        }
+        self.state.exit_minimize = enabled;
+        self.state.exit_choice_pending = false;
+        let value = Some(enabled);
+        if self.persist.exit_minimize != value {
+            self.persist.exit_minimize = value;
+            self.save_persist();
+        }
+        if self.exit_prompt_open {
+            if enabled {
+                self.exit_prompt_open = false;
+                bern::window::close("exit_prompt");
+            } else {
+                // Let the tray icon hide from the published snapshot before
+                // closing the prompt, so closing the last window really quits.
+                self.exit_quit_at = Some(Instant::now() + Duration::from_millis(260));
+                self.schedule_window_sync_wake();
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_exit_prompt(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.exit_prompt_open = false;
+        self.exit_quit_at = None;
+        let target = if self.state.borderless_window && self.state.borderless_window_supported {
+            "main_borderless"
+        } else {
+            "main"
+        };
+        bern::window::open(target);
+        bern::window::close("exit_prompt");
+        self.main_window_seen_open = true;
         Ok(())
     }
 
@@ -10516,6 +10899,45 @@ mod tests {
     }
 
     #[test]
+    fn borderless_window_defaults_off_and_round_trips_persist() {
+        let mut backend = Backend::default();
+        assert!(!backend.publish_snapshot().borderless_window);
+        assert_eq!(
+            backend.publish_snapshot().borderless_window_supported,
+            cfg!(target_os = "windows")
+        );
+        let saved = Persist {
+            borderless_window: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: Persist = serde_json::from_str(&json).unwrap();
+        assert!(restored.borderless_window);
+        let legacy: Persist = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.borderless_window);
+    }
+
+    #[test]
+    fn exit_minimize_choice_defaults_pending_and_round_trips_persist() {
+        let mut backend = Backend::default();
+        let snapshot = backend.publish_snapshot();
+        assert!(!snapshot.exit_minimize);
+        assert!(!snapshot.exit_choice_pending);
+        assert_eq!(snapshot.tray_supported, !cfg!(target_os = "android"));
+        for value in [true, false] {
+            let saved = Persist {
+                exit_minimize: Some(value),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&saved).unwrap();
+            let restored: Persist = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.exit_minimize, Some(value));
+        }
+        let legacy: Persist = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.exit_minimize, None);
+    }
+
+    #[test]
     fn appearance_defaults_to_follow_system_and_round_trips_persist() {
         let mut backend = Backend::default();
         assert!(matches!(
@@ -10728,6 +11150,70 @@ mod tests {
         <Backend as lilt::Commands>::move_queue_at(&mut backend, 2, -1).unwrap();
         assert_eq!(backend.queue.current_index(), Some(1));
         assert_eq!(backend.queue.current().unwrap().title, "Z");
+    }
+
+    #[test]
+    fn same_artist_tag_variants_merge_into_one_entry_and_detail() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut spaced = test_track("1", "Song One");
+        spaced.artist = "Avicii Martin Garrix Simon Aldred".into();
+        spaced.album = "Album One".into();
+        let mut comma = test_track("2", "Song Two");
+        comma.artist = "Avicii,Martin Garrix,Simon Aldred".into();
+        comma.album = "Album Two".into();
+        let mut collab_spaced = test_track("3", "Song Three");
+        collab_spaced.artist = "Bao The Whale Overspace".into();
+        collab_spaced.album = "Album Three".into();
+        let mut collab_comma = test_track("4", "Song Four");
+        collab_comma.artist = "Bao The Whale,Overspace".into();
+        collab_comma.album = "Album Four".into();
+        let mut other = test_track("5", "Song Five");
+        other.artist = "Andrew Prahlow".into();
+        other.album = "Album Five".into();
+        backend.library = vec![
+            test_indexed(spaced),
+            test_indexed(comma),
+            test_indexed(collab_spaced),
+            test_indexed(collab_comma),
+            test_indexed(other),
+        ];
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+
+        let entries = backend.artist_entries();
+        assert_eq!(entries.len(), 3);
+        let avicii = entries
+            .iter()
+            .find(|(_, _, row)| row.name.contains("Avicii"))
+            .expect("merged Avicii entry");
+        assert_eq!(avicii.2.name, "Avicii,Martin Garrix,Simon Aldred");
+        assert_eq!(avicii.2.count, "2 首");
+        assert_eq!(avicii.2.album_count, "2 张专辑");
+        let collab = entries
+            .iter()
+            .find(|(_, _, row)| row.name.contains("Bao The Whale"))
+            .expect("merged collaboration entry");
+        assert_eq!(collab.2.name, "Bao The Whale,Overspace");
+        assert_eq!(collab.2.count, "2 首");
+
+        backend.selected_artist = avicii.2.name.clone();
+        backend.build_artist_detail();
+        assert_eq!(backend.filtered, vec![0, 1]);
+        assert_eq!(backend.state.artist_meta, "2 首歌曲 · 2 张专辑");
+        assert_eq!(
+            backend
+                .state
+                .albums
+                .iter()
+                .map(|album| album.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Album One", "Album Two"]
+        );
     }
 
     #[test]

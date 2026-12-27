@@ -5,6 +5,34 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 移动端 compact 静态预览图
+
+- [~] **移动端 compact 布局静态预览**：新增 `vibe_images/sulafat-android-compact-preview.png`（源 `sulafat-android-compact-mockup.html`），展示音乐库顶部分类 Picker、迷你播放条、底部五 Tab 与正在播放 compact 页（含透明返回按钮/音质胶囊）；**HTML 静态渲染，非 Android 真机/模拟器截图**。
+
+## 2026-12-27 艺术家合并与播放页沉浸顶栏修复
+
+- [~] **[FIX-021] 相同艺术家不同标签写法合并**：`artist_entries` 按 `artist_group_key` 归一化词集合分组，合并逗号/空格等分隔符差异的重复艺术家；`artist_display_name` 选取代表写法；艺术家详情歌曲与专辑过滤同步按组键匹配；新增单测 `same_artist_tag_variants_merge_into_one_entry_and_detail`。验证：离线测试 **108 passed / 2 ignored**（backend 46）、`cargo fmt --all --check`；**未在真实曲库界面复测**。
+- [~] **[FIX-022] 无边框播放页顶部黑条改沉浸**：`now_page` 接收 `borderless`，在 `now_stage` 背景层上方内容列顶部放透明 `window_titlebar`，背景全幅透出、内容下移避免遮挡；修正浮层错位到中部的问题。预览图 `vibe_images/sulafat-now-playing-immersive-preview.png`（WAV 夹具实拍，无封面）。验证：离线测试 **108 passed / 2 ignored**、`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实测按钮在右上角且背景全幅；**未用带封面曲目复核模糊背景透出**。
+- [~] **[FIX-023] 窗口控制按钮改透明/跟随主题**：`IconButton.winctl` 移除固定背景/边框/hover/pressed，仅保留主题前景色与圆形圆角，使用 Bern subtle 透明样式（静止无底、悬停淡色圆形高亮）。验证：`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实拍播放页与外观页按钮透明、悬停高亮；**未用真实带封面曲目复核彩色背景对比度**。
+- [~] **[FIX-024] 播放页返回按钮改透明/跟随主题**：`IconButton.now_back` 移除固定背景/边框/hover/pressed，仅保留主题前景色与圆角，使用 Bern subtle 透明样式。验证：`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实拍返回按钮透明。
+- [~] **[FIX-025] 播放页音质控件改为透明胶囊菜单**：`now_actions`/`now_actions_stacked` 的 `Picker` 换成 `Menu(style: icon, shape: capsule)`（“{quality} ▾”动态标签 + 五个音质 `MenuItem` + `checked`），静止透明、悬停高亮、跟随主题。验证：`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实拍预览 `vibe_images/sulafat-now-playing-immersive-preview.png`；**未打开菜单逐项点击复核**。
+
+## 2026-12-27 侧栏主导航调整（待确认）
+
+- [~] **[FEAT-021] 放大 Sulafat 品牌并把“我喜欢 / 专辑 / 艺术家”移到左侧主菜单**：侧栏品牌 `font_size: 30`；`sidebar`/`nav_rail` 新增“我喜欢、专辑、艺术家”一级入口并用 `set_library_tab` 直达；音乐库主入口固定 `Tracks`；各入口独立高亮；桌面音乐库页移除二级分类 Picker，标题随 `library_tab` 显示；移动端 compact 保留顶部分类 Picker。预览图 `vibe_images/sulafat-sidebar-library-nav-preview.png`（原生实拍，**待用户确认**）。验证：离线测试 **107 passed / 2 ignored**、`cargo fmt --all --check`、双端 `bern check` **48 components / 3 windows**、Windows release 构建通过；隔离实例实测点击 `sidebar.nav_favorites` 生效、选中态与标题正确；**未在 Android 真机/模拟器复核**。
+
+## 2026-12-27 无边框窗口自绘集成顶栏（待确认）
+
+- [~] **[FEAT-020] 无边框窗口自绘集成顶栏**：`main_borderless` 改为 `chrome: borderless`，新增 `window_titlebar`（`WindowDragArea` + 主内容列顶部 56px 集成条，右侧简洁线框最小化/最大化/还原/关闭图标，扁平 `winctl` 样式）；侧栏 `sidebar`/`nav_rail` 与品牌区保持原样；协议/后端新增 `Snapshot.window_maximized`、`window_minimize()`/`window_toggle_maximize()`/`window_close_main()` 与 Windows `native_window` 控制（`borderless_window_supported` 仅 Windows）。预览图 `vibe_images/sulafat-borderless-integrated-preview.png`（原生实拍，**待用户确认**）。验证：离线测试 **107 passed / 2 ignored**（backend 45）、`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实测最大化/还原状态与图标切换、最小化/激活恢复、自定义关闭触发退出询问；**未真实鼠标拖动/边缘缩放验证**。
+
+## 2026-12-27 退出时最小化（待确认）
+
+- [~] **[FEAT-019] 退出时最小化 / 首次退出询问 / 设置可改**：协议新增 `Snapshot.exit_minimize`/`exit_choice_pending`/`tray_supported` 与 `set_exit_minimize(enabled)`、`cancel_exit_prompt()`；`Persist.exit_minimize: Option<bool>` 持久化（`None` 待询问）；后端新增 `start_window_watcher`（120ms 轮询窗口状态唤醒）、`sync_exit_prompt`：首次待选择时关闭主窗口后打开 `exit_prompt` 询问窗，选“最小化到系统托盘”驻留托盘、选“直接退出”隐藏托盘后延迟关闭询问窗退出、取消恢复主窗口；UI 新增 `StatusItem(shown: exit_choice_pending || exit_minimize)`、`exit_prompt` 工具窗与 `exit_prompt_page`、外观设置 `minimize_on_exit_toggle` 开关行（Android 隐藏）；预览图 `vibe_images/sulafat-exit-minimize-preview.png`、`vibe_images/sulafat-window-options-preview.png`（原生实拍，**界面待用户确认**）。验证：离线 `cargo test --workspace` **107 passed / 2 ignored**（backend 45）、`cargo fmt --all --check`、双端 `bern check` **44 components / 3 windows**、Windows release 构建通过；隔离实例原生实测首次关闭弹询问窗、取消恢复、最小化驻留托盘、直接退出、重启持久化，以及 FEAT-018 无边框切换与托盘恢复联动均通过；**未验证真实鼠标点击托盘图标/右键菜单与询问窗标题栏关闭按钮**。
+
+## 2026-12-27 无边框窗口开关（待确认）
+
+- [~] **[FEAT-018] 设置→外观“开启无边框窗口 / 关闭后使用系统原生窗口边框和标题栏”**：协议新增 `Snapshot.borderless_window`/`borderless_window_supported` 与 `set_borderless_window(enabled)`；`Persist.borderless_window` 持久化；后端在 `main`（标准边框）与 `main_borderless`（Bern `chrome: unified` 应用内统一标题栏）两个窗口间通过 `bern::window::{open,close,is_open}` 切换并带 120ms 重试补醒；`app_shell` 抽为两窗口共用组件，外观页新增 `borderless_window_toggle` 开关行（Android 隐藏）。预览图 `vibe_images/sulafat-borderless-window-preview.png`（**界面待用户确认**）。验证：离线 `cargo test --workspace` **106 passed / 2 ignored**（backend 44）、`cargo fmt --all --check`、双端 `bern check` **43 components / 2 windows**、Windows release 构建通过；**未原生实测**（本机已有运行中的 `lilt.exe` 占用单实例互斥锁，未终止用户进程；切换窗口会重置未提交会话草稿）。
+
 ## 2026-12-27 二维码登录 RS 纠错码修复
 
 - [~] **[FIX-020] 登录二维码无法识别**：`lilt/lilt-backend/src/lib.rs` 的 `qr_generate_matrix` 的 Version 5-L Reed-Solomon 纠错码生成多项式系数索引方向写反，数据码字正确但 26 字节纠错码全错（解码截图 URL 数据区正确、RS 校验子 25/26 非零），标准扫码器因此拒识；抽出 `qr_reed_solomon(data, ecc_len)` 按标准 LFSR 修复并新增标准向量回归断言。验证：离线 `cargo test --locked --offline --workspace` **105 passed / 2 ignored**、`cargo fmt --all --check` 通过，独立 Python 校验修复后码字 26 个校验子全零；**未在原生应用内重新生成二维码并用手机实测扫码**。

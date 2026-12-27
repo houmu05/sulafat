@@ -461,6 +461,18 @@ pub mod lilt {
         pub play_mode: PlaybackMode,
         /// Light/dark preference; System follows the platform setting.
         pub appearance: Appearance,
+        /// Whether the desktop window uses the frameless integrated title bar.
+        pub borderless_window: bool,
+        /// Whether this platform supports toggling the desktop window chrome.
+        pub borderless_window_supported: bool,
+        /// Whether the main window is currently maximized.
+        pub window_maximized: bool,
+        /// Whether closing the main window minimizes to the system tray.
+        pub exit_minimize: bool,
+        /// True until the user chooses what closing the main window does.
+        pub exit_choice_pending: bool,
+        /// Whether the system tray and minimize-on-exit choice are available.
+        pub tray_supported: bool,
         /// Preferred online audio quality; the gateway clamps it by membership.
         pub online_quality: OnlineQuality,
         #[content]
@@ -591,6 +603,18 @@ pub mod lilt {
         fn set_settings_section(&mut self, section: SettingsSection) -> Result<(), CommandError>;
         /// Choose a light/dark appearance or follow the system setting.
         fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError>;
+        /// Switch between the frameless integrated window chrome and the native frame.
+        fn set_borderless_window(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Minimize the main window.
+        fn window_minimize(&mut self) -> Result<(), CommandError>;
+        /// Toggle the main window between maximized and restored.
+        fn window_toggle_maximize(&mut self) -> Result<(), CommandError>;
+        /// Close the main window, honoring the exit behavior.
+        fn window_close_main(&mut self) -> Result<(), CommandError>;
+        /// Choose whether closing the main window minimizes to the tray or quits.
+        fn set_exit_minimize(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Dismiss the first-exit prompt and bring the main window back.
+        fn cancel_exit_prompt(&mut self) -> Result<(), CommandError>;
         /// Choose the preferred online audio quality (clamped by account membership).
         fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError>;
         /// Start scanning a folder in the background. An empty folder means the default music folder.

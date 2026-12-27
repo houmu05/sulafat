@@ -14,6 +14,58 @@
 - 历史轮次记录只追加，不改旧编号的含义。
 - **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
 
+## 2026-12-27 新增移动端 compact 布局静态预览图
+
+**新增功能**
+- 无（仅生成移动端静态设计预览图，非功能变更）。
+
+**修复**
+- 无（补充 `vibe_images/sulafat-android-compact-preview.png` 与源文件 `vibe_images/sulafat-android-compact-mockup.html`，覆盖最新 compact 布局的音乐库顶部分类 Picker、迷你播放条、底部五 Tab 与正在播放 compact 页面；HTML 静态渲染，非 Android 真机/模拟器截图）。
+
+## 2026-12-27 修复艺术家重复项与无边框播放页顶部黑条
+
+**新增功能**
+- 无（本轮为两项问题修复）。
+
+**修复**
+- [FIX-021] 相同艺术家的不同标签写法被拆成多个艺术家卡片（如 `Avicii Martin Garrix Simon Aldred` 与 `Avicii,Martin Garrix,Simon Aldred`、`Bao The Whale Overspace` 与 `Bao The Whale,Overspace`） → `lilt/lilt-backend/src/lib.rs` 的 `artist_entries` 改为按 `artist_group_key`（NFKC/小写/空白归一 + 按逗号、斜杠、`&`、分号、括号、`·`、`×`、连字符等分隔并去除 `feat/ft/and/the/with` 后排序去重的词集合）分组；`artist_display_name` 优先选出现次数最多的写法，平局优先带分隔符写法再按字典序；`build_artist_detail` 的歌曲过滤与专辑卡片过滤改用同一 `artist_group_key`（含 track artist 与 album_artist 匹配）；新增 backend 单测 `same_artist_tag_variants_merge_into_one_entry_and_detail`（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **108 passed / 2 ignored**（backend 46）、`cargo fmt --all --check` 通过；**未在真实曲库界面下复测具体重复艺术家页面**）。
+- [FIX-022] 无边框窗口播放页顶部出现一条实色黑条、无法沉浸 → `lilt/lilt-ui/src/lib.rs` 移除 `shell_adaptive` 中播放页外层的 `window_titlebar` 条，将 `now_page` 改为接收 `borderless` 参数并在 `now_stage` 背景层之上的内容列顶部放入透明 `window_titlebar`（`WindowDragArea` + 右上角窗口控制），播放页背景使用全幅 `now_stage` 透出、内容整体下移 56px 避免遮挡返回按钮；修复初次尝试把浮层放在外层 Stack 默认居中对齐导致按钮错位到右侧中部的问题；同步更新 `shell_adaptive`/`medium_shell`/`mobile_shell` 的 `now_page` 调用（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：离线测试 **108 passed / 2 ignored**、`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、`bern build --target windows --release` 通过；隔离实例用 3 首 WAV 夹具播放并实拍 `vibe_images/sulafat-now-playing-immersive-preview.png`，确认右上角按钮位置正确、背景全幅、返回按钮在下方可点；**夹具无封面，未用真实带封面曲目复核模糊背景透出效果**）。
+- [FIX-023] 无边框窗口控制按钮在播放页/内容区常驻深色方形底，不够透明 → `lilt/lilt-ui/src/lib.rs` 的 `IconButton.winctl` 去掉固定 `background`/`border`/`hover`/`pressed`，只保留 `foreground`（随明暗主题）+ `corner: 17`，改用 Bern plain/subtle 按钮渲染：静止透明、悬停显示半透明圆形高亮、图标跟随主题颜色（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实拍播放页与外观页确认按钮无底色、悬停出现圆形浅色高亮；**未用真实带封面曲目复核彩色背景上的对比度**）。
+- [FIX-024] 播放页返回按钮仍是深色实心圆底 → `IconButton.now_back` 同样去掉 `background`/`border`/`hover`/`pressed`，只保留主题前景色与 `corner: 22`，使用 plain/subtle 透明样式（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例与播放页同轮实拍确认返回按钮透明、仅悬停出现高亮）。
+- [FIX-025] 播放页“音质”下拉框为带矩形边框的默认 DropDownButton，与“下载”胶囊风格不一致 → `now_actions`/`now_actions_stacked` 将 `Picker` 换为 `Menu(id: now_quality_picker, label: tr!(\"{quality} ▾\"), style: icon, shape: capsule, height: 34/32, placement: above)`，保留五个音质 `MenuItem`（`now_quality_standard/higher/exhigh/lossless/hires`）及选中 `checked` 标记；触发按钮使用 Bern subtle 透明胶囊样式：静止透明、悬停淡色高亮、文字与箭头跟随主题（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、Windows release 构建通过；隔离实例实拍 `vibe_images/sulafat-now-playing-immersive-preview.png` 确认音质显示为“极高 ▾”透明胶囊、无矩形边框；**未打开菜单逐项点击复核、未用真实在线曲目验证下载按钮启用态**）。
+
+## 2026-12-27 放大侧栏品牌，并将“我喜欢 / 专辑 / 艺术家”移到左侧主菜单
+
+**新增功能**
+- [FEAT-021] 侧栏主导航补充音乐库分类入口 → `lilt/lilt-ui/src/lib.rs` 将侧栏品牌 “Sulafat” 字号放大到 `30`；expanded `sidebar` 与 medium `nav_rail` 新增一级入口“我喜欢”（`heart`）、“专辑”（`square.grid.2x2`）、“艺术家”（`person.crop.circle`），均通过 `set_library_tab(LibraryTab::…)` 直达；“音乐库”改为固定进入 `LibraryTab::Tracks`，各入口按当前 `page`/`library_tab` 独立高亮（专辑/艺术家详情页分别保持对应入口选中）；桌面 expanded/medium 音乐库页移除二级分类 `Picker`（`library_controls_row`），音乐库页标题跟随 `app.library_tab` 显示“本地音乐 / 我喜欢 / 专辑 / 艺术家”；移动端 compact 音乐库页保留顶部分类 `Picker`（仅 `window.compact` 显示），避免移动端无法访问这三类；原生预览图 `vibe_images/sulafat-sidebar-library-nav-preview.png`（**界面改动待用户确认**，未提交/合并）（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **107 passed / 2 ignored**、`cargo fmt --all --check`、`bern check --target windows` 与 `--target android` 均 **48 components / 3 windows**、`bern build --target windows --release` 通过；隔离实例原生实测点击 `sidebar.nav_favorites` 后 `page=Library`、`library_tab=Favorites`，高亮“我喜欢”、页面标题显示“我喜欢”、桌面的二级分类 Picker 已消失；**未在 Android 真机/模拟器复核 compact 保留的 Picker**）。
+
+**修复**
+- 无（本轮为侧栏与音乐库导航布局调整）。
+
+## 2026-12-27 无边框窗口改为自绘集成顶栏（保留原侧栏）
+
+**新增功能**
+- [FEAT-020] 无边框窗口自绘集成顶栏与窗口控制 → `lilt/lilt-ui/src/lib.rs` 的 `main_borderless` 由 `chrome: unified` 改为 `chrome: borderless`，新增 `borderless_shell`/`shell_frame`/`shell_adaptive`/`window_titlebar`：在 expanded/medium 主内容列顶部插入 `WindowDragArea` 包裹的 56px 集成条，仅右侧放简洁线框窗口控制（`borderless_minimize`、`borderless_maximize`/`borderless_restore`、`borderless_close`，`IconButton.winctl` 扁平样式、无圆形按钮背景），`sidebar`/`nav_rail` 及侧栏品牌保持原样不变（按用户反馈不改侧栏）；`lilt/lilt-protocol/src/lib.rs` 新增 `Snapshot.window_maximized` 与命令 `window_minimize()`/`window_toggle_maximize()`/`window_close_main()`；`lilt/lilt-backend/src/lib.rs` 新增 Windows 原生窗口控制 `native_window`（`FindWindowW("BernWindow")` + `ShowWindow`/`IsZoomed`，非 Windows 为 no-op），窗口监视器签名加入最大化状态以同步图标；`borderless_window_supported` 改为仅 Windows；`lilt-core` 转发新命令；原生预览图 `vibe_images/sulafat-borderless-integrated-preview.png`（**界面改动待用户确认**，未提交/合并）（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-backend/src/lib.rs`、`lilt/lilt-core/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **107 passed / 2 ignored**（backend 45）、`cargo fmt --all --check`、`bern check --target windows` **48 components / 3 windows**、`bern build --target windows --release` 通过；短路径隔离实例原生实测：无边框模式显示自绘集成顶栏且侧栏品牌/导航与标准模式一致；`window_toggle_maximize` → `size=Maximized`、`window_maximized=true`、按钮变为 `borderless_restore`，再次调用 → `Normal/false`；`window_minimize` → `visibility=Minimized`，`window activate` 恢复 `Visible`；自定义关闭 `window_close_main` → 首次待选择时打开 `exit_prompt`；**未用真实鼠标拖动 `WindowDragArea` 或边缘缩放（CLI 命令验证）**）。
+
+**修复**
+- 无（本轮为无边框窗口视觉与窗口控制改版）。
+
+## 2026-12-27 新增“退出时最小化”（首次退出询问、设置可改、系统托盘）
+
+**新增功能**
+- [FEAT-019] 退出时最小化到系统托盘 → `lilt/lilt-protocol/src/lib.rs` 新增 `Snapshot.exit_minimize`/`exit_choice_pending`/`tray_supported` 与命令 `set_exit_minimize(enabled)`、`cancel_exit_prompt()`；`lilt/lilt-backend/src/lib.rs` 的 `Persist` 新增 `exit_minimize: Option<bool>`（`None`=首次退出待询问、`Some(true)`=最小化到托盘、`Some(false)`=直接退出，重启保留），新增 `start_window_watcher`（120ms 轮询 `bern::window::is_open` 检测 `main`/`main_borderless`/`exit_prompt` 状态变化并唤醒引擎，因为 Bern 0.7.1 没有窗口关闭回调）、`sync_exit_prompt` 与 260ms 延迟退出逻辑：首次待选择时主窗口被关闭后打开 `exit_prompt` 询问窗口；选“最小化到系统托盘”关闭询问窗口、保持进程驻留托盘，选“直接退出”先让快照隐藏托盘图标再关闭询问窗口触发退出，取消/关闭询问回到主窗口并保留待询问状态；`lilt/lilt-core/src/lib.rs` 转发新命令；`lilt/lilt-ui/src/lib.rs` `WindowSet` 新增 `StatusItem(shown: exit_choice_pending || exit_minimize)`（应用图标托盘项）、第三个窗口 `exit_prompt`（`role: utility, resizable: none, 480×340`）与 `exit_prompt_page`（最小化到系统托盘 / 直接退出 / 取消），设置→外观新增“退出时最小化”开关行 `minimize_on_exit_toggle`（Android 通过 `tray_supported=false` 隐藏）；原生预览图 `vibe_images/sulafat-exit-minimize-preview.png`（首次退出询问窗）与 `vibe_images/sulafat-window-options-preview.png`（外观设置两项开关 + 统一标题栏实拍）（**界面改动待用户确认**，未提交/合并）（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-backend/src/lib.rs`、`lilt/lilt-core/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **107 passed / 2 ignored**（backend 45，新增 `exit_minimize_choice_defaults_pending_and_round_trips_persist`）、`cargo fmt --all --check`、`bern check --target windows` 与 `--target android` 均 **44 components / 3 windows**、`bern build --target windows --release` 通过；短路径隔离实例原生实测：首次启动 `exit_choice_pending=true`，关闭主窗口后仅出现 `exit_prompt` 且进程存活；“取消”后主窗口 `main#2` 恢复；“最小化到系统托盘”后 `exit_minimize=true`、窗口列表为空、进程存活且 `state.json` 写入 `exit_minimize: true`；“直接退出”后进程退出并持久化 `false`；重启后已保存的“最小化”直接生效且关闭窗口保持托盘驻留；同时原生复核 FEAT-018：`set-borderless-window --enabled true` 切到 `main_borderless` 并实拍统一标题栏，托盘恢复误开 `main` 时被窗口监视器自动换回 `main_borderless`，`--enabled false` 后关闭窗口直接退出；**未验证真实鼠标点击系统托盘图标/右键菜单（用 CLI `window open/close` 模拟）与提示窗右上角关闭按钮路径**）。
+
+**修复**
+- 无（本轮为退出时最小化功能）。
+
+## 2026-12-27 新增无边框窗口开关（应用内统一标题栏 / 系统原生边框切换）
+
+**新增功能**
+- [FEAT-018] 设置 → 外观新增“开启无边框窗口 / 关闭后使用系统原生窗口边框和标题栏”开关 → `lilt/lilt-protocol/src/lib.rs` 新增 `Snapshot.borderless_window`/`borderless_window_supported` 与命令 `set_borderless_window(enabled)`；`lilt/lilt-backend/src/lib.rs` 的 `Persist` 新增 `borderless_window`（默认 `false`，重启保留），`set_borderless_window` 更新状态/持久化并调用 `sync_window_mode`：在 Bern 声明的一对窗口 `main`（标准 `chrome`）与 `main_borderless`（`chrome: unified`，XAML Islands 上自动移除系统标题栏/边框，提供应用内统一标题栏、拖拽区与原生样式的最小化/最大化/关闭按钮）之间按 `bern::window::{open,close,is_open}` 开/关窗口，带 120ms 后台补唤醒重试与错误窗口收尾；`lilt/lilt-core/src/lib.rs` 转发新命令；`lilt/lilt-ui/src/lib.rs` 把原窗口内容抽为 `app_shell` 供两个 `Window` 共用，并在设置→外观“显示”卡片显示新开关行（`borderless_window_toggle`，Android 通过 `borderless_window_supported=false` 隐藏）；UI 预览图 `vibe_images/sulafat-borderless-window-preview.png`（**界面改动待用户确认**，未提交/合并）（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-backend/src/lib.rs`、`lilt/lilt-core/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **106 passed / 2 ignored**（backend 44，新增 `borderless_window_defaults_off_and_round_trips_persist`）、`cargo fmt --all --check`、`bern check --target windows` 与 `--target android` 均 **43 components / 2 windows**、`bern build --target windows --release` 通过；**未做原生运行验证**——本机已有运行中的 `lilt.exe` 占用单实例互斥锁，未终止该进程，窗口切换、标题栏实际外观、窗口位置/焦点与设置重启持久化需关闭现有实例后实测；切换窗口会重建窗口，重置未提交的会话草稿（如搜索框/队列抽屉开关））。
+
+**修复**
+- 无（本轮为无边框窗口功能）。
+
 ## 2026-12-27 修复二维码登录 Reed-Solomon 纠错码计算错误
 
 **新增功能**
@@ -452,8 +504,8 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 
 ## 7. 测试与验证口径
 
-- 单元测试基线（2026-12-27 FEAT-017 后）：`cargo test --locked --offline --workspace` **105 passed / 2 ignored**（backend 43、core 4、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、audio 3；protocol 0）。历史计数：FEAT-016 后 102、v0.4.1-alpha.3 100、v0.4.1-alpha.2 100、v0.4.1-alpha 99、v0.3.4-rc1 92、响应式轮 72、插件轮 70、竖屏轮 64、beta.3 60。
-- Bern 构建基线：`bern check --target windows` 与 `--target android` 均为 **42 components / 1 window**；`cargo check --locked --offline --target aarch64-linux-android -p lilt-core` 通过；生成的 Android 清单无 `MANAGE_EXTERNAL_STORAGE`；`bern build --target windows --release` 通过；`cargo fmt --all --check` 通过（v0.3.4-rc1 时为 31 components / 1 window）。**FEAT-016 仅验证到单测、`cargo fmt`、双端 `bern check` 与 release 构建，未原生安装/点击“打开方式”；FEAT-017 Android SAF 仅验证到 `file://` 替身单测、Android Rust check 与 `bern check --target android`，未在 Android 真机/模拟器运行。**
+- 单元测试基线（2026-12-27 FIX-021/022 后）：`cargo test --locked --offline --workspace` **108 passed / 2 ignored**（backend 46、core 4、lua 51 + 1 ignored、live_netease 1 ignored、domain 4、audio 3；protocol 0）。历史计数：FEAT-021 后 107、FEAT-019 后 107、FEAT-018 后 106、FEAT-017 后 105、FEAT-016 后 102、v0.4.1-alpha.3 100、v0.4.1-alpha.2 100、v0.4.1-alpha 99、v0.3.4-rc1 92、响应式轮 72、插件轮 70、竖屏轮 64、beta.3 60。
+- Bern 构建基线：`bern check --target windows` 与 `--target android` 均为 **48 components / 3 windows**（FEAT-020 后；Android 仍为 3 个窗口声明编译）；`cargo fmt --all --check` 通过；`bern build --target windows --release` 通过（FEAT-018/019 时为 44 components / 3 windows，FEAT-017 前为 42 components / 1 window，v0.3.4-rc1 时为 31 components / 1 window）。**FEAT-016 仅验证到单测、`cargo fmt`、双端 `bern check` 与 release 构建，未原生安装/点击“打开方式”；FEAT-017 Android SAF 仅验证到 `file://` 替身单测、Android Rust check 与 `bern check --target android`，未在 Android 真机/模拟器运行；FEAT-018/019/020 无声卡/真实托盘鼠标点击验证（CLI 模拟窗口开/关/窗口控制）。**
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；网络/Schannel 需要正常权限的进程（受限 DSH 沙箱里可能因 Schannel 无凭证失败）。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要用截图/日志检查剪贴板或输入框凭据；**不要读取 Lazer 的 `lua_plugin_data`**。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”。界面截图：真实原生截图在 `artifacts/native-beta*/`，打包冒烟截图在 `artifacts/release/smoke-<version>.png`；冒烟与测试使用独立临时数据目录和短 ASCII 路径，不触碰用户个人曲库/个人数据。
 - 许可证核验（2026-12-25 采用 GPL-3.0-only，同日经用户决定改为 **GPL-3.0-or-later**）：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`，LF；only/or-later 共用同一文本，未改动）；`cargo metadata --locked --offline --no-deps` 中 7 个 workspace 包许可字段均为 `GPL-3.0-or-later`；`scripts/build-windows-beta.ps1` PowerShell 语法解析通过且保持 UTF-8 BOM + 398 CRLF；重新运行 `cargo test --locked --offline -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol` 为 62 passed / 2 ignored live，`cargo fmt --all --check` 与 `bern check --target windows` 通过。另在系统临时目录以 `-Version 0.3.0-gplcheck -SkipTests` 实跑完整打包和隔离冒烟通过，确认 stage 根 `LICENSE`、`BUILD-INFO.license`、使用说明和 7 行自有包 GPL 元数据；临时包已清理，`artifacts/release` 未写入新包。v0.3.2-beta.1 及后续发行包已带 GPL-3.0-or-later；v0.3.1 及更早的发行 ZIP 仍是许可声明更新前的产物。

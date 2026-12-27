@@ -6,7 +6,8 @@
 //! a native Bern control; there is no web view.
 use bern::prelude::*;
 use lilt_protocol::lilt::{
-    self, ConsoleTab, LibraryTab, Page, PlaybackMode, SearchTab, SettingsSection, SortKey,
+    self, ConsoleTab, LibraryTab, OnlineQuality, Page, PlaybackMode, SearchTab, SettingsSection,
+    SortKey,
 };
 
 style! {
@@ -136,6 +137,12 @@ style! {
         border: border(accent, width: 0),
         corner: 11,
     }
+    // Flat window controls integrated into the borderless top strip:
+    // transparent at rest with a subtle hover highlight that follows the theme.
+    IconButton.winctl {
+        foreground: color(light: "#4D4642", dark: "#F3EDE7"),
+        corner: 17,
+    }
     Button.cardbtn {
         background: color(light: "#FFFCF8", dark: "#16161D"),
         foreground: color(light: "#251F1D", dark: "#F3EDE7"),
@@ -210,13 +217,11 @@ style! {
         foreground: on_accent,
         corner: 28,
     }
+    // Transparent round back button on the immersive now-playing stage:
+    // subtle hover highlight only, icon follows the light/dark theme.
     IconButton.now_back {
-        background: color(light: "#EFE9E3", dark: "#181820"),
         foreground: color(light: "#2B2422", dark: "#F3EDE7"),
-        border: border(color(light: "#E1D8D0", dark: "#2A2A36"), width: 1),
         corner: 22,
-        hover: background(color(light: "#E5DCD5", dark: "#20202B")),
-        pressed: background(color(light: "#DDD2CA", dark: "#282836")),
     }
     // A quiet hit target around the persistent bar's cover. At rest it is the
     // bar colour; hover and pressed states make the new affordance discoverable.
@@ -294,7 +299,7 @@ pub struct LiltDraft {
 // ---------------------------------------------------------------------------
 
 #[component]
-pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) -> impl View {
+pub fn app(app: lilt::Client, windows: AppWindows) -> impl View {
     ui! {
         WindowSet(handle: AppWindows, primary: main, appearance: app.appearance, palette: app.palette) {
             Window(
@@ -306,73 +311,195 @@ pub fn app(app: lilt::Client, windows: AppWindows, #[session] draft: LiltDraft) 
                 min_width: 900,
                 min_height: 640
             ) {
-                Stack(variant: shell) {
-                    Watch(value: app.playlist_add_tick) => draft.playlist_target.set("")
-                    Adaptive(id: root_shell) {
-                        Layout(size: expanded) {
-                            if app.page == Page::NowPlaying {
-                                Row(gap: 0) {
-                                    Column(gap: 0) {
-                                        now_page(app: app)
-                                    }
-                                    if draft.queue_open { queue_panel(app: app) }
-                                }
-                            } else {
-                                Row(gap: 0) {
-                                    sidebar(app: app)
-                                    Column(gap: 0) {
-                                        ScrollView(axis: vertical) {
-                                            Column(gap: 18, padding: 28) {
-                                                if app.page == Page::Home { home_page(app: app) }
-                                                if app.page == Page::Search { search_page(app: app) }
-                                                if app.page == Page::Library { library_page(app: app) }
-                                                if app.page == Page::Album { album_detail_page(app: app) }
-                                                if app.page == Page::Artist { artist_detail_page(app: app) }
-                                                if app.page == Page::Playlists { playlists_page(app: app) }
-                                                if app.page == Page::PlaylistDetail { playlist_detail_page(app: app) }
-                                                if app.page == Page::Settings { settings_page(app: app) }
-                                            }
-                                        }
-                                        player_bar(app: app)
-                                    }
-                                    if draft.queue_open { queue_panel(app: app) }
-                                }
-                            }
+                app_shell(app: app)
+            }
+            Window(
+                id: main_borderless,
+                title: tr! { "zh-Hans" => "Sulafat · 天琴", "en" => "Sulafat" },
+                initial: closed,
+                chrome: borderless,
+                width: 1480,
+                height: 920,
+                min_width: 900,
+                min_height: 640
+            ) {
+                borderless_shell(app: app)
+            }
+            Window(
+                id: exit_prompt,
+                title: tr! { "zh-Hans" => "退出 Sulafat", "en" => "Quit Sulafat" },
+                initial: closed,
+                role: utility,
+                resizable: none,
+                width: 480,
+                height: 340
+            ) {
+                exit_prompt_page(app: app)
+            }
+            StatusItem(
+                icon: "music.note",
+                label: tr! { "zh-Hans" => "Sulafat · 天琴", "en" => "Sulafat" },
+                shown: app.exit_choice_pending || app.exit_minimize
+            ) {
+            }
+        }
+    }
+}
+
+#[component]
+pub fn exit_prompt_page(app: lilt::Client) -> impl View {
+    ui! {
+        Stack(variant: shell) {
+            Column(gap: 16, padding: 24) {
+                Row(gap: 12, align: center) {
+                    Stack(variant: icon_tile, width: 42, height: 42) {
+                        Column(width: 42, height: 42, align: center, padding_y: 10) {
+                            Label(title: tr! { "zh-Hans" => "退出", "en" => "Exit" }, icon: "xmark", display: icon, color: on_accent)
                         }
-                        Layout(size: medium) {
-                            if app.page == Page::NowPlaying {
-                                Column(gap: 0) {
-                                    now_page(app: app)
-                                    if draft.queue_open { queue_sheet(app: app) }
-                                }
-                            } else {
-                                medium_shell(app: app)
-                            }
-                        }
-                        Layout(size: compact) {
-                            mobile_shell(app: app)
-                        }
                     }
-                    if app.plugin_consent_pending { plugin_consent_modal(app: app) }
-                    if app.page == Page::NowPlaying && app.has_current && draft.now_info_open { now_song_info_modal(app: app) }
-                    if app.source_detail_open { favorite_source_modal(app: app) }
-                    if draft.playlist_target != "" { add_to_playlist_modal(app: app) }
-                    if app.can_go_back {
-                        Shortcut(key: "escape") => app.back()
-                    }
-                    if draft.queue_open {
-                        Shortcut(key: "escape") => draft.queue_open.set(false)
-                    }
-                    if draft.playlist_target != "" {
-                        Shortcut(key: "escape") => draft.playlist_target.set("")
-                    }
-                    if app.plugin_consent_pending {
-                        Shortcut(key: "escape") => app.confirm_plugin_consent()
-                    }
-                    if app.source_detail_open {
-                        Shortcut(key: "escape") => app.close_source_detail()
+                    Column(gap: 2) {
+                        Text(content: tr! { "zh-Hans" => "关闭 Sulafat？", "en" => "Close Sulafat?" }, style: headline, bold: true)
+                        Text(content: tr! { "zh-Hans" => "首次退出需要选择关闭窗口时的行为，之后可在设置 → 外观中更改。", "en" => "Choose what closing the window does. You can change this later in Settings → Appearance." }, style: caption, emphasis: secondary)
                     }
                 }
+                Stack(variant: panel) {
+                    Column(gap: 12, padding: 16) {
+                        Column(gap: 2) {
+                            Text(content: tr! { "zh-Hans" => "最小化到系统托盘", "en" => "Minimize to system tray" }, style: body, bold: true)
+                            Text(content: tr! { "zh-Hans" => "窗口关闭后应用继续在后台运行，播放不中断；点击托盘图标可重新打开。", "en" => "The window closes but the app keeps running in the background, playback continues, and the tray icon reopens it." }, style: caption, emphasis: secondary)
+                        }
+                        Column(gap: 2) {
+                            Text(content: tr! { "zh-Hans" => "直接退出", "en" => "Quit directly" }, style: body, bold: true)
+                            Text(content: tr! { "zh-Hans" => "关闭窗口并结束应用。", "en" => "Close the window and end the app." }, style: caption, emphasis: secondary)
+                        }
+                    }
+                }
+                Row(gap: 10, align: center) {
+                    Button(id: exit_prompt_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }) => app.cancel_exit_prompt()
+                    Spacer
+                    Button(id: exit_prompt_quit, label: tr! { "zh-Hans" => "直接退出", "en" => "Quit directly" }) => app.set_exit_minimize(false)
+                    Button(id: exit_prompt_minimize, label: tr! { "zh-Hans" => "最小化到系统托盘", "en" => "Minimize to tray" }, prominence: prominent) => app.set_exit_minimize(true)
+                }
+                Shortcut(key: "escape") => app.cancel_exit_prompt()
+            }
+        }
+    }
+}
+
+#[component]
+pub fn app_shell(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
+    ui! {
+        shell_frame(app: app, borderless: false)
+    }
+}
+
+#[component]
+pub fn borderless_shell(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
+    ui! {
+        shell_frame(app: app, borderless: true)
+    }
+}
+
+#[component]
+pub fn window_titlebar(app: lilt::Client) -> impl View {
+    ui! {
+        WindowDragArea {
+            Row(height: 56, padding_x: 16, align: center) {
+                Spacer
+                Row(gap: 8, align: center) {
+                    IconButton(id: borderless_minimize, icon: "minus", label: tr! { "zh-Hans" => "最小化", "en" => "Minimize" }, variant: winctl, height: 34, font_size: 15) => app.window_minimize()
+                    if app.window_maximized {
+                        IconButton(id: borderless_restore, icon: "square.on.square", label: tr! { "zh-Hans" => "还原窗口", "en" => "Restore window" }, variant: winctl, height: 34, font_size: 14) => app.window_toggle_maximize()
+                    } else {
+                        IconButton(id: borderless_maximize, icon: "square", label: tr! { "zh-Hans" => "最大化", "en" => "Maximize" }, variant: winctl, height: 34, font_size: 14) => app.window_toggle_maximize()
+                    }
+                    IconButton(id: borderless_close, icon: "xmark", label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, variant: winctl, height: 34, font_size: 15) => app.window_close_main()
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn shell_frame(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft) -> impl View {
+    ui! {
+        Stack(variant: shell) {
+            shell_adaptive(app: app, borderless: borderless)
+            Watch(value: app.playlist_add_tick) => draft.playlist_target.set("")
+            if app.plugin_consent_pending { plugin_consent_modal(app: app) }
+            if app.page == Page::NowPlaying && app.has_current && draft.now_info_open { now_song_info_modal(app: app) }
+            if app.source_detail_open { favorite_source_modal(app: app) }
+            if draft.playlist_target != "" { add_to_playlist_modal(app: app) }
+            if app.can_go_back {
+                Shortcut(key: "escape") => app.back()
+            }
+            if draft.queue_open {
+                Shortcut(key: "escape") => draft.queue_open.set(false)
+            }
+            if draft.playlist_target != "" {
+                Shortcut(key: "escape") => draft.playlist_target.set("")
+            }
+            if app.plugin_consent_pending {
+                Shortcut(key: "escape") => app.confirm_plugin_consent()
+            }
+            if app.source_detail_open {
+                Shortcut(key: "escape") => app.close_source_detail()
+            }
+        }
+    }
+}
+
+#[component]
+pub fn shell_adaptive(
+    app: lilt::Client,
+    borderless: bool,
+    #[session] draft: LiltDraft,
+) -> impl View {
+    ui! {
+        Adaptive(id: root_shell) {
+            Layout(size: expanded) {
+                if app.page == Page::NowPlaying {
+                    Row(gap: 0) {
+                        Column(gap: 0) {
+                            now_page(app: app, borderless: borderless)
+                        }
+                        if draft.queue_open { queue_panel(app: app) }
+                    }
+                } else {
+                    Row(gap: 0) {
+                        sidebar(app: app)
+                        Column(gap: 0) {
+                            if borderless { window_titlebar(app: app) }
+                            ScrollView(axis: vertical) {
+                                Column(gap: 18, padding: 28) {
+                                    if app.page == Page::Home { home_page(app: app) }
+                                    if app.page == Page::Search { search_page(app: app) }
+                                    if app.page == Page::Library { library_page(app: app) }
+                                    if app.page == Page::Album { album_detail_page(app: app) }
+                                    if app.page == Page::Artist { artist_detail_page(app: app) }
+                                    if app.page == Page::Playlists { playlists_page(app: app) }
+                                    if app.page == Page::PlaylistDetail { playlist_detail_page(app: app) }
+                                    if app.page == Page::Settings { settings_page(app: app) }
+                                }
+                            }
+                            player_bar(app: app)
+                        }
+                        if draft.queue_open { queue_panel(app: app) }
+                    }
+                }
+            }
+            Layout(size: medium) {
+                if app.page == Page::NowPlaying {
+                    Column(gap: 0) {
+                        now_page(app: app, borderless: borderless)
+                        if draft.queue_open { queue_sheet(app: app) }
+                    }
+                } else {
+                    medium_shell(app: app, borderless: borderless)
+                }
+            }
+            Layout(size: compact) {
+                mobile_shell(app: app)
             }
         }
     }
@@ -515,14 +642,15 @@ pub fn add_to_playlist_modal(app: lilt::Client, #[session] draft: LiltDraft) -> 
 // ---------------------------------------------------------------------------
 
 #[component]
-pub fn medium_shell(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
+pub fn medium_shell(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft) -> impl View {
     ui! {
         Column(gap: 0) {
             Row(gap: 0) {
                 nav_rail(app: app)
                 Column(gap: 0) {
+                    if borderless { window_titlebar(app: app) }
                     if app.page == Page::NowPlaying {
-                        now_page(app: app)
+                        now_page(app: app, borderless: borderless)
                     } else {
                         ScrollView(axis: vertical) {
                             Column(gap: 18, padding: 24) {
@@ -566,10 +694,25 @@ pub fn nav_rail(app: lilt::Client) -> impl View {
                     } else {
                         IconButton(id: nav_search, icon: "magnifyingglass", label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, variant: nav, height: 42, font_size: 18) => app.go(Page::Search)
                     }
-                    if app.page == Page::Library || app.page == Page::Album || app.page == Page::Artist {
-                        IconButton(id: nav_library_on, icon: "music.note.list", label: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, variant: nav_on, height: 42, font_size: 18) => app.go(Page::Library)
+                    if app.page == Page::Library && app.library_tab == LibraryTab::Tracks {
+                        IconButton(id: nav_library_on, icon: "music.note.list", label: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, variant: nav_on, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Tracks)
                     } else {
-                        IconButton(id: nav_library, icon: "music.note.list", label: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, variant: nav, height: 42, font_size: 18) => app.go(Page::Library)
+                        IconButton(id: nav_library, icon: "music.note.list", label: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, variant: nav, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Tracks)
+                    }
+                    if app.page == Page::Library && app.library_tab == LibraryTab::Favorites {
+                        IconButton(id: nav_favorites_on, icon: "heart", label: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, variant: nav_on, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Favorites)
+                    } else {
+                        IconButton(id: nav_favorites, icon: "heart", label: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, variant: nav, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Favorites)
+                    }
+                    if (app.page == Page::Library && app.library_tab == LibraryTab::Albums) || app.page == Page::Album {
+                        IconButton(id: nav_albums_on, icon: "square.grid.2x2", label: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, variant: nav_on, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Albums)
+                    } else {
+                        IconButton(id: nav_albums, icon: "square.grid.2x2", label: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, variant: nav, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Albums)
+                    }
+                    if (app.page == Page::Library && app.library_tab == LibraryTab::Artists) || app.page == Page::Artist {
+                        IconButton(id: nav_artists_on, icon: "person.crop.circle", label: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, variant: nav_on, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Artists)
+                    } else {
+                        IconButton(id: nav_artists, icon: "person.crop.circle", label: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, variant: nav, height: 42, font_size: 18) => app.set_library_tab(LibraryTab::Artists)
                     }
                     if app.page == Page::NowPlaying {
                         IconButton(id: nav_now_on, icon: "play.rectangle", label: tr! { "zh-Hans" => "正在播放", "en" => "Now Playing" }, variant: nav_on, height: 42, font_size: 18) => app.go(Page::NowPlaying)
@@ -599,7 +742,7 @@ pub fn sidebar(app: lilt::Client) -> impl View {
         Stack(variant: side, align: top_leading) {
             Column(gap: 6, padding: 16, width: 230) {
                 Row(gap: 8, align: center, padding_x: 4, padding_y: 8) {
-                    Text(content: tr! { "zh-Hans" => "Sulafat", "en" => "Sulafat" }, style: title, bold: true)
+                    Text(content: tr! { "zh-Hans" => "Sulafat", "en" => "Sulafat" }, style: title, font_size: 30, bold: true)
                 }
                 Column(gap: 4, padding_y: 10) {
                     if app.page == Page::Home {
@@ -632,20 +775,65 @@ pub fn sidebar(app: lilt::Client) -> impl View {
                             }
                         } => app.go(Page::Search)
                     }
-                    if app.page == Page::Library || app.page == Page::Album || app.page == Page::Artist {
+                    if app.page == Page::Library && app.library_tab == LibraryTab::Tracks {
                         Button(id: nav_library_on, label: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, width: fill, variant: nav_on) {
                             Row(gap: 10, align: center) {
                                 Label(title: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, icon: "music.note.list", display: icon)
                                 Text(content: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, style: body)
                             }
-                        } => app.go(Page::Library)
+                        } => app.set_library_tab(LibraryTab::Tracks)
                     } else {
                         Button(id: nav_library, label: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, width: fill, variant: nav) {
                             Row(gap: 10, align: center) {
                                 Label(title: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, icon: "music.note.list", display: icon)
                                 Text(content: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, style: body)
                             }
-                        } => app.go(Page::Library)
+                        } => app.set_library_tab(LibraryTab::Tracks)
+                    }
+                    if app.page == Page::Library && app.library_tab == LibraryTab::Favorites {
+                        Button(id: nav_favorites_on, label: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, width: fill, variant: nav_on) {
+                            Row(gap: 10, align: center) {
+                                Label(title: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, icon: "heart", display: icon)
+                                Text(content: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, style: body)
+                            }
+                        } => app.set_library_tab(LibraryTab::Favorites)
+                    } else {
+                        Button(id: nav_favorites, label: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, width: fill, variant: nav) {
+                            Row(gap: 10, align: center) {
+                                Label(title: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, icon: "heart", display: icon)
+                                Text(content: tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" }, style: body)
+                            }
+                        } => app.set_library_tab(LibraryTab::Favorites)
+                    }
+                    if (app.page == Page::Library && app.library_tab == LibraryTab::Albums) || app.page == Page::Album {
+                        Button(id: nav_albums_on, label: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, width: fill, variant: nav_on) {
+                            Row(gap: 10, align: center) {
+                                Label(title: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, icon: "square.grid.2x2", display: icon)
+                                Text(content: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, style: body)
+                            }
+                        } => app.set_library_tab(LibraryTab::Albums)
+                    } else {
+                        Button(id: nav_albums, label: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, width: fill, variant: nav) {
+                            Row(gap: 10, align: center) {
+                                Label(title: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, icon: "square.grid.2x2", display: icon)
+                                Text(content: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, style: body)
+                            }
+                        } => app.set_library_tab(LibraryTab::Albums)
+                    }
+                    if (app.page == Page::Library && app.library_tab == LibraryTab::Artists) || app.page == Page::Artist {
+                        Button(id: nav_artists_on, label: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, width: fill, variant: nav_on) {
+                            Row(gap: 10, align: center) {
+                                Label(title: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, icon: "person.crop.circle", display: icon)
+                                Text(content: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, style: body)
+                            }
+                        } => app.set_library_tab(LibraryTab::Artists)
+                    } else {
+                        Button(id: nav_artists, label: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, width: fill, variant: nav) {
+                            Row(gap: 10, align: center) {
+                                Label(title: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, icon: "person.crop.circle", display: icon)
+                                Text(content: tr! { "zh-Hans" => "艺术家", "en" => "Artists" }, style: body)
+                            }
+                        } => app.set_library_tab(LibraryTab::Artists)
                     }
                     if app.page == Page::NowPlaying {
                         Button(id: nav_now_on, label: tr! { "zh-Hans" => "正在播放", "en" => "Now Playing" }, width: fill, variant: nav_on) {
@@ -721,7 +909,7 @@ pub fn mobile_shell(app: lilt::Client, #[session] draft: LiltDraft) -> impl View
     ui! {
         Column(gap: 0) {
             if app.page == Page::NowPlaying {
-                now_page(app: app)
+                now_page(app: app, borderless: false)
             } else {
                 ScrollView(axis: vertical) {
                     Column(gap: 16, padding: 18) {
@@ -1266,7 +1454,7 @@ pub fn library_page(app: lilt::Client) -> impl View {
                     Row(gap: 12, align: center) {
                         Column(gap: 2) {
                             Text(content: tr! { "zh-Hans" => "本地曲库", "en" => "LIBRARY" }, style: caption, emphasis: secondary)
-                            Text(content: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, style: title, bold: true)
+                            Text(content: app.library_tab, style: title, bold: true)
                         }
                         Spacer
                         Button(id: lib_play_all, label: tr! { "zh-Hans" => "播放当前列表", "en" => "Play this list" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_first()
@@ -1277,7 +1465,7 @@ pub fn library_page(app: lilt::Client) -> impl View {
                     Column(gap: 10) {
                         Column(gap: 2) {
                             Text(content: tr! { "zh-Hans" => "本地曲库", "en" => "LIBRARY" }, style: caption, emphasis: secondary)
-                            Text(content: tr! { "zh-Hans" => "音乐库", "en" => "Library" }, style: title, bold: true)
+                            Text(content: app.library_tab, style: title, bold: true)
                         }
                         Row(gap: 8, align: center) {
                             Button(id: lib_play_all, label: tr! { "zh-Hans" => "播放当前列表", "en" => "Play this list" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_first()
@@ -1287,18 +1475,10 @@ pub fn library_page(app: lilt::Client) -> impl View {
                     }
                 }
             }
-            Adaptive(id: library_controls_row) {
-                Layout(size: expanded) {
-                    Row(gap: 12, align: center) {
-                        Picker(id: library_tabs, label: tr! { "zh-Hans" => "音乐库分类", "en" => "Library section" }, selected: app.library_tab, style: chips, shape: capsule, label_hidden: true) => app.set_library_tab(app.library_tab)
-                        Spacer
-                    }
-                }
-                Layout(size: compact) {
-                    Row(gap: 8, align: center) {
-                        Picker(id: library_tabs, label: tr! { "zh-Hans" => "音乐库分类", "en" => "Library section" }, selected: app.library_tab, style: chips, shape: capsule, label_hidden: true) => app.set_library_tab(app.library_tab)
-                        Spacer
-                    }
+            if window.compact {
+                Row(gap: 8, align: center) {
+                    Picker(id: library_tabs, label: tr! { "zh-Hans" => "音乐库分类", "en" => "Library section" }, selected: app.library_tab, style: chips, shape: capsule, label_hidden: true) => app.set_library_tab(app.library_tab)
+                    Spacer
                 }
             }
             Adaptive(id: library_list_toolbar) {
@@ -2042,7 +2222,13 @@ pub fn now_actions(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
             } else {
                 Row(gap: 8, align: center) {
                     Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, style: caption, emphasis: secondary)
-                    Picker(id: now_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: menu, shape: capsule, height: 34, label_hidden: true) => app.set_online_quality(app.online_quality)
+                    Menu(id: now_quality_picker, label: tr! { "zh-Hans" => "{quality} ▾", "en" => "{quality} ▾"; quality: app.online_quality }, style: icon, shape: capsule, height: 34, placement: above) {
+                        MenuItem(id: now_quality_standard, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, checked: app.online_quality == OnlineQuality::Standard) => app.set_online_quality(OnlineQuality::Standard)
+                        MenuItem(id: now_quality_higher, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, checked: app.online_quality == OnlineQuality::Higher) => app.set_online_quality(OnlineQuality::Higher)
+                        MenuItem(id: now_quality_exhigh, label: tr! { "zh-Hans" => "极高", "en" => "Ex high" }, checked: app.online_quality == OnlineQuality::Exhigh) => app.set_online_quality(OnlineQuality::Exhigh)
+                        MenuItem(id: now_quality_lossless, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, checked: app.online_quality == OnlineQuality::Lossless) => app.set_online_quality(OnlineQuality::Lossless)
+                        MenuItem(id: now_quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, checked: app.online_quality == OnlineQuality::Hires) => app.set_online_quality(OnlineQuality::Hires)
+                    }
                     Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && app.current_online && !app.download_busy) => app.download_current()
                     Spacer
                     IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain, height: 40, font_size: 18) => draft.now_info_open.toggle()
@@ -2067,7 +2253,13 @@ pub fn now_actions_stacked(app: lilt::Client, #[session] draft: LiltDraft) -> im
         Column(gap: 8) {
             Row(gap: 8, align: center) {
                 Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, style: caption, emphasis: secondary)
-                Picker(id: now_quality_picker, label: tr! { "zh-Hans" => "在线音质", "en" => "Online quality" }, selected: app.online_quality, style: menu, shape: capsule, height: 32, label_hidden: true) => app.set_online_quality(app.online_quality)
+                Menu(id: now_quality_picker, label: tr! { "zh-Hans" => "{quality} ▾", "en" => "{quality} ▾"; quality: app.online_quality }, style: icon, shape: capsule, height: 32, placement: above) {
+                    MenuItem(id: now_quality_standard, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, checked: app.online_quality == OnlineQuality::Standard) => app.set_online_quality(OnlineQuality::Standard)
+                    MenuItem(id: now_quality_higher, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, checked: app.online_quality == OnlineQuality::Higher) => app.set_online_quality(OnlineQuality::Higher)
+                    MenuItem(id: now_quality_exhigh, label: tr! { "zh-Hans" => "极高", "en" => "Ex high" }, checked: app.online_quality == OnlineQuality::Exhigh) => app.set_online_quality(OnlineQuality::Exhigh)
+                    MenuItem(id: now_quality_lossless, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, checked: app.online_quality == OnlineQuality::Lossless) => app.set_online_quality(OnlineQuality::Lossless)
+                    MenuItem(id: now_quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, checked: app.online_quality == OnlineQuality::Hires) => app.set_online_quality(OnlineQuality::Hires)
+                }
                 Spacer
             }
             Row(gap: 6, align: center) {
@@ -2250,7 +2442,7 @@ pub fn lyric_line_large(app: lilt::Client, line: lilt::LyricLine) -> impl View {
 }
 
 #[component]
-pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
+pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft) -> impl View {
     ui! {
         Stack(variant: now_stage) {
             // The whole window is the album atmosphere: blurred artwork under
@@ -2264,7 +2456,11 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
             Canvas {
                 Shape(kind: rect, fill: accent, opacity: 0.05)
             }
-            if app.has_current {
+            Column(gap: 0) {
+                if borderless {
+                    window_titlebar(app: app)
+                }
+                if app.has_current {
                 Adaptive(id: now_layout) {
                     Layout(size: expanded) {
                         Stack(align: top) {
@@ -2445,6 +2641,7 @@ pub fn now_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View {
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -2835,6 +3032,32 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         }
                                         Picker(id: appearance_picker, label: tr! { "zh-Hans" => "显示模式", "en" => "Display mode" }, selected: app.appearance, style: chips, shape: capsule, label_hidden: true) => app.set_appearance(app.appearance)
                                     }
+                                }
+                            }
+                            if app.borderless_window_supported {
+                                Divider
+                            }
+                            if app.borderless_window_supported {
+                                Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
+                                    Column(gap: 2) {
+                                        Text(content: tr! { "zh-Hans" => "开启无边框窗口", "en" => "Borderless window" }, style: body, bold: true)
+                                        Text(content: tr! { "zh-Hans" => "关闭后使用系统原生窗口边框和标题栏", "en" => "When off, use the system's native window frame and title bar." }, style: caption, emphasis: secondary)
+                                    }
+                                    Spacer
+                                    Switch(id: borderless_window_toggle, label: tr! { "zh-Hans" => "开启无边框窗口", "en" => "Borderless window" }, label_hidden: true, checked: app.borderless_window) => app.set_borderless_window(app.borderless_window)
+                                }
+                            }
+                            if app.tray_supported {
+                                Divider
+                            }
+                            if app.tray_supported {
+                                Row(gap: 16, padding_x: 20, padding_y: 16, align: center) {
+                                    Column(gap: 2) {
+                                        Text(content: tr! { "zh-Hans" => "退出时最小化", "en" => "Minimize on exit" }, style: body, bold: true)
+                                        Text(content: tr! { "zh-Hans" => "关闭主窗口时最小化到系统托盘，而不是直接退出。首次退出时会询问一次，之后可在此更改。", "en" => "Minimize to the system tray when closing the main window instead of quitting. You will be asked once on first exit and can change it here later." }, style: caption, emphasis: secondary)
+                                    }
+                                    Spacer
+                                    Switch(id: minimize_on_exit_toggle, label: tr! { "zh-Hans" => "退出时最小化", "en" => "Minimize on exit" }, label_hidden: true, checked: app.exit_minimize) => app.set_exit_minimize(app.exit_minimize)
                                 }
                             }
                             Divider
