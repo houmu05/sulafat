@@ -42,7 +42,7 @@
 
 ## 4. CI 与发行产物
 
-- 已推送 tag `v0.4.1-alpha.2` 触发「Multi-platform beta packages」工作流（CI 结果待完成）。
+- 已推送 tag `v0.4.1-alpha.2`（提交 `a106785`）触发「Multi-platform beta packages」工作流，CI run **52069478075**（<https://github.com/houmu05/sulafat/actions/runs/52069478075>，结果待 CI 完成）。
 - 预期资产：Windows x64 `setup.exe` / `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
 
 ## 5. 已知限制 / 未验证
