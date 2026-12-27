@@ -6928,7 +6928,7 @@ fn cluster_same_title(library: &[IndexedTrack], indices: &[usize]) -> Vec<Vec<us
             .map(|name| name.to_ascii_lowercase());
         let tokens = artist_tokens(item.track.display_artist());
         let compact = artist_compact(item.track.display_artist());
-        let mut matches: Vec<usize> = clusters
+        let matches: Vec<usize> = clusters
             .iter()
             .enumerate()
             .filter(|(_, cluster)| {

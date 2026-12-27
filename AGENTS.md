@@ -14,6 +14,14 @@
 - 历史轮次记录只追加，不改旧编号的含义。
 - **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
 
+## 2026-12-27 清理 CI 编译警告
+
+**新增功能**
+- 无（本轮为编译警告清理）。
+
+**修复**
+- [FIX-013] CI（Linux/Android 非 Windows、非测试构建）报 5 个编译警告 → 清理死代码与冗余：`lilt-lua/src/host.rs` 的 `features()` 在非 Windows 目标上 `mut` 无效，加 `#[cfg_attr(not(windows), allow(unused_mut))]`；`lilt-audio/src/lib.rs` 删除从未构造的 `AudioCommand::SetVolume` 变体及两处 match 分支（`set_volume()` 直接写 `Shared::volume_bits`），删除从未读取的 `Playback.input_rate` 字段，将仅单测使用的 `ring_rate` 字段与 `rate()` 标为 `#[cfg(test)]`；`lilt-backend/src/lib.rs` 去掉多余的 `mut matches`（影响范围：`lilt-lua`/`lilt-audio`/`lilt-backend`；验证口径：核对 CI run `52058161515` 的 linux-arm64/linux-x86_64/android 日志确认仅有这 5 个警告，本地 `cargo fmt --all --check` 通过，离线 `cargo test --workspace` **99 passed / 2 ignored**，`cargo check --target aarch64-linux-android -p lilt-audio -p lilt-lua -p lilt-backend` 无警告通过；**未推送触发新 CI 复验**）。
+
 ## 2026-12-27 Lua 插件二维码登录与登录方式声明化
 
 **新增功能**

@@ -170,6 +170,7 @@ fn persist_storage(dir: &Path, storage: &BTreeMap<String, Json>) -> Result<(), S
 /// particular plugin did not declare `permissions.storage` (its APIs still
 /// enforce that declaration at call time).
 fn features() -> Vec<&'static str> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut features = vec![
         "crypto",
         "resources",

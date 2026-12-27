@@ -5,6 +5,10 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 清理 CI 编译警告
+
+- [x] **[FIX-013] 清理 CI（Linux/Android）编译警告**：`lilt-lua/src/host.rs` `features()` 非 Windows 下 `mut` 无效（`#[cfg_attr(not(windows), allow(unused_mut))]`）；`lilt-audio/src/lib.rs` 删除未构造的 `AudioCommand::SetVolume` 及 match 分支、未读取的 `Playback.input_rate` 字段，仅单测使用的 `ring_rate` 字段与 `rate()` 标为 `#[cfg(test)]`；`lilt-backend/src/lib.rs` 去掉多余 `mut matches`。验证：CI run `52058161515` 已完成 job 日志仅有这 5 个警告；`cargo fmt --all --check` 通过；离线 `cargo test --workspace` **99 passed / 2 ignored**；`cargo check --target aarch64-linux-android -p lilt-audio -p lilt-lua -p lilt-backend` 无警告通过；**未推送触发新 CI 复验**。
+
 ## 2026-12-27 Lua 插件二维码登录与平台接口化（v0.4.1-alpha）
 
 - [~] **发布 v0.4.1-alpha**：版本号 `lilt/Bern.toml` → `0.4.1-alpha`，发布脚本默认标签与 CI 发布说明同步；已提交 main（`1b2763e`）并推送 tag `v0.4.1-alpha`，多平台 CI run **52058161515** 已触发（结果待补，本地测试 **99 passed / 2 ignored**、双端 `bern check` **35 components / 1 window**、Windows release 构建通过）。

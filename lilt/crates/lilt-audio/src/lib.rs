@@ -58,7 +58,6 @@ enum AudioCommand {
     Load { path: PathBuf, start_ms: u64 },
     SetPaused(bool),
     Seek(u64),
-    SetVolume(f32),
     Stop,
     Shutdown,
 }
@@ -185,7 +184,7 @@ struct Playback {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
-    input_rate: u32,
+    #[cfg(test)]
     ring_rate: u32,
     pending: Vec<f32>,
     skip_frames: u64,
@@ -263,7 +262,7 @@ impl Playback {
             format,
             decoder,
             track_id,
-            input_rate,
+            #[cfg(test)]
             ring_rate,
             pending: Vec::with_capacity(CHUNK_FRAMES * 4),
             skip_frames: start_ms.saturating_mul(input_rate as u64) / 1000,
@@ -368,6 +367,7 @@ impl Playback {
         Ok(Pump::Progress)
     }
 
+    #[cfg(test)]
     fn rate(&self) -> u32 {
         self.ring_rate
     }
@@ -489,9 +489,6 @@ fn audio_thread(
                     }
                     let _ = wake.as_ref().map(|wake| wake());
                 }
-                AudioCommand::SetVolume(_) => {
-                    let _ = wake.as_ref().map(|wake| wake());
-                }
                 AudioCommand::Stop => {
                     playback = None;
                     current_path = None;
@@ -573,7 +570,6 @@ fn audio_thread(
                         AudioCommand::SetPaused(paused) => {
                             shared.paused.store(paused, Ordering::Release);
                         }
-                        AudioCommand::SetVolume(_) => {}
                         AudioCommand::Seek(_) | AudioCommand::Stop => {}
                     }
                 }
