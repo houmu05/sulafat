@@ -28,6 +28,7 @@
 - `cargo check --locked --offline --target aarch64-linux-android -p lilt-core`（NDK clang）通过。
 - `bern check --target windows` 与 `--target android` 均 **42 components / 1 window**。
 - `bern build --target windows --release` 通过。
+- `pwsh -File scripts/build-windows-beta.ps1 -Version 0.4.1-alpha.2` 本地打包与隔离冒烟通过：`scanned=3 首歌曲 · 1 张专辑; playing=0:01->0:02; paused=True; resumed=True; lua=已加载 · API v1; screenshot=115404 bytes`；生成本地 ZIP `7,056,647 bytes`，SHA-256 `ad2ca664bb092b7426778a79d21937a4bf1cc28e31eac4f0d1d149821093caaf`（`artifacts/release/` 暂存，未入库）。脚本同步修复冒烟路径/环境变量清除/UTF-8 输出解析（`[FIX-016]`）。
 - 新增单测：`parse_duration_seconds` 与 `seek_permille`（系统媒体位置秒 → 后端千分比）。
 
 ## 3. 原生实测（Windows 隔离实例）

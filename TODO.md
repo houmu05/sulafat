@@ -7,7 +7,8 @@
 
 ## 2026-12-27 发布 v0.4.1-alpha.2
 
-- [~] **发布 v0.4.1-alpha.2**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.2`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.2 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.md`。验证：`cargo fmt --all --check`、离线 `cargo test --workspace` **100 passed / 2 ignored**、`cargo check -p lilt-ui`、`cargo check --target aarch64-linux-android -p lilt-core`、双端 `bern check` **42 components / 1 window**、Windows release 构建通过；实拍与 SMTC 实测见 `docs/BETA-RELEASE.md`。**Android 真机未测；CI 结果待完成。**
+- [~] **发布 v0.4.1-alpha.2**：版本号 `lilt/Bern.toml` → `0.4.1-alpha.2`，`scripts/build-windows-beta.ps1` 默认标签与 `.github/workflows/multiplatform-beta.yml` 默认版本/说明同步；`docs/BETA-RELEASE.md` 更新为 alpha.2 验收记录，上一版归档 `docs/BETA-RELEASE-0.4.1-alpha.md`。验证：`cargo fmt --all --check`、离线 `cargo test --workspace` **100 passed / 2 ignored**、`cargo check -p lilt-ui`、`cargo check --target aarch64-linux-android -p lilt-core`、双端 `bern check` **42 components / 1 window**、Windows release 构建通过；`pwsh -File scripts/build-windows-beta.ps1 -Version 0.4.1-alpha.2` 本地打包与隔离冒烟通过（ZIP 7,056,647 bytes，SHA-256 `ad2ca664…caaf`）；实拍与 SMTC 实测见 `docs/BETA-RELEASE.md`。**Android 真机未测；CI 结果待完成。**
+- [x] **[FIX-016] 打包脚本冒烟路径与编码修复**：冒烟夹具移到短临时目录、`Remove-Item Env:BERN_IPC_DIR` 避免空字符串、控制台 UTF-8 解码；`pwsh` 全流程打包/冒烟通过。
 ## 2026-12-27 接入 Lyricify Fusion（SMTC）与 Android 系统媒体控件
 
 - [~] **[FEAT-015] 系统媒体控件（SMTC / Android MediaSession）**：`LiltEngine` 接入 `bern::now_playing`，同步标题/歌手/专辑/封面/时长/进度/播放状态/喜欢；Windows 播放中每秒刷新 SMTC 时间轴；`wake()` 处理系统 Play/Pause/Toggle/Next/Previous/Seek/Like 回控。验证：Windows 原生隔离实例 SMTC 会话正确显示并推进（2.3s→5.5s），暂停/继续/seek 60s/下一首回控与 CLI 状态一致；Lyricify Fusion 使用同一 SMTC 通道（本机已安装，未驱动其 UI 截图）；Android `cargo check --target aarch64-linux-android -p lilt-core` 与清单媒体服务检查通过；全量离线测试 **100 passed / 2 ignored**、双端 `bern check` **42 components / 1 window**、Windows release 构建通过；**未在 Android 真机/模拟器复测通知/锁屏/耳机键；已确认，纳入 v0.4.1-alpha.2**。

@@ -29,6 +29,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# CLI state is UTF-8 JSON; decode native output as UTF-8 so ConvertFrom-Json works on non-UTF-8 consoles.
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$OutputEncoding = [Console]::OutputEncoding
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'artifacts\release' }
 $lilt = Join-Path $root 'lilt'
