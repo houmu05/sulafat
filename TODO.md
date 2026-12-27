@@ -5,6 +5,10 @@
 > 验证证据与截图见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)。
 > 本文件与 [`AGENTS.md`](AGENTS.md) 供 AI 阅读：工程实现、本地能力与实测基线、当前边界、构建/测试命令和上下文重启指引在 AGENTS.md；这里只记任务与验证记录。[`README.md`](README.md) 只保留给人类看的项目介绍与特点。
 
+## 2026-12-27 发布 v0.4.1-alpha.5
+
+- [~] **发布 `v0.4.1-alpha.5`**：`lilt/Bern.toml` 应用版本、`.github/workflows/multiplatform-beta.yml` 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.5`；`docs/BETA-RELEASE.md` 归档为 `docs/BETA-RELEASE-0.4.1-alpha.4.md` 并刷新本版记录；汇总 `FEAT-026`–`FEAT-032` 与 `FIX-029`–`FIX-032`。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo test --locked --offline --workspace` **151 passed / 4 ignored**、`cargo deny check`、`cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core` 通过；**未重跑本地 bern check/打包与原生在线缓存实测，CI 产物待 tag 推送后构建**。
+
 ## 2026-12-27 在线流式缓存治理 V1（稳定键/Sidecar/配额/LRU/租约/取消/Spool）
 
 - [~] **[FEAT-032] Stream Cache Governance V1**：新增 `stream_cache.rs`，SHA-256 稳定 Request/Variant key、`streams/<provider>/<req>.<var>.<suffix>` + sidecar `.meta`（Writing/Complete/Invalid）、Windows `MoveFileExW`/Unix rename 原子替换；快速命中（actual==requested）与 resolve 后精确匹配；配额（桌面 512 MiB/Android 256 MiB、单曲 48 MiB 预留、90% LRU 驱逐、`Reserve=clamp(2%,128MiB,512MiB)`、Windows/Unix 磁盘空间查询与注入）、RAII 租约（下载 `.part`/播放完整缓存/Spool，`AudioEvent::SourceReleased` 后释放）、取消令牌与 `Running→Committing` 提交仲裁（切歌/清空队列/插件变更/drop 取消，`StreamGate::cancel` 静默结束）、Session Spool（`<data>/spool`，配额/空间/并发/no-store/session 策略回退）、后台恢复扫描清理损坏/孤儿/旧版 `.done` 缓存且跳过 `streams/saf`；`docs/LAZER-LUA-REFERENCE.md` 补充 `cachePolicy`。验证：`cargo test --locked --offline --workspace` **151 passed / 4 ignored**（backend 85、audio 5 等）、fmt/clippy/deny、Android `cargo check` 通过；**未原生实测在线播放/切歌取消/插件禁用/驱逐/续传（V1.1 未做 Range 续传），未实测真实响应 `cachePolicy`/`no-store`，未重跑 bern check/release**。

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.1-alpha.4)
+        description: Release version label (for example 0.4.1-alpha.5)
         required: true
-        default: 0.4.1-alpha.4
+        default: 0.4.1-alpha.5
         type: string
   push:
     tags:
