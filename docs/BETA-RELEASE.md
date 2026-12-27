@@ -37,7 +37,7 @@
 
 ## 3. CI 与发行产物
 
-- 推送 tag `v0.4.1-alpha` 触发「Multi-platform beta packages」工作流；构建与 release 结果待 CI 完成后补充。
+- 已推送 tag `v0.4.1-alpha`（提交 `1b2763e`）触发「Multi-platform beta packages」工作流，CI run **52058161515**（结果待 CI 完成后补充）。
 - 预期资产：Windows x64 `setup.exe` / `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
 
 ## 4. 已知限制 / 未验证

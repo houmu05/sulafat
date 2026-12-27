@@ -7,7 +7,7 @@
 
 ## 2026-12-27 Lua 插件二维码登录与平台接口化（v0.4.1-alpha）
 
-- [~] **发布 v0.4.1-alpha**：版本号 `lilt/Bern.toml` → `0.4.1-alpha`，发布脚本默认标签与 CI 发布说明同步；提交 main 并推送 tag `v0.4.1-alpha` 触发多平台 CI 与 prerelease（CI 结果待补）。
+- [~] **发布 v0.4.1-alpha**：版本号 `lilt/Bern.toml` → `0.4.1-alpha`，发布脚本默认标签与 CI 发布说明同步；已提交 main（`1b2763e`）并推送 tag `v0.4.1-alpha`，多平台 CI run **52058161515** 已触发（结果待补，本地测试 **99 passed / 2 ignored**、双端 `bern check` **35 components / 1 window**、Windows release 构建通过）。
 
 - [~] **[FEAT-013] Lua 插件二维码登录**：新增 `start_qr_login`/`cancel_qr_login`、`qr_state/qr_status/qr_has_image/qr_image`、`online_qr_supported/online_cookie_supported`；通过插件 `qrKey`/`qrUrl`/`qrCheck` 生成并轮询二维码，内置 QR Version 5-L 编码与 PNG 输出（`data_dir/qr/`），状态映射 801/802/803/800/8821，登录成功刷新会话并同步在线喜欢；进入账户页未登录时自动生成。界面二维码主卡片 + Cookie 备用卡片（预览 `vibe_images/sulafat-qr-login-preview.png`），按 `describe.auth` 显示可用方式。平台侧移除 NetEase 专用网关选择，改用 `gateway_supports_auth`/`account_gateway_index`。验证：离线测试 **99 passed / 2 ignored**、`cargo fmt --all --check`、`cargo check -p lilt-ui`、双端 `bern check` **35 components / 1 window**、Windows release 构建通过；**未做真实扫码联网登录与原生截图验证**。
 - [x] 协作约定：AGENTS §1 补充“平台只保留通用接口，具体平台实现由 Lua 插件完成”。
