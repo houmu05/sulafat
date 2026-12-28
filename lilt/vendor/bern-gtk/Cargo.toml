@@ -1,0 +1,38 @@
+# Vendored from Bern 0.7.1 with the LazyGrid/LazyRow dispose fix in src/lazy.rs;
+# dependencies resolve from crates.io because ../bern-* is outside this crate.
+[package]
+name = "bern-gtk"
+description = "GTK 4 runtime of the `gtk + linux` target: libadwaita widgets bound to the Bern session runtime"
+version = "0.7.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100"
+homepage = "https://bern.aimes-soft.com"
+documentation = "https://bern.aimes-soft.com/docs"
+repository = "https://github.com/AimesSoft/Bern"
+categories = ["gui"]
+keywords = ["gui", "native-ui", "gtk4", "libadwaita", "linux"]
+
+# Built only for Linux applications, by the crates `bern build` generates.
+# It is not a member of the Bern workspace, so GTK is never a requirement
+# for building the other targets.
+[workspace]
+
+[features]
+script = ["dep:webkit6", "dep:bern-script"]
+webpage = ["dep:webkit6"]
+
+[dependencies]
+bern-script = { version = "=0.7.1", optional = true }
+webkit6 = { version = "0.6.1", optional = true }
+serde_json = "1"
+bern-ffi = { version = "=0.7.1" }
+bern-image = { version = "=0.7.1" }
+libc = "0.2"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+glib = "0.22"
+gio = "0.22"
+# Pictures from http(s) addresses: gio only reaches them through gvfs, which
+# has no timeouts and shares one connection pool for all of a user's programs.
+soup = { package = "soup3", version = "0.9" }

@@ -322,6 +322,8 @@ delegate_commands! {
     fn scan(folder: String);
     fn scan_document(folder: MediaSource);
     fn rescan();
+    fn keep_duplicates();
+    fn remove_duplicates();
     fn search(query: String);
     fn clear_search();
     fn next_page();

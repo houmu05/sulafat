@@ -14,10 +14,10 @@ use lilt_domain::{
 };
 use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
-    self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, CacheLimit, ConsoleTab, LibraryTab,
-    LyricLine, OnlineQuality, OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow,
-    RecommendedAlbumRow, SearchTab, SettingsSection, Snapshot, SortKey, SourceRow, StorePluginRow,
-    TrackRow,
+    self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, CacheLimit, ConsoleTab,
+    DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page, PlaybackMode,
+    PlaylistRow, PluginRow, QueueRow, RecommendedAlbumRow, SearchTab, SettingsSection, Snapshot,
+    SortKey, SourceRow, StorePluginRow, TrackRow,
 };
 use recommendation::{
     AlbumCandidate, QueueSignals, RecommendationCategory, RecommendationStore, artist_key,
@@ -43,6 +43,7 @@ use walkdir::WalkDir;
 
 mod recommendation;
 mod stream_cache;
+mod trash;
 
 const PAGE_SIZE: usize = 50;
 const QUEUE_PAGE_SIZE: usize = 50;
@@ -94,6 +95,9 @@ struct IndexedTrack {
     track_no: u32,
     year: Option<u32>,
     album_artist: String,
+    /// SHA-256 of the audio file when its byte size collides with another file.
+    content_hash: String,
+    file_size: u64,
 }
 
 struct ScannedTrack {
@@ -105,6 +109,17 @@ struct ScannedTrack {
     track_no: u32,
     year: Option<u32>,
     album_artist: String,
+    content_hash: String,
+    file_size: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DuplicateGroup {
+    hash: String,
+    file_size: u64,
+    keeper: String,
+    duplicates: Vec<String>,
+    members: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -452,6 +467,9 @@ struct Persist {
     /// Explicit opt-in for proxy fake-IP DNS answers (198.18.0.0/15).
     #[serde(default)]
     allow_fake_ip: bool,
+    /// Content hashes of duplicate groups the user chose to keep.
+    #[serde(default)]
+    kept_duplicate_hashes: Vec<String>,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -631,6 +649,7 @@ pub struct Backend {
     audio_events: Receiver<AudioEvent>,
     scan_tx: Sender<Result<Vec<ScannedTrack>, String>>,
     scan_rx: Receiver<Result<Vec<ScannedTrack>, String>>,
+    duplicate_groups: Vec<DuplicateGroup>,
     update_tx: Sender<Result<(String, String), String>>,
     update_rx: Receiver<Result<(String, String), String>>,
     update_pending: bool,
@@ -1862,10 +1881,112 @@ fn default_music_folder() -> String {
     {
         let home = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        home.map(|h| h.join("Music").display().to_string())
-            .unwrap_or_else(|| "Music".into())
+        #[cfg(unix)]
+        let (xdg_music, user_dirs) = {
+            let xdg_music = std::env::var_os("XDG_MUSIC_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|dir| dir.join(".config")));
+            let user_dirs =
+                config_dir.and_then(|dir| std::fs::read_to_string(dir.join("user-dirs.dirs")).ok());
+            (xdg_music, user_dirs)
+        };
+        #[cfg(not(unix))]
+        let (xdg_music, user_dirs): (Option<PathBuf>, Option<String>) = (None, None);
+        resolve_music_folder(
+            home.as_deref(),
+            xdg_music.as_deref(),
+            user_dirs.as_deref(),
+            |dir| dir.is_dir(),
+        )
     }
+}
+
+/// Linux desktops localize the default music folder through XDG user dirs, and
+/// Flatpak only exposes `xdg-music`, so follow `XDG_MUSIC_DIR` before the
+/// `user-dirs.dirs` entry and `$HOME/Music`, preferring an existing directory.
+#[cfg(not(target_os = "android"))]
+fn resolve_music_folder(
+    home: Option<&Path>,
+    xdg_music: Option<&Path>,
+    user_dirs: Option<&str>,
+    exists: impl Fn(&Path) -> bool,
+) -> String {
+    let mut raw: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = xdg_music {
+        raw.push(expand_home_prefix(&dir.to_string_lossy(), home));
+    }
+    if let Some(dir) = user_dirs.and_then(|text| parse_xdg_music_dir(text, home)) {
+        raw.push(dir);
+    }
+    if let Some(home) = home {
+        raw.push(home.join("Music"));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for candidate in raw {
+        if candidate.as_os_str().is_empty()
+            || Some(candidate.as_path()) == home
+            || candidates.contains(&candidate)
+        {
+            continue;
+        }
+        candidates.push(candidate);
+    }
+    candidates
+        .iter()
+        .find(|dir| exists(dir))
+        .or_else(|| candidates.first())
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|| "Music".into())
+}
+
+#[cfg(not(target_os = "android"))]
+fn parse_xdg_music_dir(contents: &str, home: Option<&Path>) -> Option<PathBuf> {
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(value) = line.strip_prefix("XDG_MUSIC_DIR=") else {
+            continue;
+        };
+        let mut value = value.trim();
+        if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+            value = &value[1..value.len() - 1];
+        }
+        let value = value.replace("\\\"", "\"").replace("\\\\", "\\");
+        let path = expand_home_prefix(&value, home);
+        if path.as_os_str().is_empty() || Some(path.as_path()) == home {
+            continue;
+        }
+        return Some(path);
+    }
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+fn expand_home_prefix(value: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = value.trim();
+    let rest = trimmed
+        .strip_prefix("${HOME}")
+        .or_else(|| trimmed.strip_prefix("$HOME"));
+    if let Some(rest) = rest {
+        let Some(home) = home else {
+            return PathBuf::new();
+        };
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        return if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
+    }
+    PathBuf::from(trimmed)
 }
 
 impl Drop for Backend {
@@ -2035,6 +2156,11 @@ impl Default for Backend {
                 data_dir: String::new(),
                 platform_label: platform_label(),
                 storage_android: cfg!(target_os = "android"),
+                has_duplicates: false,
+                duplicates_removable: cfg!(not(target_os = "android")),
+                duplicate_rows: Vec::new(),
+                duplicate_summary: "尚未扫描曲库。".into(),
+                duplicate_note: String::new(),
                 update_note: String::new(),
                 log_export_note: String::new(),
                 backend_revision: 0,
@@ -2055,6 +2181,7 @@ impl Default for Backend {
             audio_events,
             scan_tx,
             scan_rx,
+            duplicate_groups: Vec::new(),
             update_tx,
             update_rx,
             update_pending: false,
@@ -2716,10 +2843,67 @@ impl Backend {
         if changed {
             self.save_persist();
         }
-        self.state.feedback = format!("扫描完成：发现 {count} 首可播放音频。");
+        self.state.duplicate_note.clear();
+        self.refresh_duplicates();
+        let duplicate_groups = self.duplicate_groups.len();
+        self.state.feedback = if duplicate_groups > 0 {
+            format!(
+                "扫描完成：发现 {count} 首可播放音频；发现 {duplicate_groups} 组内容相同的重复歌曲，可在 设置 → 存储 处理。"
+            )
+        } else {
+            format!("扫描完成：发现 {count} 首可播放音频。")
+        };
         self.page = 0;
         self.hydrate_local_online_covers();
         self.rebuild_view();
+    }
+
+    fn refresh_duplicates(&mut self) {
+        let kept: HashSet<String> = self.persist.kept_duplicate_hashes.iter().cloned().collect();
+        self.duplicate_groups = build_duplicate_groups(&self.library, &kept);
+        let groups = self.duplicate_groups.clone();
+        self.state.duplicate_rows.clear();
+        let mut duplicate_files = 0usize;
+        let mut reclaimable = 0u64;
+        for (group_index, group) in groups.iter().enumerate() {
+            let group_label = format!("第 {} 组", group_index + 1);
+            for id in &group.members {
+                let Some(&index) = self.by_id.get(id) else {
+                    continue;
+                };
+                let item = &self.library[index];
+                let keep = *id == group.keeper;
+                if !keep {
+                    duplicate_files += 1;
+                    reclaimable = reclaimable.saturating_add(group.file_size);
+                }
+                let mut detail = vec![item.track.title.clone()];
+                let artist = item.track.display_artist();
+                if !artist.is_empty() && artist != "未知艺术家" {
+                    detail.push(artist.to_string());
+                }
+                detail.push(format_bytes(group.file_size));
+                detail.push(if keep { "保留" } else { "移入回收站" }.to_string());
+                self.state.duplicate_rows.push(DuplicateRow {
+                    id: id.clone(),
+                    index: group_label.clone(),
+                    title: track_file_name(id),
+                    detail: detail.join(" · "),
+                    keep,
+                });
+            }
+        }
+        self.state.has_duplicates = !self.duplicate_groups.is_empty();
+        self.state.duplicate_summary = if self.duplicate_groups.is_empty() {
+            "未发现内容相同的重复歌曲。".into()
+        } else {
+            format!(
+                "发现 {} 组内容相同的歌曲，{} 个重复文件可移入回收站（约 {}）。",
+                self.duplicate_groups.len(),
+                duplicate_files,
+                format_bytes(reclaimable)
+            )
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -9636,6 +9820,100 @@ impl lilt::Commands for Backend {
         self.begin_scan(folder)
     }
 
+    fn keep_duplicates(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if self.duplicate_groups.is_empty() {
+            self.state.duplicate_note = "没有需要保留的重复歌曲。".into();
+            return Ok(());
+        }
+        let groups = self
+            .duplicate_groups
+            .iter()
+            .map(|group| group.hash.clone())
+            .collect::<Vec<_>>();
+        for hash in &groups {
+            if !self.persist.kept_duplicate_hashes.contains(hash) {
+                self.persist.kept_duplicate_hashes.push(hash.clone());
+            }
+        }
+        self.save_persist();
+        self.refresh_duplicates();
+        self.state.duplicate_note = format!(
+            "已保留 {} 组重复文件，之后扫描不再提示这些内容。",
+            groups.len()
+        );
+        Ok(())
+    }
+
+    fn remove_duplicates(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if self.duplicate_groups.is_empty() {
+            self.state.duplicate_note = "没有可移入回收站的重复文件。".into();
+            return Ok(());
+        }
+        let groups = self.duplicate_groups.clone();
+        let mut removed: HashSet<String> = HashSet::new();
+        let mut trashed = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for group in &groups {
+            for id in &group.duplicates {
+                let Some(path) = local_file_path(id) else {
+                    failed.push(format!("{}：不是本地文件", track_file_name(id)));
+                    continue;
+                };
+                match trash::move_to_trash(&path) {
+                    Ok(()) => {
+                        trashed += 1;
+                        removed.insert(id.clone());
+                    }
+                    Err(error) => failed.push(format!("{}：{error}", track_file_name(id))),
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.library
+                .retain(|item| !removed.contains(&item.track.id));
+            self.opened_tracks
+                .retain(|item| !removed.contains(&item.track.id));
+            self.by_id = self
+                .library
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.track.id.clone(), index))
+                .collect();
+            if !self.state.current_online && removed.contains(&self.state.current_id) {
+                self.release_current_audio_lease();
+                self.cancel_active_online_stream();
+                self.current_audio_path = None;
+                self.online_play_generation = self.online_play_generation.wrapping_add(1);
+                self.queue.stop();
+                if let Some(audio) = &self.audio {
+                    let _ = audio.stop();
+                }
+                self.state.has_current = false;
+                self.state.playing = false;
+                self.save_queue_state(false);
+                self.refresh_queue_rows();
+            }
+        }
+        self.refresh_duplicates();
+        self.rebuild_view();
+        let mut note = format!("已将 {trashed} 个重复文件移入回收站。");
+        if !failed.is_empty() {
+            note.push_str(&format!(
+                " 仍有 {} 个未能移入回收站：{}",
+                failed.len(),
+                failed.join("；")
+            ));
+        }
+        self.state.duplicate_note = note.clone();
+        self.state.feedback = note.clone();
+        if trashed == 0 && !failed.is_empty() {
+            return Err(CommandError::new("trash_failed", note));
+        }
+        Ok(())
+    }
+
     fn check_update(&mut self, current: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         let current = current.trim().to_string();
@@ -11109,6 +11387,8 @@ fn index_scanned(item: ScannedTrack) -> IndexedTrack {
         track_no: item.track_no,
         year: item.year,
         album_artist: item.album_artist,
+        content_hash: item.content_hash,
+        file_size: item.file_size,
     }
 }
 
@@ -11189,6 +11469,8 @@ fn scanned_placeholder(id: &str, fallback_title: &str, ext: &str) -> ScannedTrac
         track_no: 0,
         year: None,
         album_artist: String::new(),
+        content_hash: String::new(),
+        file_size: 0,
     }
 }
 
@@ -11265,7 +11547,7 @@ fn fill_scanned(
 }
 
 fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
-    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -11285,8 +11567,10 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
         if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
             continue;
         }
-        files.push((path.to_path_buf(), ext));
+        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        files.push((path.to_path_buf(), ext, size));
     }
+    let duplicate_sizes = colliding_sizes(files.iter().map(|(_, _, size)| *size));
     let workers = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(4)
@@ -11295,7 +11579,7 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
     if workers <= 1 {
         return Ok(files
             .iter()
-            .map(|(path, ext)| scan_one(path, ext))
+            .map(|(path, ext, size)| scan_local_file(path, ext, *size, &duplicate_sizes))
             .collect());
     }
     let chunk_size = files.len().div_ceil(workers);
@@ -11304,11 +11588,17 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
         let mut handles = Vec::new();
         for (chunk_index, chunk) in files.chunks(chunk_size).enumerate() {
             let base = chunk_index * chunk_size;
+            let duplicate_sizes = &duplicate_sizes;
             handles.push(scope.spawn(move || {
                 chunk
                     .iter()
                     .enumerate()
-                    .map(|(offset, (path, ext))| (base + offset, scan_one(path, ext)))
+                    .map(|(offset, (path, ext, size))| {
+                        (
+                            base + offset,
+                            scan_local_file(path, ext, *size, duplicate_sizes),
+                        )
+                    })
                     .collect::<Vec<_>>()
             }));
         }
@@ -11321,6 +11611,59 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
     let mut indexed: Vec<(usize, ScannedTrack)> = parts.into_iter().flatten().collect();
     indexed.sort_by_key(|(index, _)| *index);
     Ok(indexed.into_iter().map(|(_, track)| track).collect())
+}
+
+fn colliding_sizes(sizes: impl Iterator<Item = u64>) -> HashSet<u64> {
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for size in sizes {
+        *counts.entry(size).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(size, count)| (count > 1).then_some(size))
+        .collect()
+}
+
+fn scan_local_file(
+    path: &Path,
+    ext: &str,
+    size: u64,
+    duplicate_sizes: &HashSet<u64>,
+) -> ScannedTrack {
+    let mut scanned = scan_one(path, ext);
+    scanned.file_size = size;
+    if duplicate_sizes.contains(&size) {
+        scanned.content_hash = hash_file_sha256(path).unwrap_or_default();
+    }
+    scanned
+}
+
+fn hash_reader_sha256(mut reader: impl std::io::Read) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut text = String::with_capacity(64);
+    use std::fmt::Write as _;
+    for byte in digest {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    Some(text)
+}
+
+fn hash_file_sha256(path: &Path) -> Option<String> {
+    hash_reader_sha256(fs::File::open(path).ok()?)
+}
+
+fn hash_saf_sha256(url: &str) -> Option<String> {
+    hash_reader_sha256(bern::files::open(url).ok()?)
 }
 
 fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
@@ -11346,7 +11689,7 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         }
     })?;
     let mut lrc_by_path: HashMap<String, String> = HashMap::new();
-    let mut audio: Vec<(String, String, String, String)> = Vec::new();
+    let mut audio: Vec<(String, String, String, String, u64)> = Vec::new();
     for entry in entries {
         if entry.folder {
             continue;
@@ -11358,11 +11701,12 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         if ext == "lrc" {
             lrc_by_path.insert(entry.path.to_lowercase(), entry.url);
         } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-            audio.push((entry.url, entry.path, entry.name, ext));
+            audio.push((entry.url, entry.path, entry.name, ext, entry.size));
         }
     }
+    let duplicate_sizes = colliding_sizes(audio.iter().map(|(_, _, _, _, size)| *size));
     let mut tracks = Vec::with_capacity(audio.len());
-    for (url, relative_path, name, ext) in audio {
+    for (url, relative_path, name, ext, size) in audio {
         let lrc_key = format!(
             "{}.lrc",
             relative_path
@@ -11372,7 +11716,12 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         )
         .to_lowercase();
         let lrc_url = lrc_by_path.get(&lrc_key).map(String::as_str);
-        tracks.push(scan_saf_one(&url, &name, &ext, lrc_url));
+        let mut scanned = scan_saf_one(&url, &name, &ext, lrc_url);
+        scanned.file_size = size;
+        if duplicate_sizes.contains(&size) {
+            scanned.content_hash = hash_saf_sha256(&url).unwrap_or_default();
+        }
+        tracks.push(scanned);
     }
     Ok(tracks)
 }
@@ -11436,6 +11785,117 @@ fn scan_one(path: &Path, ext: &str) -> ScannedTrack {
     let sidecar = read_sidecar_lrc(path);
     fill_scanned(&mut scanned, tagged, ext, sidecar);
     scanned
+}
+
+fn track_file_name(id: &str) -> String {
+    if is_saf_url(id) {
+        let name = MediaSource::new(id).file_name().unwrap_or_default();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    Path::new(id)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id)
+        .to_string()
+}
+
+fn looks_like_copy_name(name: &str) -> bool {
+    let stem = name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(name)
+        .trim()
+        .to_lowercase();
+    if stem.ends_with("副本")
+        || stem.ends_with(" copy")
+        || stem.ends_with("-copy")
+        || stem.ends_with("_copy")
+    {
+        return true;
+    }
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
+        if let Some(rest) = stem.strip_suffix(close)
+            && let Some(position) = rest.rfind(open)
+        {
+            let inner = rest[position + open.len_utf8()..].trim();
+            if !inner.is_empty() && inner.chars().all(|ch| ch.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn duplicate_name_score(id: &str, name: &str) -> (u8, usize, usize, String, String) {
+    let penalty = u8::from(looks_like_copy_name(name));
+    let name_key = name.to_lowercase();
+    let depth = id.matches(['/', '\\']).count();
+    (
+        penalty,
+        name_key.chars().count(),
+        depth,
+        name_key,
+        id.to_string(),
+    )
+}
+
+fn choose_duplicate_keeper(library: &[IndexedTrack], indices: &[usize]) -> usize {
+    indices
+        .iter()
+        .copied()
+        .min_by_key(|&index| {
+            let id = &library[index].track.id;
+            duplicate_name_score(id, &track_file_name(id))
+        })
+        .unwrap_or(indices[0])
+}
+
+fn build_duplicate_groups(library: &[IndexedTrack], kept: &HashSet<String>) -> Vec<DuplicateGroup> {
+    use std::collections::BTreeMap;
+    let mut buckets: BTreeMap<(u64, String), Vec<usize>> = BTreeMap::new();
+    for (index, item) in library.iter().enumerate() {
+        if !item.content_hash.is_empty() {
+            buckets
+                .entry((item.file_size, item.content_hash.clone()))
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut groups = Vec::new();
+    for ((file_size, hash), indices) in buckets {
+        if indices.len() < 2 || kept.contains(&hash) {
+            continue;
+        }
+        let keeper_index = choose_duplicate_keeper(library, &indices);
+        let keeper = library[keeper_index].track.id.clone();
+        let mut duplicates: Vec<String> = indices
+            .iter()
+            .filter(|&&index| index != keeper_index)
+            .map(|&index| library[index].track.id.clone())
+            .collect();
+        duplicates.sort_by_key(|id| duplicate_name_score(id, &track_file_name(id)));
+        let mut members = Vec::with_capacity(duplicates.len() + 1);
+        members.push(keeper.clone());
+        members.extend(duplicates.iter().cloned());
+        groups.push(DuplicateGroup {
+            hash,
+            file_size,
+            keeper,
+            duplicates,
+            members,
+        });
+    }
+    groups
+}
+
+fn local_file_path(id: &str) -> Option<PathBuf> {
+    if is_saf_url(id) {
+        return None;
+    }
+    Some(PathBuf::from(id))
 }
 
 fn materialize_document(url: &str) -> Result<PathBuf, CommandError> {
@@ -12382,6 +12842,130 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_groups_prefer_clean_file_name_and_skip_kept_hashes() {
+        let mut plain = test_indexed(Track {
+            id: "/music/Song.flac".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 1000,
+            origin: TrackOrigin::Local {
+                path: "/music/Song.flac".into(),
+            },
+        });
+        plain.content_hash = "hash-a".into();
+        plain.file_size = 4096;
+        let mut copy = test_indexed(Track {
+            id: "/music/Song (1).flac".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 1000,
+            origin: TrackOrigin::Local {
+                path: "/music/Song (1).flac".into(),
+            },
+        });
+        copy.content_hash = "hash-a".into();
+        copy.file_size = 4096;
+        let mut other = test_indexed(Track {
+            id: "/music/Other.flac".into(),
+            title: "Other".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 1000,
+            origin: TrackOrigin::Local {
+                path: "/music/Other.flac".into(),
+            },
+        });
+        other.content_hash = "hash-b".into();
+        other.file_size = 4096;
+        assert!(looks_like_copy_name("Song (1).flac"));
+        assert!(looks_like_copy_name("Song - 副本.flac"));
+        assert!(!looks_like_copy_name("Song.flac"));
+        let library = vec![copy, other, plain];
+        let groups = build_duplicate_groups(&library, &HashSet::new());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].keeper, "/music/Song.flac");
+        assert_eq!(groups[0].duplicates, vec!["/music/Song (1).flac"]);
+        assert!(build_duplicate_groups(&library, &HashSet::from(["hash-a".into()])).is_empty());
+    }
+
+    #[test]
+    fn scan_folder_hashes_identical_content_with_different_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-duplicate-scan-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("Song.wav");
+        let second = dir.join("Song (1).wav");
+        write_test_wav(&first);
+        fs::copy(&first, &second).unwrap();
+        let scanned = scan_folder(&dir).unwrap();
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned.iter().all(|item| item.file_size > 0));
+        assert!(scanned.iter().all(|item| !item.content_hash.is_empty()));
+        assert_eq!(scanned[0].content_hash, scanned[1].content_hash);
+
+        let mut backend = Backend::default();
+        backend.library = scanned.into_iter().map(index_scanned).collect();
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        backend.refresh_duplicates();
+        assert!(backend.state.has_duplicates);
+        assert_eq!(backend.state.duplicate_rows.len(), 2);
+        assert_eq!(backend.state.duplicate_rows[0].title, "Song.wav");
+        assert!(backend.state.duplicate_rows[0].keep);
+        assert_eq!(backend.state.duplicate_rows[1].title, "Song (1).wav");
+        assert!(!backend.state.duplicate_rows[1].keep);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn music_folder_follows_xdg_localized_user_directory() {
+        let home = Path::new("/home/seele");
+        let localized = home.join("音乐");
+        assert_eq!(
+            parse_xdg_music_dir("XDG_MUSIC_DIR=\"$HOME/音乐\"\n", Some(home)),
+            Some(localized.clone())
+        );
+        assert_eq!(
+            parse_xdg_music_dir("XDG_MUSIC_DIR=\"${HOME}/音乐\"\n", Some(home)),
+            Some(localized.clone())
+        );
+        assert_eq!(
+            resolve_music_folder(
+                Some(home),
+                Some(Path::new("/home/seele/Music")),
+                Some("XDG_MUSIC_DIR=\"$HOME/音乐\"\n"),
+                |dir| dir == localized,
+            ),
+            localized.display().to_string()
+        );
+        // A disabled entry (`$HOME/`) and missing candidates fall back to Music.
+        assert_eq!(
+            resolve_music_folder(Some(home), None, Some("XDG_MUSIC_DIR=\"$HOME/\"\n"), |_| {
+                false
+            },),
+            home.join("Music").display().to_string()
+        );
+        assert_eq!(
+            resolve_music_folder(Some(home), None, None, |_| false),
+            home.join("Music").display().to_string()
+        );
+        assert_eq!(
+            parse_xdg_music_dir("# comment\nXDG_MUSIC_DIR=\"/data/音乐\"\n", Some(home)),
+            Some(PathBuf::from("/data/音乐"))
+        );
+    }
+
+    #[test]
     fn saf_scan_walks_tree_and_reads_sidecar_lrc() {
         let dir = std::env::temp_dir().join(format!(
             "lilt-saf-scan-{}-{}",
@@ -13069,6 +13653,8 @@ mod tests {
             track_no: 1,
             year: None,
             album_artist: String::new(),
+            content_hash: String::new(),
+            file_size: 0,
         }
     }
 

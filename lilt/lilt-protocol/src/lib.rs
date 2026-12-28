@@ -248,6 +248,20 @@ pub mod lilt {
         pub has_cover: bool,
     }
 
+    /// One member of a content-duplicate group in Settings > Storage.
+    #[value]
+    pub struct DuplicateRow {
+        pub id: String,
+        #[content]
+        pub index: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub detail: String,
+        /// True for the file that stays in the library.
+        pub keep: bool,
+    }
+
     /// One source row in Search → Sources.
     #[value]
     pub struct SourceRow {
@@ -655,6 +669,19 @@ pub mod lilt {
         /// The resolved application data directory shown on 设置 → 存储.
         #[content]
         pub data_dir: String,
+        /// Whether content-duplicate songs were found in the current library.
+        pub has_duplicates: bool,
+        /// Whether this platform can move duplicate files to the system trash.
+        pub duplicates_removable: bool,
+        /// Keep / duplicate members of every detected content-duplicate group.
+        #[keyed(id)]
+        pub duplicate_rows: Vec<DuplicateRow>,
+        /// One-line duplicate summary shown on 设置 → 存储.
+        #[content]
+        pub duplicate_summary: String,
+        /// Result line for keeping or trashing duplicate files.
+        #[content]
+        pub duplicate_note: String,
         /// Build platform label, e.g. "Windows x64" or "Android arm64".
         #[content]
         pub platform_label: String,
@@ -717,6 +744,11 @@ pub mod lilt {
         fn scan_document(&mut self, folder: MediaSource) -> Result<(), CommandError>;
         /// Scan the folder the engine already holds.
         fn rescan(&mut self) -> Result<(), CommandError>;
+        /// Keep the current content-duplicate files in the library and remember
+        /// not to offer removing these contents again.
+        fn keep_duplicates(&mut self) -> Result<(), CommandError>;
+        /// Move the non-kept files of every duplicate group to the system trash.
+        fn remove_duplicates(&mut self) -> Result<(), CommandError>;
         fn search(&mut self, query: String) -> Result<(), CommandError>;
         fn clear_search(&mut self) -> Result<(), CommandError>;
         fn next_page(&mut self) -> Result<(), CommandError>;

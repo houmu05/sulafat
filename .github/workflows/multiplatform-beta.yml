@@ -171,26 +171,13 @@ jobs:
           PIN_DIR="$RUNNER_TEMP/bern-pin-bin"
           mkdir -p "$PIN_DIR"
           printf '%s\n' "$REAL_CARGO" > "$PIN_DIR/real-cargo-path"
+          printf '%s\n' "$GITHUB_WORKSPACE" > "$PIN_DIR/repo-root"
           cat > "$PIN_DIR/cargo" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
           HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-          REAL="$(cat "$HERE/real-cargo-path")"
-          M=""
-          prev=""
-          for a in "$@"; do
-            if [ "$prev" = "--manifest-path" ]; then M="$a"; fi
-            prev="$a"
-          done
-          if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
-          case "$M" in
-            */target/bern/*)
-              if [ -f "$M" ]; then
-                sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$M"
-              fi
-              ;;
-          esac
-          exec "$REAL" "$@"
+          export LILT_REAL_CARGO="$(cat "$HERE/real-cargo-path")"
+          exec bash "$(cat "$HERE/repo-root")/scripts/linux-cargo-wrapper.sh" "$@"
           EOF
           chmod +x "$PIN_DIR/cargo"
           echo "$PIN_DIR" >> "$GITHUB_PATH"
@@ -220,7 +207,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo flatpak remote-add --if-not-exists --system flathub https://flathub.org/repo/flathub.flatpakrepo
-          sudo flatpak install -y --noninteractive --system flathub org.gnome.Platform//48 org.gnome.Sdk//48
+          sudo flatpak install -y --noninteractive --system flathub org.gnome.Platform//50 org.gnome.Sdk//50
           work="$RUNNER_TEMP/flatpak"
           rm -rf "$work"
           mkdir -p "$work/deb-root"
@@ -306,26 +293,13 @@ jobs:
           PIN_DIR="$RUNNER_TEMP/bern-pin-bin"
           mkdir -p "$PIN_DIR"
           printf '%s\n' "$REAL_CARGO" > "$PIN_DIR/real-cargo-path"
+          printf '%s\n' "$GITHUB_WORKSPACE" > "$PIN_DIR/repo-root"
           cat > "$PIN_DIR/cargo" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
           HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-          REAL="$(cat "$HERE/real-cargo-path")"
-          M=""
-          prev=""
-          for a in "$@"; do
-            if [ "$prev" = "--manifest-path" ]; then M="$a"; fi
-            prev="$a"
-          done
-          if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
-          case "$M" in
-            */target/bern/*)
-              if [ -f "$M" ]; then
-                sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$M"
-              fi
-              ;;
-          esac
-          exec "$REAL" "$@"
+          export LILT_REAL_CARGO="$(cat "$HERE/real-cargo-path")"
+          exec bash "$(cat "$HERE/repo-root")/scripts/linux-cargo-wrapper.sh" "$@"
           EOF
           chmod +x "$PIN_DIR/cargo"
           echo "$PIN_DIR" >> "$GITHUB_PATH"
@@ -448,6 +422,7 @@ jobs:
           echo "- **Lua 插件二维码登录**：设置→账户新增二维码登录主卡片，Cookie 登录保留为备用；平台只保留通用接口（\`qrKey/qrUrl/qrCheck\` 与 \`describe.auth\` 声明），具体平台登录实现由 Lua 插件提供；扫码成功后自动刷新会话并同步在线喜欢。"
           echo "- **存储与缓存管理**：设置→存储新增在线缓存上限（256 MB–4 GB，超出时按最近最少使用自动清理）与「清理在线缓存」；Android 可选择 SAF「下载与缓存导出文件夹」用于下载与错误日志导出；新增 Fake-IP 代理开关（默认拒绝 198.18.0.0/15）。"
           echo "- **本地曲目在线补全**：本地歌曲缺少封面或歌词时，播放时通过已启用的插件按精确标题/歌手/时长严格匹配并下载封面、抓取歌词，本机缓存；关闭 Lua 插件后隐藏匹配媒体。"
+          echo "- **曲库重复歌曲检测**：扫描时先按文件大小分组，仅对同大小音频计算 SHA-256 内容哈希；文件名不同但内容相同的歌曲在设置→存储列出，默认保留文件名最干净的一首，可选择保留或移入系统回收站（可恢复）。"
           echo "- **延续已有能力**：Lua 插件管理/网络授权/商店、专辑聚类与分页、两级持久化封面缩略图、导出诊断日志、动态强调色与 GPL-3.0-or-later 均保留。"
           echo "### Bug 修复"
           echo
@@ -461,6 +436,9 @@ jobs:
           echo "- 安全加固：插件 Cookie/Authorization 等敏感头仅发往主凭证域、跨域剥离；公共后缀表扩充并拒绝免费托管域（如 \`*.workers.dev\`）通配符；Lua 控制台输入限制 64 KiB。"
           echo "- 安全加固：Fake-IP 默认拒绝，需显式开启设置开关或通过 \`LILT_FAKE_IP_POLICY\`/\`LILT_FAKE_IP_RANGES\` 配置 CIDR，移除不可靠的环境变量/网卡自动授权。"
           echo "- 在线下载整曲内存缓冲与状态文件崩溃丢失风险：下载改为流式写临时文件并同步原子替换；\`state.json\`/推荐/插件存储替换失败不再删除旧文件。"
+          echo "- Linux 默认音乐文件夹硬编码 \`~/Music\`：改为按 XDG 本地化用户目录（\`XDG_MUSIC_DIR\` / \`user-dirs.dirs\`，回退 \`~/Music\`）解析并优先已存在目录。"
+          echo "- Flatpak 入口误指向 CLI、托盘缺少 D-Bus 权限、GNOME 48 运行时已 EOL：默认命令改为 GUI，保留 CLI 子命令，授权 StatusNotifierItem 托盘并升级 GNOME 50 runtime。"
+          echo "- Linux Flatpak 浏览界面偶发 SIGSEGV：Bern GTK 延迟释放队列未解除已入队子控件，父控件销毁后子控件残留悬空 parent 指针（UAF）；vendored \`bern-gtk\` 在 \`LazyGrid\`/\`LazyRow\` 的 \`dispose()\` 清理残留子控件，Linux 构建由 cargo wrapper 注入补丁。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
@@ -468,7 +446,7 @@ jobs:
           echo "  - \`Sulafat-${VERSION}-windows-x64.zip\`：同内容便携版，完整解压后运行 \`lilt.exe\`。"
           echo "  - CI 构建含 Rust 单元测试、\`bern check\`、release 打包与随包 CLI \`--help\` 二进制冒烟。"
           echo "- **Linux x86_64 / arm64**（\`x86_64\` 对应 x86-64/AMD64，\`arm64\` 对应 ARM64/AArch64）："
-          echo "  - \`.flatpak\`（推荐桌面安装）：GNOME 48 runtime 打包，内置桌面入口与图标，可离线本地曲库播放；数据写入 \`~/.var/app/dev.lilt.player/data/lilt\`。"
+          echo "  - \`.flatpak\`（推荐桌面安装）：GNOME 50 runtime 打包，内置桌面入口与图标，可离线本地曲库播放；数据写入 \`~/.var/app/dev.lilt.player/data/lilt\`，默认曲库遵循 XDG 本地化音乐目录（如 \`~/音乐\`）。"
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
           echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
           echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
@@ -480,7 +458,7 @@ jobs:
           echo "flatpak install --user Sulafat-${VERSION}-linux-x86_64.flatpak"
           echo "flatpak run dev.lilt.player"
           echo '```'
-          echo "（首次安装需系统已启用 Flathub 以便拉取 \`org.gnome.Platform//48\` 运行时；arm64 机器选 \`arm64\` 包。）"
+          echo "（首次安装需系统已启用 Flathub 以便拉取 \`org.gnome.Platform//50\` 运行时；arm64 机器选 \`arm64\` 包；随包 CLI 可用 \`flatpak run --command=lilt dev.lilt.player state\`。）"
           echo
           echo "### 跨平台已知边界（重要）"
           echo

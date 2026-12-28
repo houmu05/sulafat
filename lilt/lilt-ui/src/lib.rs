@@ -345,6 +345,8 @@ pub struct LiltDraft {
     pub delete_playlist_id: String,
     /// Plugin id waiting for uninstall confirmation.
     pub plugin_uninstall_id: String,
+    /// Whether the duplicate-file trash confirmation is open.
+    pub duplicate_remove_confirm: bool,
     /// Zero-based drag indices written by the queue and playlist reorder lists.
     pub queue_from: i64,
     pub queue_to: i64,
@@ -4159,6 +4161,57 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                         }
                                     }
                                 }
+                            }
+                        }
+                        Divider
+                        Column(gap: 8) {
+                            Text(content: tr! { "zh-Hans" => "重复歌曲", "en" => "Duplicate songs" }, style: body, bold: true)
+                            Text(content: tr! { "zh-Hans" => "扫描时先按文件大小分组，只对大小相同的音频计算 SHA-256 内容哈希；文件名不同但内容相同的歌曲会列在这里，每组默认保留文件名更干净的一首。", "en" => "Scanning groups files by size first and hashes only same-size audio with SHA-256. Songs with identical content but different file names are listed here; the cleaner file name is kept in each group." }, style: caption, emphasis: secondary)
+                            Text(content: app.duplicate_summary, style: caption, emphasis: secondary)
+                            if app.has_duplicates {
+                                if draft.duplicate_remove_confirm {
+                                    Alert(
+                                        title: tr! { "zh-Hans" => "将重复文件移入回收站？", "en" => "Move duplicate files to the trash?" },
+                                        message: tr! { "zh-Hans" => "每组只保留文件名最干净的一首，其余重复文件会移入系统回收站（可恢复），不会永久删除。", "en" => "Each group keeps the file with the cleanest name; the other duplicate files move to the system trash (recoverable), not permanently deleted." }
+                                    ) {
+                                        AlertAction(id: duplicate_remove_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.duplicate_remove_confirm.set(false)
+                                        AlertAction(id: duplicate_remove_accept, label: tr! { "zh-Hans" => "移入回收站", "en" => "Move to trash" }, role: destructive) => app.remove_duplicates()
+                                    } => draft.duplicate_remove_confirm.set(false)
+                                }
+                                Stack(variant: note) {
+                                    Column(gap: 6, padding: 12) {
+                                        ForEach(items: app.duplicate_rows, key: id) |row| {
+                                            Row(gap: 8, align: center) {
+                                                Column(width: 58) {
+                                                    Text(content: row.index, style: caption, emphasis: secondary)
+                                                }
+                                                Column(gap: 1) {
+                                                    Text(content: row.title, style: body, bold: true, lines: 1)
+                                                    Text(content: row.detail, style: caption, emphasis: secondary, lines: 1)
+                                                }
+                                                Spacer
+                                                if row.keep {
+                                                    Text(content: tr! { "zh-Hans" => "保留", "en" => "Keep" }, style: caption, color: accent, bold: true)
+                                                } else {
+                                                    Text(content: tr! { "zh-Hans" => "重复", "en" => "Duplicate" }, style: caption, emphasis: secondary)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Row(gap: 8, align: center) {
+                                    Button(id: duplicates_keep, label: tr! { "zh-Hans" => "保留重复项", "en" => "Keep duplicates" }, icon: "checkmark") => app.keep_duplicates()
+                                    if app.duplicates_removable {
+                                        Button(id: duplicates_remove, label: tr! { "zh-Hans" => "移入回收站", "en" => "Move to trash" }, icon: "trash", role: destructive) => draft.duplicate_remove_confirm.set(true)
+                                    }
+                                    Spacer
+                                }
+                                if !app.duplicates_removable {
+                                    Text(content: tr! { "zh-Hans" => "当前平台暂不支持移入系统回收站，可保留重复项或手动处理。", "en" => "Moving to the system trash is not supported on this platform; keep duplicates or handle them manually." }, style: caption, emphasis: secondary)
+                                }
+                            }
+                            if app.duplicate_note != "" {
+                                Text(content: app.duplicate_note, style: caption, emphasis: secondary)
                             }
                         }
                         if app.storage_android {

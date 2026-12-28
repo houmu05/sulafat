@@ -4,6 +4,17 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-28 曲库内容去重（保留 / 移入回收站）
+
+- [~] **[FEAT-036] 扫描曲库检测同内容重复歌曲并可移入回收站（UI 待预览确认）**：同大小文件 SHA-256 分组，默认保留文件名更干净的一首；设置→存储列出重复组与保留/重复标记，支持「保留重复项」（持久化 `kept_duplicate_hashes`）与带确认的「移入回收站」（Windows `SHFileOperationW`、Linux/Unix XDG Trash；Android 仅检测/保留）；删除后更新曲库/队列当前状态。验证：新增 3 个单测、离线测试 **162 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check`、`bern check` 双端 49 components / 3 windows 通过；Windows release 构建 + 隔离实例扫描重复并截图 `vibe_images/sulafat-storage-duplicates-preview.png`，CLI `remove-duplicates` 实测移入回收站成功；未点击 UI 确认弹窗按钮、未 Linux 实机/Android SAF 验证；**UI 待预览确认**。
+
+## 2026-12-28 Linux 目录本地化与 Flatpak 打包修复
+
+- [x] **[FIX-051] Linux 默认音乐目录跟随 XDG 本地化目录**：`default_music_folder` 依次解析 `XDG_MUSIC_DIR` → `user-dirs.dirs` 的 `XDG_MUSIC_DIR`（展开 `$HOME`/`${HOME}`、忽略 `$HOME/` 禁用项）→ `$HOME/Music`，优先已存在目录，`LILT_LIBRARY_DIR` 仍优先；新增单测。验证：离线 `cargo test --locked --offline --workspace` **159 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check`（上游 duplicate 警告）、`bern check --target windows` 49 components / 3 windows；未在 Linux 桌面/Flatpak 实机验证。
+- [~] **[FIX-052] Flatpak 默认命令/GUI 入口与托盘权限**：`/app/bin/sulafat` 链接到 GUI，`command: sulafat`、桌面 `Exec=sulafat %U`，保留 `/app/bin/lilt` CLI；增加 `org.kde.StatusNotifierWatcher` talk 与 `org.kde.StatusNotifierItem-2-1` own 权限。验证：YAML 解析通过；未构建 Flatpak、未 Linux 实机验证桌面启动与托盘。
+- [~] **[FIX-053] Flatpak 升级 GNOME 50 runtime**：`org.gnome.Platform/Sdk` 48 → 50（48 已 EOL），CI 安装与发行说明同步。验证：YAML 解析通过；未实际构建，需 CI 验证 SDK 50。
+- [~] **[FIX-054] Linux Flatpak SIGSEGV（Bern GTK 延迟销毁 UAF）**：根因是 `bern-gtk` `LazyGrid`/`LazyRow` 的 `dispose()` 未解除已移入 `DEFERRED_QUEUE` 的子控件，父容器 finalize 后队列访问失效 parent 指针；仓库 vendoring 修补版 `lilt/vendor/bern-gtk`（`dispose()` 清理 `first_child()` 残留子控件，`DeferredItem` 强引用与 1.2 ms/frame 分片未改，并带上 `faulty_server` 测试夹具）与回归测试 `cleanup_drained_rows_are_unparented_when_parent_destroys_before_idle`（模拟 on_cleanup 已 drain built、GLib idle 未执行时销毁父/网格）注册到 `on_a_display()`，由 `scripts/linux-cargo-wrapper.sh` 注入 `[patch.crates-io]`。验证：shim 注入/幂等与 Android 不注入模拟、`bash -n`、`cargo metadata` 实测解析到本地 vendor `bern-gtk 0.7.1 source=null`、`rustfmt --edition 2024 --check`、Bern pin 未改；**GTK 回归测试需 display/Xvfb 未在本机运行，未在 Linux/Flatpak 实机复测，需触发 CI 构建 GTK**。
+
 ## 2026-12-28 设置新增「网络」分区
 
 - [x] **[FEAT-035] 设置新增网络分区并迁移 Fake-IP 开关**：`SettingsSection::Network`、总览「网络」卡片（副标题仅「代理」）、二级网络页承载「代理与 Fake-IP」说明与开关，存储页移除该分组；验证：预览经用户确认、Windows release 构建 + 隔离实例点击实拍、fmt/clippy、离线测试 **158 passed / 4 ignored**、Android check、`bern check` 双端、`cargo deny --offline check` 通过；未在 Android 真机复测。
@@ -99,5 +110,5 @@
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **156 passed / 4 ignored**、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **162 passed / 4 ignored**、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
 - 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。

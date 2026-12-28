@@ -1,8 +1,8 @@
 app-id: dev.lilt.player
 runtime: org.gnome.Platform
-runtime-version: '48'
+runtime-version: '50'
 sdk: org.gnome.Sdk
-command: lilt
+command: sulafat
 separate-locales: false
 
 finish-args:
@@ -14,6 +14,8 @@ finish-args:
   - --socket=pulseaudio
   - --filesystem=xdg-music
   - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --own-name=org.kde.StatusNotifierItem-2-1
 
 modules:
   - name: sulafat
@@ -23,8 +25,9 @@ modules:
       - cp -a opt/dev.lilt.player /app/opt/
       - chmod 755 /app/opt/dev.lilt.player/bin/lilt
       - ln -s ../opt/dev.lilt.player/bin/lilt /app/bin/lilt
+      - ln -s ../opt/dev.lilt.player/lilt /app/bin/sulafat
       - cp usr/share/applications/dev.lilt.player.desktop /app/share/applications/
-      - sed -i 's|^Exec=.*|Exec=lilt|' /app/share/applications/dev.lilt.player.desktop
+      - sed -i 's|^Exec=.*|Exec=sulafat %U|' /app/share/applications/dev.lilt.player.desktop
       - if [ -d usr/share/icons ]; then cp -a usr/share/icons/. /app/share/icons/; fi
       - rm -rf /app/share/icons/hicolor/1024x1024
       - mkdir -p /app/share/icons/hicolor/512x512/apps
