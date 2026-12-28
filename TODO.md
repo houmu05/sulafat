@@ -26,7 +26,7 @@
 - [~] **[FIX-045] 安全审计 L-2 控制台输入上限与 Android 清单核对**：Lua 控制台输入 ≤64 KiB；确认仅 MainActivity launcher 导出、无控制台 Intent 入口；验证：编译/清单核对。
 - [~] **[FIX-046] 安全审计 L-3 下载流式落盘与安全持久化**：在线下载流式写临时文件+同步+原子替换；`state.json`/推荐/插件存储同步原子替换且失败不删旧文件；验证：离线测试/clippy；未崩溃注入/真实在线下载实测。
 - [x] **[FIX-047] GitHub Release 发布说明改版**：发布正文拆为「功能更新」「Bug 修复」两个板块并更新本轮修复/功能与过时边界描述，删除“各平台成熟度不同，请按下方说明选择包；”；验证：文本编辑，未触发 CI。
-- [x] **[FIX-048] rustls 弃用警告修复**：HTTP TLS 配置改用 `builder_with_protocol_versions` 自动解析唯一 ring provider，消除 CI 弃用警告；验证：fmt/clippy、根证书加载单测与 Windows live HTTPS 冒烟 status=200 通过。
+- [x] **[FIX-048] rustls 弃用警告修复**：HTTP TLS 配置改用 `builder_with_provider` + 显式 ring provider（仅 provider 构造处 `#[allow(deprecated)]`），消除 CI 弃用警告；验证：fmt/clippy、根证书加载单测与 Windows live HTTPS 冒烟 status=200 通过。
 
 ## 2026-12-28 工作区与文档整理
 

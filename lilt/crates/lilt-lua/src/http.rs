@@ -1495,6 +1495,15 @@ fn platform_root_ders() -> Vec<Vec<u8>> {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    // The ring provider is pinned by the offline dependency set and does not
+    // ship post-quantum KX; keep it explicit while using the recommended
+    // builder_with_provider path.
+    rustls::crypto::ring::default_provider()
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     use std::sync::{Arc, OnceLock};
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
@@ -1513,13 +1522,11 @@ fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
             if loaded == 0 {
                 return Err("HTTPS transport failed: no system CA certificates found".into());
             }
-            // Only the `ring` provider feature is enabled, so the protocol
-            // version builder resolves/installs it without the deprecated
-            // process-default `default_provider()`/`builder()` pair.
-            let mut config =
-                rustls::ClientConfig::builder_with_protocol_versions(rustls::DEFAULT_VERSIONS)
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|error| format!("HTTPS TLS config failed: {error}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             Ok(Arc::new(config))
         })
