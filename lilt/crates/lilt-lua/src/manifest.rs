@@ -125,9 +125,228 @@ impl Manifest {
     }
 }
 
+/// Built-in subset of the Public Suffix List covering common generic TLDs,
+/// two-level country registries and free multi-tenant hosting domains that
+/// wildcard (`*.host`) permissions must never cross.
 const PUBLIC_SUFFIXES: &[&str] = &[
-    "com", "org", "net", "co.uk", "com.cn", "co.jp", "co.kr", "com.au", "gov.uk", "org.uk",
+    "com",
+    "org",
+    "net",
+    "edu",
+    "gov",
+    "mil",
+    "int",
+    "io",
+    "ai",
+    "app",
+    "dev",
+    "xyz",
+    "top",
+    "site",
+    "online",
+    "store",
+    "shop",
+    "cloud",
+    "tech",
+    "info",
+    "biz",
+    "me",
+    "tv",
+    "cc",
+    "us",
+    "ca",
+    "de",
+    "fr",
+    "ru",
+    "jp",
+    "cn",
+    "hk",
+    "tw",
+    "sg",
+    "uk",
+    "au",
+    "nz",
+    "in",
+    "br",
+    "it",
+    "nl",
+    "se",
+    "no",
+    "dk",
+    "fi",
+    "pl",
+    "es",
+    "ch",
+    "at",
+    "be",
+    "ie",
+    "pt",
+    "cz",
+    "gr",
+    "hu",
+    "ro",
+    "tr",
+    "mx",
+    "ar",
+    "cl",
+    "za",
+    "eg",
+    "il",
+    "sa",
+    "ae",
+    "kr",
+    "th",
+    "vn",
+    "id",
+    "my",
+    "ph",
+    "ac.uk",
+    "co.uk",
+    "gov.uk",
+    "org.uk",
+    "net.uk",
+    "me.uk",
+    "ltd.uk",
+    "plc.uk",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "gov.cn",
+    "edu.cn",
+    "ac.cn",
+    "com.hk",
+    "edu.hk",
+    "gov.hk",
+    "net.hk",
+    "org.hk",
+    "com.tw",
+    "edu.tw",
+    "gov.tw",
+    "net.tw",
+    "org.tw",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "go.jp",
+    "ac.jp",
+    "ad.jp",
+    "ed.jp",
+    "gr.jp",
+    "lg.jp",
+    "co.kr",
+    "or.kr",
+    "go.kr",
+    "ac.kr",
+    "ne.kr",
+    "re.kr",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "gov.au",
+    "asn.au",
+    "id.au",
+    "co.nz",
+    "net.nz",
+    "org.nz",
+    "govt.nz",
+    "com.br",
+    "net.br",
+    "org.br",
+    "gov.br",
+    "com.mx",
+    "com.ar",
+    "com.sg",
+    "com.my",
+    "com.ph",
+    "com.vn",
+    "co.id",
+    "co.th",
+    "co.il",
+    "co.za",
+    "co.in",
+    "net.in",
+    "org.in",
+    "ac.in",
+    "gov.in",
+    "com.tr",
+    "co.tr",
+    "com.ua",
+    "workers.dev",
+    "pages.dev",
+    "github.io",
+    "gitlab.io",
+    "netlify.app",
+    "vercel.app",
+    "herokuapp.com",
+    "appspot.com",
+    "blogspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "r2.dev",
+    "trycloudflare.com",
+    "cloudfront.net",
+    "azurewebsites.net",
+    "azureedge.net",
+    "onrender.com",
+    "railway.app",
+    "fly.dev",
+    "surge.sh",
+    "glitch.me",
+    "repl.co",
+    "duckdns.org",
+    "dynv6.net",
+    "no-ip.org",
+    "ngrok.io",
+    "ngrok-free.app",
+    "s3.amazonaws.com",
+    "amazonaws.com",
+    "storage.googleapis.com",
+    "githubusercontent.com",
 ];
+
+/// Registrable domain (eTLD+1) for a concrete host name, using the built-in
+/// suffix table. Returns `None` for IP literals, single labels and hosts that
+/// are themselves a public suffix.
+pub(crate) fn registrable_domain(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return None;
+    }
+    let mut suffix_len = 1usize;
+    for start in 0..labels.len() {
+        let candidate = labels[start..].join(".");
+        if PUBLIC_SUFFIXES.contains(&candidate.as_str()) {
+            suffix_len = labels.len() - start;
+            break;
+        }
+    }
+    if labels.len() <= suffix_len {
+        return None;
+    }
+    let start = labels.len() - suffix_len - 1;
+    Some(labels[start..].join("."))
+}
+
+/// The registrable domain that may receive credential headers (Cookie,
+/// Authorization, API keys) for a manifest's allow-list. The first explicit
+/// (non-wildcard) network host is treated as the plugin's primary API origin;
+/// wildcard entries fall back to the first entry.
+pub(crate) fn primary_credential_domain(permissions: &Permissions) -> Option<String> {
+    let pick = permissions
+        .network
+        .iter()
+        .find(|entry| !entry.trim_start().starts_with("*."))
+        .or_else(|| permissions.network.first())?;
+    let host = pick.trim();
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_start_matches("*.");
+    registrable_domain(host)
+}
 
 fn valid_id(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -747,6 +966,9 @@ mod tests {
             "*.com.au",
             "*.gov.uk",
             "*.org.uk",
+            "*.workers.dev",
+            "*.pages.dev",
+            "*.github.io",
             "foo..bar",
             "-bad.example.com",
             "api.example.com:",
@@ -840,5 +1062,41 @@ mod tests {
         ] {
             assert!(!is_public_ip(s.parse().unwrap()), "{s} should be blocked");
         }
+    }
+
+    #[test]
+    fn registrable_domain_and_credential_scope_use_public_suffixes() {
+        assert_eq!(
+            registrable_domain("music.163.com").as_deref(),
+            Some("163.com")
+        );
+        assert_eq!(registrable_domain("a.b.co.uk").as_deref(), Some("b.co.uk"));
+        assert_eq!(
+            registrable_domain("evil.workers.dev").as_deref(),
+            Some("evil.workers.dev")
+        );
+        assert_eq!(registrable_domain("co.uk"), None);
+        assert_eq!(registrable_domain("localhost"), None);
+        assert_eq!(registrable_domain("127.0.0.1"), None);
+        let permissions = Permissions {
+            network: vec![
+                "*.music.126.net".into(),
+                "music.163.com".into(),
+                "interface.music.163.com".into(),
+            ],
+            ..Permissions::default()
+        };
+        assert_eq!(
+            primary_credential_domain(&permissions).as_deref(),
+            Some("163.com")
+        );
+        let wildcard_only = Permissions {
+            network: vec!["*.example.org".into()],
+            ..Permissions::default()
+        };
+        assert_eq!(
+            primary_credential_domain(&wildcard_only).as_deref(),
+            Some("example.org")
+        );
     }
 }

@@ -138,6 +138,22 @@ pub mod lilt {
         Hires,
     }
 
+    /// Storage quota for the online stream cache (and temporary download
+    /// staging). Larger values keep more played tracks for instant replay.
+    #[value]
+    pub enum CacheLimit {
+        #[label(tr! { "zh-Hans" => "256 MB", "en" => "256 MB" })]
+        Mb256,
+        #[label(tr! { "zh-Hans" => "512 MB", "en" => "512 MB" })]
+        Mb512,
+        #[label(tr! { "zh-Hans" => "1 GB", "en" => "1 GB" })]
+        Gb1,
+        #[label(tr! { "zh-Hans" => "2 GB", "en" => "2 GB" })]
+        Gb2,
+        #[label(tr! { "zh-Hans" => "4 GB", "en" => "4 GB" })]
+        Gb4,
+    }
+
     /// One row of the local library.
     #[value]
     pub struct TrackRow {
@@ -531,6 +547,16 @@ pub mod lilt {
         pub tray_supported: bool,
         /// Preferred online audio quality; the gateway clamps it by membership.
         pub online_quality: OnlineQuality,
+        /// Storage quota for online cache/download staging.
+        pub cache_limit: CacheLimit,
+        /// Human-readable current stream cache usage and quota.
+        #[content]
+        pub cache_usage: String,
+        /// Selected SAF folder for downloads/cache exports on Android (short label).
+        #[content]
+        pub download_folder_label: String,
+        /// Explicit opt-in for proxy fake-IP responses (198.18.0.0/15).
+        pub allow_fake_ip: bool,
         #[content]
         pub library_count: String,
         #[content]
@@ -673,6 +699,16 @@ pub mod lilt {
         fn cancel_exit_prompt(&mut self) -> Result<(), CommandError>;
         /// Choose the preferred online audio quality (clamped by account membership).
         fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError>;
+        /// Change the online stream cache storage quota.
+        fn set_cache_limit(&mut self, limit: CacheLimit) -> Result<(), CommandError>;
+        /// Delete unleased entries from the online stream cache.
+        fn clear_stream_cache(&mut self) -> Result<(), CommandError>;
+        /// Choose the Android SAF folder used for downloads and log exports.
+        fn set_download_folder(&mut self, folder: MediaSource) -> Result<(), CommandError>;
+        /// Forget the selected download/cache export folder.
+        fn clear_download_folder(&mut self) -> Result<(), CommandError>;
+        /// Allow or reject proxy fake-IP DNS answers (198.18.0.0/15).
+        fn set_allow_fake_ip(&mut self, enabled: bool) -> Result<(), CommandError>;
         /// Start scanning a folder in the background. An empty folder means the default music folder.
         fn scan(&mut self, folder: String) -> Result<(), CommandError>;
         /// Start scanning a folder picked by the system folder picker (SAF on Android).

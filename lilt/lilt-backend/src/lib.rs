@@ -14,8 +14,8 @@ use lilt_domain::{
 };
 use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
-    self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, ConsoleTab, LibraryTab, LyricLine,
-    OnlineQuality, OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow,
+    self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, CacheLimit, ConsoleTab, LibraryTab,
+    LyricLine, OnlineQuality, OnlineTrackRow, Page, PlaybackMode, PlaylistRow, PluginRow, QueueRow,
     RecommendedAlbumRow, SearchTab, SettingsSection, Snapshot, SortKey, SourceRow, StorePluginRow,
     TrackRow,
 };
@@ -62,14 +62,14 @@ const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct LyricWord {
     start_ms: u64,
     end_ms: u64,
     text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct LyricEntry {
     time_ms: u64,
     end_ms: u64,
@@ -83,6 +83,9 @@ struct IndexedTrack {
     track: Track,
     fields: SearchFields,
     cover: Option<PathBuf>,
+    /// Cover fetched from an online source for a local track that has no
+    /// embedded artwork; cleared when Lua plugins are switched off.
+    online_cover: Option<PathBuf>,
     lyrics: Vec<LyricEntry>,
     lyric_source: String,
     meta: String,
@@ -133,7 +136,7 @@ struct OnlineSong {
 
 /// Lyrics resolved from an enabled Lua gateway for a local track that had no
 /// embedded or sidecar lyrics.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct OnlineLyric {
     lines: Vec<LyricEntry>,
     source: String,
@@ -143,7 +146,8 @@ struct OnlineLyric {
 struct LyricLookupResult {
     track_id: String,
     generation: u64,
-    outcome: Result<OnlineLyric, String>,
+    cover: Option<PathBuf>,
+    lyric: Option<Result<OnlineLyric, String>>,
 }
 
 /// Cached metadata for an online track after it has been resolved to a local
@@ -281,7 +285,16 @@ enum DownloadTarget {
     },
 }
 
-fn download_target_for(folder: &str) -> DownloadTarget {
+fn download_target_for(folder: &str, download_folder: Option<&str>) -> DownloadTarget {
+    if let Some(saf) = download_folder
+        .map(str::trim)
+        .filter(|value| is_saf_url(value))
+    {
+        return DownloadTarget::SafTree {
+            tree_uri: saf.to_string(),
+            staging_root: data_dir().join("downloads"),
+        };
+    }
     if is_saf_url(folder) {
         DownloadTarget::SafTree {
             tree_uri: folder.trim().to_string(),
@@ -290,11 +303,6 @@ fn download_target_for(folder: &str) -> DownloadTarget {
     } else {
         DownloadTarget::Folder(PathBuf::from(folder).join("Sulafat Downloads"))
     }
-}
-
-struct OnlineStreamMedia {
-    bytes: Vec<u8>,
-    suffix: String,
 }
 
 struct ResolvedOnlineStream {
@@ -433,6 +441,15 @@ struct Persist {
     /// short-term queue intent decay in recommendations.
     #[serde(default)]
     queue_touched_at: u64,
+    /// Online stream cache quota in MiB; missing keeps the platform default.
+    #[serde(default)]
+    cache_limit_mb: Option<u64>,
+    /// Android SAF tree used for downloads and diagnostic exports.
+    #[serde(default)]
+    download_folder: Option<String>,
+    /// Explicit opt-in for proxy fake-IP DNS answers (198.18.0.0/15).
+    #[serde(default)]
+    allow_fake_ip: bool,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -563,7 +580,7 @@ impl ThumbPlan {
     }
 
     fn add_track(&mut self, track: &IndexedTrack, side: u32, priority: u8) {
-        let Some(cover) = &track.cover else {
+        let Some(cover) = effective_cover(track) else {
             return;
         };
         let Some(key) = cover_hash(cover) else {
@@ -572,7 +589,7 @@ impl ThumbPlan {
         let dedupe_key = format!("{key}@{side}");
         self.active.insert(dedupe_key);
         if !thumb_file_exists(&key, side) {
-            self.jobs.push((key, cover.clone(), side, priority));
+            self.jobs.push((key, cover.to_path_buf(), side, priority));
         }
     }
 }
@@ -1057,6 +1074,12 @@ const STORE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const STORE_ALLOWED_EXTENSIONS: &[&str] = &["json", "lua", "md", "txt", "html", "css", "js", "svg"];
 
 #[derive(Clone, Debug)]
+struct StoreFile {
+    path: String,
+    sha: String,
+}
+
+#[derive(Clone, Debug)]
 struct StoreEntry {
     id: String,
     dir: String,
@@ -1064,7 +1087,7 @@ struct StoreEntry {
     version: String,
     description: String,
     permissions: String,
-    files: Vec<String>,
+    files: Vec<StoreFile>,
 }
 
 enum StoreTaskResult {
@@ -1264,9 +1287,18 @@ fn fetch_store_entries() -> Result<Vec<StoreEntry>, String> {
     let grouped = parse_store_tree(&tree)?;
     let mut entries = Vec::new();
     for (dir, files) in grouped {
+        let manifest_file = files
+            .iter()
+            .find(|file| file.path == "manifest.json")
+            .ok_or_else(|| format!("{dir} 缺少 manifest.json"))?;
         let manifest_url = format!("{STORE_RAW_BASE}plugins/{dir}/manifest.json");
         let manifest_body = app_github_get(&manifest_url, store_request_headers(), 256 * 1024)
             .map_err(|error| format!("读取 {dir} 的清单失败：{}", network_error_text(&error)))?;
+        if github_blob_sha1(&manifest_body) != manifest_file.sha {
+            return Err(format!(
+                "{dir} 的 manifest.json 校验失败：内容与仓库索引不一致"
+            ));
+        }
         let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)
             .map_err(|_| format!("{dir} 的 manifest.json 不是有效 JSON"))?;
         let id = manifest
@@ -1312,10 +1344,29 @@ fn fetch_store_entries() -> Result<Vec<StoreEntry>, String> {
     Ok(entries)
 }
 
+fn github_blob_sha1(data: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", data.len()).as_bytes());
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut text = String::with_capacity(40);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+fn valid_git_blob_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Group `plugins/<dir>/<rel>` blob paths from the git tree response. Unsafe
 /// paths or unsupported file types fail the whole index so nothing outside a
-/// plugin package can be written during install.
-fn parse_store_tree(value: &serde_json::Value) -> Result<BTreeMap<String, Vec<String>>, String> {
+/// plugin package can be written during install. Each file carries the git
+/// blob SHA-1 from the tree so downloaded bytes are verified before install.
+fn parse_store_tree(value: &serde_json::Value) -> Result<BTreeMap<String, Vec<StoreFile>>, String> {
     if value.get("truncated").and_then(|item| item.as_bool()) == Some(true) {
         return Err("插件仓库目录过大，索引被截断".into());
     }
@@ -1323,7 +1374,7 @@ fn parse_store_tree(value: &serde_json::Value) -> Result<BTreeMap<String, Vec<St
         .get("tree")
         .and_then(|item| item.as_array())
         .ok_or_else(|| "插件商店索引缺少目录列表".to_string())?;
-    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<StoreFile>> = BTreeMap::new();
     for item in items {
         if item.get("type").and_then(|kind| kind.as_str()) != Some("blob") {
             continue;
@@ -1340,16 +1391,23 @@ fn parse_store_tree(value: &serde_json::Value) -> Result<BTreeMap<String, Vec<St
         if !valid_store_dir(dir) || !valid_store_file(rel) {
             return Err(format!("插件仓库包含不支持的路径：{path}"));
         }
-        grouped
-            .entry(dir.to_string())
-            .or_default()
-            .push(rel.to_string());
+        let sha = item
+            .get("sha")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if !valid_git_blob_sha(sha) {
+            return Err(format!("插件仓库索引缺少合法校验和：{path}"));
+        }
+        grouped.entry(dir.to_string()).or_default().push(StoreFile {
+            path: rel.to_string(),
+            sha: sha.to_ascii_lowercase(),
+        });
     }
     let mut plugins = BTreeMap::new();
     for (dir, mut files) in grouped {
-        files.sort();
-        files.dedup();
-        if !files.iter().any(|file| file == "manifest.json") {
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        files.dedup_by(|a, b| a.path == b.path);
+        if !files.iter().any(|file| file.path == "manifest.json") {
             continue;
         }
         if files.len() > STORE_MAX_FILES {
@@ -1463,32 +1521,38 @@ fn install_store_entry(entry: &StoreEntry) -> Result<(String, String), String> {
             .map(|host| host.to_string())
             .collect();
         let mut total_bytes = 0usize;
-        for rel in &entry.files {
-            if !valid_store_file(rel) {
-                return Err(format!("插件包含不支持的路径：{rel}"));
+        for file in &entry.files {
+            if !valid_store_file(&file.path) {
+                return Err(format!("插件包含不支持的路径：{}", file.path));
             }
-            let url = format!("{STORE_RAW_BASE}plugins/{}/{rel}", entry.dir);
+            let url = format!("{STORE_RAW_BASE}plugins/{}/{}", entry.dir, file.path);
             let (status, body) = lilt_lua::app_https_get(
                 &url,
                 &allow,
                 store_request_headers(),
                 STORE_MAX_FILE_BYTES,
             )
-            .map_err(|error| format!("下载 {rel} 失败：{}", network_error_text(&error)))?;
+            .map_err(|error| format!("下载 {} 失败：{}", file.path, network_error_text(&error)))?;
             if status != 200 {
-                return Err(format!("下载 {rel} 失败：GitHub 返回状态 {status}"));
+                return Err(format!("下载 {} 失败：GitHub 返回状态 {status}", file.path));
+            }
+            if github_blob_sha1(&body) != file.sha {
+                return Err(format!(
+                    "下载 {} 校验失败：文件内容与仓库索引不一致",
+                    file.path
+                ));
             }
             total_bytes = total_bytes.saturating_add(body.len());
             if total_bytes > STORE_MAX_TOTAL_BYTES {
                 return Err("插件包超过 8 MiB 上限".into());
             }
-            let destination = staging.join(rel);
+            let destination = staging.join(&file.path);
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|error| format!("无法创建插件子目录：{error}"))?;
             }
             fs::write(&destination, &body)
-                .map_err(|error| format!("无法写入插件文件 {rel}：{error}"))?;
+                .map_err(|error| format!("无法写入插件文件 {}：{error}", file.path))?;
         }
         let source =
             PluginSource::load_dir(&staging).map_err(|error| format!("插件包校验失败：{error}"))?;
@@ -1663,21 +1727,44 @@ fn save_persist_to(path: &Path, persist: &Persist) {
         return;
     };
     let temp = path.with_extension("json.tmp");
-    if fs::write(&temp, text).is_err() {
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()?;
+        stream_cache::atomic_replace(&temp, path)
+    })();
+    if write_result.is_err() {
+        // Keep the previous state.json intact if the replacement fails; the
+        // staged temp file is discarded rather than deleting the original.
         let _ = fs::remove_file(&temp);
-        return;
     }
-    if fs::rename(&temp, path).is_err() {
-        // Windows may refuse to replace an existing destination with a plain
-        // rename; remove the destination and retry, keeping the temp file if
-        // the retry also fails.
-        if path.exists() {
-            if fs::remove_file(path).is_err() || fs::rename(&temp, path).is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-        } else {
-            let _ = fs::remove_file(&temp);
-        }
+}
+
+fn cache_limit_mb(limit: &CacheLimit) -> u64 {
+    match limit {
+        CacheLimit::Mb256 => 256,
+        CacheLimit::Mb512 => 512,
+        CacheLimit::Gb1 => 1024,
+        CacheLimit::Gb2 => 2048,
+        CacheLimit::Gb4 => 4096,
+    }
+}
+
+fn cache_limit_from_mb(mb: u64) -> CacheLimit {
+    match mb {
+        0..=256 => CacheLimit::Mb256,
+        257..=512 => CacheLimit::Mb512,
+        513..=1024 => CacheLimit::Gb1,
+        1025..=2048 => CacheLimit::Gb2,
+        _ => CacheLimit::Gb4,
+    }
+}
+
+fn default_cache_limit() -> CacheLimit {
+    if cfg!(target_os = "android") {
+        CacheLimit::Mb256
+    } else {
+        CacheLimit::Mb512
     }
 }
 
@@ -1714,6 +1801,21 @@ fn online_quality_key(quality: &OnlineQuality) -> &'static str {
         OnlineQuality::Exhigh => "exhigh",
         OnlineQuality::Lossless => "lossless",
         OnlineQuality::Hires => "hires",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.0} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.0} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -1875,6 +1977,10 @@ impl Default for Backend {
                 exit_choice_pending: false,
                 tray_supported: !cfg!(target_os = "android"),
                 online_quality: OnlineQuality::Exhigh,
+                cache_limit: CacheLimit::Mb512,
+                cache_usage: String::new(),
+                download_folder_label: String::new(),
+                allow_fake_ip: false,
                 library_count: "曲库为空".into(),
                 page_label: "第 1 / 1 页".into(),
                 queue_count: "0 首".into(),
@@ -2223,6 +2329,24 @@ impl Backend {
         if let Some(key) = self.persist.online_quality.as_deref() {
             self.state.online_quality = online_quality_from_key(key);
         }
+        let cache_limit = self
+            .persist
+            .cache_limit_mb
+            .map(cache_limit_from_mb)
+            .unwrap_or_else(default_cache_limit);
+        if let Some(cache) = &self.stream_cache {
+            cache.set_limit_bytes(cache_limit_mb(&cache_limit) * 1024 * 1024);
+        }
+        self.state.cache_limit = cache_limit;
+        self.state.download_folder_label = self
+            .persist
+            .download_folder
+            .as_deref()
+            .map(folder_label)
+            .unwrap_or_default();
+        self.state.allow_fake_ip = self.persist.allow_fake_ip;
+        lilt_lua::set_fake_ip_allow_198_18(self.persist.allow_fake_ip);
+        self.refresh_cache_state();
         self.start_thumb_workers();
         let (audio_tx, audio_events) = mpsc::channel();
         self.audio_events = audio_events;
@@ -2256,6 +2380,67 @@ impl Backend {
 
     fn save_persist(&self) {
         save_persist_to(&persist_path(), &self.persist);
+    }
+
+    fn refresh_cache_state(&mut self) {
+        let Some(cache) = &self.stream_cache else {
+            self.state.cache_usage = "缓存尚未初始化".into();
+            return;
+        };
+        let used = cache.used_bytes();
+        let limit = cache.limit_bytes();
+        self.state.cache_usage = format!(
+            "在线缓存已用 {} · 上限 {}",
+            format_bytes(used),
+            format_bytes(limit)
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    fn finish_log_export(&mut self, path: PathBuf) {
+        let saf_tree = self
+            .persist
+            .download_folder
+            .clone()
+            .filter(|folder| is_saf_url(folder))
+            .or_else(|| (is_saf_url(&self.state.folder)).then(|| self.state.folder.clone()));
+        if let Some(tree_uri) = saf_tree {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("sulafat-diagnostic.log")
+                .to_string();
+            match bern::platform::export_path(&path, &tree_uri) {
+                Ok(uri) => {
+                    let exported = folder_label(&uri);
+                    let label = if exported.contains('/') {
+                        exported
+                    } else {
+                        format!("{}/{}", folder_label(&tree_uri), file_name)
+                    };
+                    let _ = fs::remove_file(&path);
+                    self.state.log_export_note = format!("已导出错误日志（已脱敏）：{label}");
+                    return;
+                }
+                Err(error) => {
+                    self.state.log_export_note = format!(
+                        "无法写入 SAF 文件夹（{}），日志已保存在应用目录：{}",
+                        error.message,
+                        path.display()
+                    );
+                    return;
+                }
+            }
+        }
+        self.state.log_export_note = format!(
+            "日志已保存在应用目录：{}；普通文件管理器不可见，请到 设置 → 存储 选择 SAF 下载/缓存导出文件夹后重新导出",
+            path.display()
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn finish_log_export(&mut self, path: PathBuf) {
+        self.state.log_export_note = format!("已导出错误日志（已脱敏）：{}", path.display());
     }
 
     fn save_recommendation(&self) {
@@ -2531,6 +2716,7 @@ impl Backend {
         }
         self.state.feedback = format!("扫描完成：发现 {count} 首可播放音频。");
         self.page = 0;
+        self.hydrate_local_online_covers();
         self.rebuild_view();
     }
 
@@ -3769,7 +3955,7 @@ impl Backend {
     fn plan_indices_cover(&self, indices: &[usize], side: u32, priority: u8, plan: &mut ThumbPlan) {
         if let Some(&index) = indices
             .iter()
-            .find(|&&index| self.library[index].cover.is_some())
+            .find(|&&index| effective_cover(&self.library[index]).is_some())
         {
             plan.add_track(&self.library[index], side, priority);
         }
@@ -3779,7 +3965,13 @@ impl Backend {
         let Some(index) = self.by_id.get(&self.state.current_id).copied() else {
             return;
         };
-        if let Some(path) = display_cover(&self.library[index], THUMB_DETAIL_SIDE) {
+        let cover = display_cover(&self.library[index], THUMB_DETAIL_SIDE).or_else(|| {
+            self.library[index]
+                .online_cover
+                .clone()
+                .filter(|path| path.is_file())
+        });
+        if let Some(path) = cover {
             self.state.has_cover = true;
             self.state.cover = MediaSource::file(&path);
             self.set_palette_for_cover(Some(&path));
@@ -3918,17 +4110,19 @@ impl Backend {
         }
         if let Some(index) = self.by_id.get(&track.id).copied() {
             let item = &self.library[index];
-            if let Some(cover) = display_cover(item, THUMB_DETAIL_SIDE) {
+            let local_cover = display_cover(item, THUMB_DETAIL_SIDE)
+                .or_else(|| item.online_cover.clone().filter(|path| path.is_file()));
+            if let Some(cover) = local_cover {
                 self.state.has_cover = true;
                 self.state.cover = MediaSource::file(&cover);
                 cover_path = Some(cover);
             }
-            if let Some(cover) = &item.cover
+            if let Some(cover) = effective_cover(item)
                 && let Some(key) = cover_hash(cover)
                 && !thumb_file_exists(&key, THUMB_DETAIL_SIDE)
                 && let Some(queue) = &self.thumb_queue
             {
-                queue.enqueue(key, THUMB_DETAIL_SIDE, cover.clone(), 0);
+                queue.enqueue(key, THUMB_DETAIL_SIDE, cover.to_path_buf(), 0);
             }
             self.state.current_meta = item.meta.clone();
             self.current_lyrics = item.lyrics.clone();
@@ -3964,24 +4158,61 @@ impl Backend {
             self.state.current_quality = "本地文件".into();
         }
         self.state.has_lyrics = !self.current_lyrics.is_empty();
-        if !self.state.has_lyrics {
-            if online_info.is_some() {
+        let is_online_track =
+            online_info.is_some() || self.online_songs.iter().any(|song| song.id == track.id);
+        if !is_online_track && self.lua_enabled {
+            let cache_key = local_media_cache_key(&track);
+            if !self.state.has_lyrics {
+                if !self.lyric_cache.contains_key(&track.id)
+                    && let Some(lyric) = load_local_online_lyric(&cache_key)
+                {
+                    self.lyric_cache.insert(track.id.clone(), lyric);
+                }
+                if let Some(lyric) = self.lyric_cache.get(&track.id).cloned() {
+                    self.apply_online_lyric(lyric);
+                }
+            }
+            if !self.state.has_cover
+                && let Some(index) = self.by_id.get(&track.id).copied()
+            {
+                if self.library[index].cover.is_none()
+                    && self.library[index].online_cover.is_none()
+                    && let Some(path) = local_online_cover_path(&cache_key)
+                {
+                    self.library[index].online_cover = Some(path);
+                }
+                if self.library[index].cover.is_none()
+                    && let Some(path) = self.library[index]
+                        .online_cover
+                        .clone()
+                        .filter(|path| path.is_file())
+                {
+                    self.state.has_cover = true;
+                    self.state.cover = MediaSource::file(&path);
+                    cover_path = Some(path);
+                }
+            }
+        }
+        self.state.has_lyrics = !self.current_lyrics.is_empty();
+        let need_cover = !is_online_track
+            && self.lua_enabled
+            && !self.state.has_cover
+            && self
+                .by_id
+                .get(&track.id)
+                .is_some_and(|index| self.library[*index].cover.is_none());
+        let need_lyrics = !is_online_track && self.lua_enabled && !self.state.has_lyrics;
+        if need_cover || need_lyrics {
+            if !self.try_start_local_media_lookup(&track, need_cover, need_lyrics) && need_lyrics {
+                self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+            }
+        } else if !self.state.has_lyrics {
+            if is_online_track {
                 if self.state.lyric_note.is_empty() {
                     self.state.lyric_note = "正在获取在线歌词…".into();
                 }
             } else {
-                let online_track = self.online_songs.iter().any(|song| song.id == track.id);
-                if self.lua_enabled && !online_track {
-                    if let Some(lyric) = self.lyric_cache.get(&track.id).cloned() {
-                        self.apply_online_lyric(lyric);
-                    } else if self.try_start_online_lyric_lookup(&track) {
-                        // The pending note is set by the lookup starter.
-                    } else {
-                        self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
-                    }
-                } else {
-                    self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
-                }
+                self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
             }
         }
         self.set_palette_for_cover(cover_path.as_deref());
@@ -3999,7 +4230,7 @@ impl Backend {
         self.state.lyric_note = lyric.note;
     }
 
-    fn lyric_gateway_index(&self) -> Option<usize> {
+    fn media_gateway_index(&self, need_lyrics: bool) -> Option<usize> {
         self.plugin_runtimes.iter().position(|runtime| {
             let manifest = runtime.manifest();
             let has_provider = manifest
@@ -4010,16 +4241,26 @@ impl Backend {
                 return false;
             }
             let capabilities = manifest.normalized_capabilities();
-            capabilities.iter().any(|capability| capability == "search")
-                && capabilities.iter().any(|capability| capability == "lyrics")
+            let can_search = capabilities.iter().any(|capability| capability == "search");
+            let can_lyrics =
+                !need_lyrics || capabilities.iter().any(|capability| capability == "lyrics");
+            can_search && can_lyrics
         })
     }
 
-    /// Start a background lookup for a local track without lyrics. Returns
-    /// true when a worker was started (or failed to start and set its own
-    /// note); false when no enabled gateway can search and fetch lyrics.
-    fn try_start_online_lyric_lookup(&mut self, track: &Track) -> bool {
-        let Some(index) = self.lyric_gateway_index() else {
+    /// Start a background lookup for a local track missing a cover or lyrics.
+    /// Returns true when a worker was started; false when no enabled gateway
+    /// can provide the missing media.
+    fn try_start_local_media_lookup(
+        &mut self,
+        track: &Track,
+        need_cover: bool,
+        need_lyrics: bool,
+    ) -> bool {
+        if !need_cover && !need_lyrics {
+            return false;
+        }
+        let Some(index) = self.media_gateway_index(need_lyrics) else {
             return false;
         };
         let runtime = &self.plugin_runtimes[index];
@@ -4039,13 +4280,14 @@ impl Backend {
         let album = track.display_album().to_string();
         let duration_ms = track.duration_ms;
         let track_id = track.id.clone();
+        let cache_key = local_media_cache_key(track);
         let generation = self.lyric_lookup_generation;
         let tx = self.lyric_tx.clone();
         let wake = self.wake.clone();
         let spawned = thread::Builder::new()
-            .name("lilt-lyrics".into())
+            .name("lilt-local-media".into())
             .spawn(move || {
-                let outcome = lookup_online_lyric_worker(
+                let outcome = lookup_local_media_worker(
                     &source,
                     options,
                     &provider,
@@ -4054,11 +4296,15 @@ impl Backend {
                     &artist,
                     &album,
                     duration_ms,
+                    need_cover,
+                    need_lyrics,
+                    &cache_key,
                 );
                 let _ = tx.send(LyricLookupResult {
                     track_id,
                     generation,
-                    outcome,
+                    cover: outcome.cover,
+                    lyric: outcome.lyric,
                 });
                 if let Some(wake) = wake {
                     wake();
@@ -4066,11 +4312,15 @@ impl Backend {
             });
         match spawned {
             Ok(_) => {
-                self.state.lyric_note = "本地文件中没有逐行歌词，正在查找在线歌词…".into();
+                if need_lyrics {
+                    self.state.lyric_note = "本地文件中没有逐行歌词，正在查找在线歌词…".into();
+                }
             }
             Err(error) => {
-                self.state.lyric_note =
-                    format!("本地文件中没有逐行歌词，在线歌词查找未能启动：{error}");
+                if need_lyrics {
+                    self.state.lyric_note =
+                        format!("本地文件中没有逐行歌词，在线歌词查找未能启动：{error}");
+                }
             }
         }
         true
@@ -4277,6 +4527,50 @@ impl Backend {
         self.state.online_tracks.clear();
         self.state.has_online_tracks = false;
         self.state.online_status = "尚未搜索在线来源。".into();
+    }
+
+    fn hydrate_local_online_covers(&mut self) {
+        if !self.lua_enabled {
+            return;
+        }
+        for item in &mut self.library {
+            if item.cover.is_none() && item.online_cover.is_none() {
+                let key = local_media_cache_key(&item.track);
+                if let Some(path) = local_online_cover_path(&key) {
+                    item.online_cover = Some(path);
+                }
+            }
+        }
+    }
+
+    /// Hide online-completed covers and lyrics for local tracks when Lua
+    /// plugins are switched off (the disk cache stays for later re-enable).
+    fn hide_online_local_media(&mut self) {
+        for item in &mut self.library {
+            item.online_cover = None;
+        }
+        self.lyric_cache.clear();
+        if !self.state.has_current || self.state.current_online {
+            return;
+        }
+        let current_id = self.state.current_id.clone();
+        if let Some(index) = self.by_id.get(&current_id).copied() {
+            let item = &self.library[index];
+            if item.cover.is_none() {
+                self.state.has_cover = false;
+                self.state.cover = MediaSource::new("");
+                self.set_palette_for_cover(None);
+            }
+        }
+        if self.state.has_lyrics && self.state.lyric_source.starts_with("在线来源") {
+            self.current_lyrics.clear();
+            self.lyric_cursor = -2;
+            self.state.lyrics.clear();
+            self.state.has_lyrics = false;
+            self.state.lyric_source.clear();
+            self.state.current_lyric_id.clear();
+            self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+        }
     }
 
     fn searchable_gateway_indexes(&self) -> Vec<usize> {
@@ -5399,13 +5693,19 @@ impl Backend {
         } else {
             self.state.folder.clone()
         };
-        if folder.trim().is_empty() {
+        let has_saf_download = self
+            .persist
+            .download_folder
+            .as_deref()
+            .is_some_and(is_saf_url);
+        if folder.trim().is_empty() && !has_saf_download {
             let message =
-                "还没有选择媒体库文件夹：请到 设置 → 存储 先选择媒体库文件夹。".to_string();
+                "还没有选择媒体库文件夹：请到 设置 → 存储 先选择媒体库文件夹或下载文件夹。"
+                    .to_string();
             self.state.download_note = message.clone();
             return Err(CommandError::new("library_folder_missing", message));
         }
-        let target = download_target_for(&folder);
+        let target = download_target_for(&folder, self.persist.download_folder.as_deref());
         let quality_key = online_quality_key(&self.state.online_quality).to_string();
         let stem = online_download_stem(&info.song);
         let track_id = info.song.id.clone();
@@ -6270,14 +6570,16 @@ fn normalize_lyric_match(text: &str) -> String {
 }
 
 /// Best search hit for an online lyric lookup: titles must match (exactly or
-/// by containment); artist, album and duration add confidence.
-fn pick_online_song(
+/// by containment); artist must agree when both sides carry one, and an
+/// implausible duration gap (live/remix/cover) is rejected instead of merely
+/// scoring lower.
+fn pick_online_song_entry(
     songs: &[serde_json::Value],
     title: &str,
     artist: &str,
     album: &str,
     duration_ms: u64,
-) -> Option<String> {
+) -> Option<serde_json::Value> {
     let title_key = normalize_lyric_match(title);
     if title_key.is_empty() {
         return None;
@@ -6287,13 +6589,14 @@ fn pick_online_song(
     } else {
         normalize_lyric_match(artist)
     };
+    let local_artist_tokens = artist_tokens(artist);
     let album_key = if album.trim() == "未知专辑" {
         String::new()
     } else {
         normalize_lyric_match(album)
     };
-    let mut best: Option<(i32, String)> = None;
-    for song in songs {
+    let mut best: Option<(i32, usize)> = None;
+    for (index, song) in songs.iter().enumerate() {
         let Some(id) = song
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -6302,6 +6605,7 @@ fn pick_online_song(
         else {
             continue;
         };
+        let _ = id;
         let candidate_title = song
             .get("title")
             .and_then(serde_json::Value::as_str)
@@ -6310,11 +6614,11 @@ fn pick_online_song(
         if candidate_title.is_empty() {
             continue;
         }
-        let mut score = 0;
+        let mut score = 0i32;
         if candidate_title == title_key {
-            score += 10;
+            score += 30;
         } else if candidate_title.contains(&title_key) || title_key.contains(&candidate_title) {
-            score += 5;
+            score += 10;
         } else {
             continue;
         }
@@ -6328,13 +6632,24 @@ fn pick_online_song(
                     .collect::<Vec<_>>()
                     .join(" ")
             })
+            .or_else(|| {
+                song.get("artist")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
             .map(|names| normalize_lyric_match(&names))
             .unwrap_or_default();
-        if !artist_key.is_empty()
-            && !candidate_artist.is_empty()
-            && (candidate_artist.contains(&artist_key) || artist_key.contains(&candidate_artist))
-        {
-            score += 4;
+        if !artist_key.is_empty() && !candidate_artist.is_empty() {
+            let candidate_tokens = artist_tokens_from_normalized(&candidate_artist);
+            let matches = candidate_artist.contains(&artist_key)
+                || artist_key.contains(&candidate_artist)
+                || (!local_artist_tokens.is_empty()
+                    && !candidate_tokens.is_empty()
+                    && !local_artist_tokens.is_disjoint(&candidate_tokens));
+            if !matches {
+                continue;
+            }
+            score += 12;
         }
         let candidate_album = song
             .get("albumName")
@@ -6342,29 +6657,178 @@ fn pick_online_song(
             .map(normalize_lyric_match)
             .unwrap_or_default();
         if !album_key.is_empty() && candidate_album == album_key {
-            score += 2;
+            score += 3;
         }
         let candidate_duration = song
             .get("durationMs")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        if duration_ms > 0
-            && candidate_duration > 0
-            && duration_ms.abs_diff(candidate_duration) <= 3_000
-        {
-            score += 2;
+        if duration_ms > 0 && candidate_duration > 0 {
+            let diff = duration_ms.abs_diff(candidate_duration);
+            if diff > 10_000 {
+                continue;
+            }
+            score += match diff {
+                0..=1_500 => 6,
+                1_501..=3_000 => 4,
+                3_001..=6_000 => 2,
+                _ => 1,
+            };
         }
         if best
             .as_ref()
             .is_none_or(|(best_score, _)| score > *best_score)
         {
-            best = Some((score, id.to_string()));
+            best = Some((score, index));
         }
     }
-    best.map(|(_, id)| id)
+    best.map(|(_, index)| songs[index].clone())
 }
 
-fn search_lyric_song(
+/// Tokenize an already-normalized artist string (no separators remain), used
+/// only to compare multi-artist credits on both sides.
+fn artist_tokens_from_normalized(value: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    if value.chars().count() >= 2 {
+        tokens.insert(value.to_string());
+    }
+    tokens
+}
+
+#[cfg(test)]
+fn pick_online_song(
+    songs: &[serde_json::Value],
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+) -> Option<String> {
+    pick_online_song_entry(songs, title, artist, album, duration_ms).and_then(|entry| {
+        entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    })
+}
+
+fn local_media_cache_key(track: &Track) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    track.id.hash(&mut hasher);
+    track.title.hash(&mut hasher);
+    track.artist.hash(&mut hasher);
+    track.duration_ms.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn local_online_cover_path(key: &str) -> Option<PathBuf> {
+    let dir = data_dir().join("covers");
+    for ext in ["jpg", "png", "webp", "gif", "bmp"] {
+        let path = dir.join(format!("online_local_{key}.{ext}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn save_local_online_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
+    if data.is_empty() {
+        return None;
+    }
+    let ext = if data.starts_with(&[0xFF, 0xD8]) {
+        "jpg"
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
+        "webp"
+    } else if data.starts_with(b"GIF8") {
+        "gif"
+    } else if data.starts_with(b"BM") {
+        "bmp"
+    } else {
+        return None;
+    };
+    let dir = data_dir().join("covers");
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("online_local_{key}.{ext}"));
+    let temp = dir.join(format!(
+        ".online_local_{key}.{ext}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&temp, data).is_err() {
+        let _ = fs::remove_file(&temp);
+        return None;
+    }
+    if stream_cache::atomic_replace(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        if !path.is_file() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+fn local_online_lyric_path(key: &str) -> PathBuf {
+    data_dir()
+        .join("lyrics")
+        .join(format!("online_local_{key}.json"))
+}
+
+fn load_local_online_lyric(key: &str) -> Option<OnlineLyric> {
+    let bytes = fs::read(local_online_lyric_path(key)).ok()?;
+    let lyric: OnlineLyric = serde_json::from_slice(&bytes).ok()?;
+    (!lyric.lines.is_empty()).then_some(lyric)
+}
+
+fn save_local_online_lyric(key: &str, lyric: &OnlineLyric) -> bool {
+    let path = local_online_lyric_path(key);
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(lyric) else {
+        return false;
+    };
+    let temp = parent.join(format!(
+        ".online_local_{key}.json.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&temp, &bytes).is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    if stream_cache::atomic_replace(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return path.is_file();
+    }
+    true
+}
+
+fn entry_cover_url(entry: &serde_json::Value) -> Option<String> {
+    [
+        "coverUrl",
+        "cover_url",
+        "cover",
+        "picUrl",
+        "pic_url",
+        "albumCover",
+    ]
+    .iter()
+    .find_map(|key| {
+        entry
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_string)
+    })
+}
+
+fn search_lyric_song_entry(
     runtime: &mut PluginRuntime,
     provider: &str,
     query: &str,
@@ -6372,7 +6836,7 @@ fn search_lyric_song(
     artist: &str,
     album: &str,
     duration_ms: u64,
-) -> Result<Option<String>, String> {
+) -> Result<Option<serde_json::Value>, String> {
     let value = runtime
         .search(provider, query, 10, 0)
         .map_err(|error| format!("在线搜索失败：{}", network_error_text(&error.to_string())))?;
@@ -6382,14 +6846,25 @@ fn search_lyric_song(
     let Some(songs) = value.get("songs").and_then(serde_json::Value::as_array) else {
         return Ok(None);
     };
-    Ok(pick_online_song(songs, title, artist, album, duration_ms))
+    Ok(pick_online_song_entry(
+        songs,
+        title,
+        artist,
+        album,
+        duration_ms,
+    ))
 }
 
-/// Worker-side lyric lookup: rebuilds an isolated runtime from the package
-/// (same effective network allow-list and isolated storage), searches the
-/// gateway for the local track, then asks `lyrics` for the best hit.
+struct LocalMediaOutcome {
+    cover: Option<PathBuf>,
+    lyric: Option<Result<OnlineLyric, String>>,
+}
+
+/// Worker-side local media completion: rebuilds an isolated runtime from the
+/// package, searches the gateway once for the local track, downloads the
+/// matched cover when requested and asks `lyrics` for the matched id.
 #[allow(clippy::too_many_arguments)]
-fn lookup_online_lyric_worker(
+fn lookup_local_media_worker(
     source: &PluginSource,
     options: RuntimeOptions,
     provider: &str,
@@ -6398,15 +6873,32 @@ fn lookup_online_lyric_worker(
     artist: &str,
     album: &str,
     duration_ms: u64,
-) -> Result<OnlineLyric, String> {
-    let mut runtime = PluginRuntime::with_options(source, options)
-        .map_err(|error| format!("无法加载在线歌词插件：{error}"))?;
+    need_cover: bool,
+    need_lyrics: bool,
+    cache_key: &str,
+) -> LocalMediaOutcome {
+    let mut outcome = LocalMediaOutcome {
+        cover: None,
+        lyric: None,
+    };
+    let mut runtime = match PluginRuntime::with_options(source, options) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            if need_lyrics {
+                outcome.lyric = Some(Err(format!("无法加载在线歌词插件：{error}")));
+            }
+            return outcome;
+        }
+    };
     let title = title.trim();
     let combined = lyric_search_query(title, artist);
     if combined.is_empty() {
-        return Err("歌曲缺少可用于在线搜索的歌名。".into());
+        if need_lyrics {
+            outcome.lyric = Some(Err("歌曲缺少可用于在线搜索的歌名。".into()));
+        }
+        return outcome;
     }
-    let mut remote_id = search_lyric_song(
+    let mut entry = match search_lyric_song_entry(
         &mut runtime,
         provider,
         &combined,
@@ -6414,9 +6906,17 @@ fn lookup_online_lyric_worker(
         artist,
         album,
         duration_ms,
-    )?;
-    if remote_id.is_none() && combined != title && !title.is_empty() {
-        remote_id = search_lyric_song(
+    ) {
+        Ok(entry) => entry,
+        Err(error) => {
+            if need_lyrics {
+                outcome.lyric = Some(Err(error));
+            }
+            return outcome;
+        }
+    };
+    if entry.is_none() && combined != title && !title.is_empty() {
+        entry = search_lyric_song_entry(
             &mut runtime,
             provider,
             title,
@@ -6424,36 +6924,64 @@ fn lookup_online_lyric_worker(
             artist,
             album,
             duration_ms,
-        )?;
-    }
-    let Some(remote_id) = remote_id else {
-        return Err("没有找到匹配的在线歌词。".into());
-    };
-    let lyrics = runtime.lyrics(provider, &remote_id).map_err(|error| {
-        format!(
-            "在线歌词请求失败：{}",
-            network_error_text(&error.to_string())
         )
-    })?;
-    if lyrics.get("error").is_some() {
-        let code = lyrics
-            .get("error")
-            .and_then(|error| error.get("code"))
-            .and_then(serde_json::Value::as_i64);
-        if code == Some(70) {
-            return Err("在线来源没有提供逐行歌词。".into());
+        .unwrap_or(None);
+    }
+    let Some(entry) = entry else {
+        if need_lyrics {
+            outcome.lyric = Some(Err("没有找到匹配的在线歌词。".into()));
         }
-        return Err(format!("在线歌词请求失败：{}", gateway_error_text(&lyrics)));
+        return outcome;
+    };
+    let remote_id = entry
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if need_cover
+        && let Some(url) = entry_cover_url(&entry)
+        && let Ok(bytes) = runtime.download_media(&url, BTreeMap::new(), 4 * 1024 * 1024)
+    {
+        outcome.cover = save_local_online_cover(cache_key, &bytes);
     }
-    let lines = parse_online_lyrics_value(&lyrics);
-    if lines.is_empty() {
-        return Err("在线来源没有提供逐行歌词。".into());
+    if need_lyrics {
+        let result = (|| -> Result<OnlineLyric, String> {
+            if remote_id.is_empty() {
+                return Err("在线来源没有返回歌曲 ID。".into());
+            }
+            let lyrics = runtime.lyrics(provider, &remote_id).map_err(|error| {
+                format!(
+                    "在线歌词请求失败：{}",
+                    network_error_text(&error.to_string())
+                )
+            })?;
+            if lyrics.get("error").is_some() {
+                let code = lyrics
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .and_then(serde_json::Value::as_i64);
+                if code == Some(70) {
+                    return Err("在线来源没有提供逐行歌词。".into());
+                }
+                return Err(format!("在线歌词请求失败：{}", gateway_error_text(&lyrics)));
+            }
+            let lines = parse_online_lyrics_value(&lyrics);
+            if lines.is_empty() {
+                return Err("在线来源没有提供逐行歌词。".into());
+            }
+            Ok(OnlineLyric {
+                lines,
+                source: format!("在线来源 · {plugin_name}"),
+                note: format!("歌词由已启用的插件 {plugin_name} 在线提供。"),
+            })
+        })();
+        if let Ok(lyric) = &result {
+            save_local_online_lyric(cache_key, lyric);
+        }
+        outcome.lyric = Some(result);
     }
-    Ok(OnlineLyric {
-        lines,
-        source: format!("在线来源 · {plugin_name}"),
-        note: format!("歌词由已启用的插件 {plugin_name} 在线提供。"),
-    })
+    outcome
 }
 
 fn online_song_from_item(
@@ -6659,15 +7187,44 @@ fn fetch_online_stream(
     runtime: &mut PluginRuntime,
     song: &OnlineSong,
     quality_key: &str,
-) -> Result<OnlineStreamMedia, String> {
-    let source = resolve_online_stream(runtime, song, quality_key)?;
-    let bytes = runtime
-        .download_media(&source.url, source.headers, ONLINE_STREAM_MAX_BYTES)
-        .map_err(|error| format!("音频下载失败：{error}"))?;
-    Ok(OnlineStreamMedia {
-        bytes,
-        suffix: source.suffix,
-    })
+) -> Result<ResolvedOnlineStream, String> {
+    resolve_online_stream(runtime, song, quality_key)
+}
+
+/// Stream a resolved media URL directly to `destination` instead of buffering
+/// the whole track in memory; only a small chunk buffer is held at once.
+fn stream_online_to_file(
+    permissions: &lilt_lua::Permissions,
+    source: &ResolvedOnlineStream,
+    destination: &Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut file =
+        fs::File::create(destination).map_err(|error| format!("无法写入下载文件：{error}"))?;
+    let outcome = lilt_lua::download_media_stream(
+        permissions,
+        &source.url,
+        source.headers.clone(),
+        ONLINE_STREAM_MAX_BYTES,
+        |status, _headers| {
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err(format!("媒体请求返回 HTTP {status}"))
+            }
+        },
+        |chunk| {
+            file.write_all(chunk)
+                .map_err(|error| format!("写入下载文件失败：{error}"))
+        },
+    );
+    if let Err(error) = outcome {
+        let _ = fs::remove_file(destination);
+        return Err(format!("音频下载失败：{error}"));
+    }
+    file.sync_all()
+        .map_err(|error| format!("刷新下载文件失败：{error}"))?;
+    Ok(())
 }
 
 fn online_start_buffer_bytes(song: &OnlineSong, source: &ResolvedOnlineStream) -> u64 {
@@ -6940,13 +7497,21 @@ fn run_online_download_worker(
 ) -> Result<OnlineDownloadOutcome, String> {
     let mut runtime = PluginRuntime::with_options(source, options)
         .map_err(|error| format!("{source_name}：无法加载在线插件：{error}"))?;
-    let media = fetch_online_stream(&mut runtime, song, quality_key)
+    let resolved = fetch_online_stream(&mut runtime, song, quality_key)
         .map_err(|message| format!("{source_name}：{message}"))?;
+    let permissions = runtime.manifest().permissions.clone();
+    let suffix = resolved.suffix.clone();
     match target {
         DownloadTarget::Folder(dir) => {
             fs::create_dir_all(dir).map_err(|error| format!("无法创建下载目录：{error}"))?;
-            let path = unique_download_path(dir, stem, &media.suffix);
-            fs::write(&path, &media.bytes).map_err(|error| format!("无法写入下载文件：{error}"))?;
+            let path = unique_download_path(dir, stem, &suffix);
+            let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+            let temp = dir.join(format!(".{stem}.tmp-{nonce}"));
+            stream_online_to_file(&permissions, &resolved, &temp)?;
+            if stream_cache::atomic_replace(&temp, &path).is_err() {
+                let _ = fs::remove_file(&temp);
+                return Err("无法保存下载文件".into());
+            }
             let label = path.display().to_string();
             Ok(OnlineDownloadOutcome { path, label })
         }
@@ -6961,9 +7526,12 @@ fn run_online_download_worker(
             let written = (|| -> Result<(PathBuf, String), String> {
                 fs::create_dir_all(&staging)
                     .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
-                let staged = unique_download_path(&staging, stem, &media.suffix);
-                fs::write(&staged, &media.bytes)
-                    .map_err(|error| format!("无法写入下载暂存文件：{error}"))?;
+                let staged = unique_download_path(&staging, stem, &suffix);
+                let temp = staging.join(format!(".{stem}.part"));
+                stream_online_to_file(&permissions, &resolved, &temp)?;
+                if stream_cache::atomic_replace(&temp, &staged).is_err() {
+                    return Err("无法写入下载暂存文件".into());
+                }
                 let file_name = staged
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -6995,23 +7563,42 @@ fn run_online_favorites_worker(
 ) -> Result<Vec<OnlineFavoriteRecord>, String> {
     let mut runtime = PluginRuntime::with_options(source, options)
         .map_err(|error| format!("无法加载在线插件：{error}"))?;
-    let value = runtime
-        .call("favorites", serde_json::json!({"limit": 1000, "offset": 0}))
-        .map_err(|error| error.to_string())?;
-    if value.get("error").is_some() {
-        return Err(gateway_error_text(&value));
-    }
-    let items = value
-        .as_array()
-        .or_else(|| value.get("songs").and_then(serde_json::Value::as_array))
-        .ok_or_else(|| "在线喜欢列表格式无效".to_string())?;
-    let mut records = Vec::new();
+    // Gateways clamp one `favorites` page (for example 100 rows), so walk
+    // offsets until a short page or the safety ceiling instead of stopping at
+    // the first page.
+    const PAGE_SIZE: usize = 100;
+    const MAX_PAGES: usize = 50;
+    let mut records: Vec<OnlineFavoriteRecord> = Vec::new();
     let mut seen = HashSet::new();
-    for item in items {
-        if let Some(song) = online_song_from_item(item, plugin_id, provider, plugin_name)
-            && seen.insert(song.id.clone())
-        {
-            records.push(OnlineFavoriteRecord::from_song(&song, now_secs()));
+    let mut offset = 0usize;
+    for _ in 0..MAX_PAGES {
+        let value = runtime
+            .call(
+                "favorites",
+                serde_json::json!({"limit": PAGE_SIZE, "offset": offset}),
+            )
+            .map_err(|error| error.to_string())?;
+        if value.get("error").is_some() {
+            return Err(gateway_error_text(&value));
+        }
+        let items = value
+            .as_array()
+            .or_else(|| value.get("songs").and_then(serde_json::Value::as_array))
+            .ok_or_else(|| "在线喜欢列表格式无效".to_string())?;
+        if items.is_empty() {
+            break;
+        }
+        let page_len = items.len();
+        for item in items {
+            if let Some(song) = online_song_from_item(item, plugin_id, provider, plugin_name)
+                && seen.insert(song.id.clone())
+            {
+                records.push(OnlineFavoriteRecord::from_song(&song, now_secs()));
+            }
+        }
+        offset = offset.saturating_add(page_len);
+        if page_len < PAGE_SIZE {
+            break;
         }
     }
     Ok(records)
@@ -7965,8 +8552,12 @@ fn describe_permissions(permissions: &lilt_lua::Permissions) -> String {
 /// separate.
 /// Only served thumbnails or tiny originals reach the UI: a multi-megapixel
 /// embedded cover is never decoded just to paint a grid cell.
+fn effective_cover(item: &IndexedTrack) -> Option<&Path> {
+    item.cover.as_deref().or(item.online_cover.as_deref())
+}
+
 fn display_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
-    let cover = item.cover.as_ref()?;
+    let cover = effective_cover(item)?;
     let thumb = thumb_path_for(cover, side)?;
     thumb.is_file().then_some(thumb)
 }
@@ -8053,9 +8644,7 @@ fn cluster_same_title(library: &[IndexedTrack], indices: &[usize]) -> Vec<Vec<us
     for &index in indices {
         let item = &library[index];
         let album_artist = lilt_domain::normalize(&item.album_artist);
-        let cover_key = item
-            .cover
-            .as_ref()
+        let cover_key = effective_cover(item)
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
             .map(|name| name.to_ascii_lowercase());
@@ -8616,26 +9205,46 @@ impl lilt::Engine for Backend {
                 }
             }
         }
+        let mut local_media_changed = false;
         while let Ok(result) = self.lyric_rx.try_recv() {
-            if !self.lua_enabled
-                || result.generation != self.lyric_lookup_generation
-                || result.track_id != self.state.current_id
-            {
+            if !self.lua_enabled {
                 continue;
             }
-            match result.outcome {
-                Ok(lyric) => {
-                    if !self.state.has_lyrics {
-                        self.lyric_cache.insert(result.track_id, lyric.clone());
-                        self.apply_online_lyric(lyric);
-                    }
+            let is_current = self.state.has_current
+                && result.track_id == self.state.current_id
+                && result.generation == self.lyric_lookup_generation;
+            if let Some(cover) = result.cover
+                && let Some(index) = self.by_id.get(&result.track_id).copied()
+                && self.library[index].cover.is_none()
+            {
+                self.library[index].online_cover = Some(cover.clone());
+                local_media_changed = true;
+                if is_current && !self.state.has_cover {
+                    self.state.has_cover = true;
+                    self.state.cover = MediaSource::file(&cover);
+                    self.set_palette_for_cover(Some(&cover));
                 }
-                Err(message) => {
-                    if !self.state.has_lyrics {
-                        self.state.lyric_note = message;
+            }
+            if let Some(lyric_result) = result.lyric {
+                match lyric_result {
+                    Ok(lyric) => {
+                        self.lyric_cache
+                            .insert(result.track_id.clone(), lyric.clone());
+                        if is_current && !self.state.has_lyrics {
+                            self.apply_online_lyric(lyric);
+                            self.sync_lyrics_forced(self.base_position_ms);
+                        }
+                    }
+                    Err(message) => {
+                        if is_current && !self.state.has_lyrics {
+                            self.state.lyric_note = message;
+                        }
                     }
                 }
             }
+        }
+        if local_media_changed {
+            self.rebuild_view();
         }
         while let Ok(result) = self.online_task_rx.try_recv() {
             self.handle_online_task(result);
@@ -8847,6 +9456,83 @@ impl lilt::Commands for Backend {
         Ok(())
     }
 
+    fn set_cache_limit(&mut self, limit: CacheLimit) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let mb = cache_limit_mb(&limit);
+        self.state.cache_limit = limit;
+        if self.persist.cache_limit_mb != Some(mb) {
+            self.persist.cache_limit_mb = Some(mb);
+            self.save_persist();
+        }
+        if let Some(cache) = &self.stream_cache {
+            cache.set_limit_bytes(mb * 1024 * 1024);
+        }
+        self.refresh_cache_state();
+        self.state.feedback = format!("在线缓存上限已设为 {} MB", mb);
+        Ok(())
+    }
+
+    fn clear_stream_cache(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let freed = self
+            .stream_cache
+            .as_ref()
+            .map(StreamCache::clear)
+            .unwrap_or(0);
+        self.refresh_cache_state();
+        self.state.feedback = if freed == 0 {
+            "没有可清理的在线缓存（正在播放的缓存会保留）。".into()
+        } else {
+            format!("已清理在线缓存，释放 {}", format_bytes(freed))
+        };
+        Ok(())
+    }
+
+    fn set_download_folder(&mut self, folder: MediaSource) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let url = folder.url.trim().to_string();
+        if !is_saf_url(&url) {
+            self.state.feedback = "下载文件夹需要使用系统文件夹选择器（SAF）授权。".into();
+            return Err(CommandError::new(
+                "saf_required",
+                "下载文件夹需要使用 SAF 授权",
+            ));
+        }
+        self.persist.download_folder = Some(url);
+        self.save_persist();
+        self.state.download_folder_label = self
+            .persist
+            .download_folder
+            .as_deref()
+            .map(folder_label)
+            .unwrap_or_default();
+        self.state.feedback = "已设置下载/缓存导出文件夹（SAF）。".into();
+        Ok(())
+    }
+
+    fn clear_download_folder(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.download_folder = None;
+        self.save_persist();
+        self.state.download_folder_label.clear();
+        self.state.feedback = "已清除下载/缓存导出文件夹。".into();
+        Ok(())
+    }
+
+    fn set_allow_fake_ip(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.allow_fake_ip = enabled;
+        self.state.allow_fake_ip = enabled;
+        self.save_persist();
+        lilt_lua::set_fake_ip_allow_198_18(enabled);
+        self.state.feedback = if enabled {
+            "已允许 Fake-IP 代理地址（198.18.0.0/15）。".into()
+        } else {
+            "已拒绝 Fake-IP 代理地址（默认）。".into()
+        };
+        Ok(())
+    }
+
     fn scan(&mut self, folder: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.begin_scan(folder)
@@ -8910,7 +9596,7 @@ impl lilt::Commands for Backend {
             self.state.log_export_note = format!("导出错误日志失败：{error}");
             return Err(CommandError::new("log_export_failed", error.to_string()));
         }
-        self.state.log_export_note = format!("已导出错误日志（已脱敏）：{}", path.display());
+        self.finish_log_export(path);
         Ok(())
     }
 
@@ -9876,6 +10562,7 @@ impl lilt::Commands for Backend {
         let _ = fs::write(lua_setting_path(), if enabled { b"1" } else { b"0" });
         if enabled {
             self.scan_plugins();
+            self.hydrate_local_online_covers();
         } else {
             self.state.plugins.clear();
             self.state.has_plugins = false;
@@ -9889,6 +10576,7 @@ impl lilt::Commands for Backend {
             self.refresh_online_provider_name();
             self.state.plugin_consent_pending = false;
             self.state.lua_status = "Lua 插件已关闭；打开开关后列出本地插件。".into();
+            self.hide_online_local_media();
         }
         self.rebuild_view();
         Ok(())
@@ -9901,6 +10589,11 @@ impl lilt::Commands for Backend {
             return Ok(());
         }
         self.scan_plugins();
+        if self.plugin_runtimes.is_empty() {
+            self.hide_online_local_media();
+        } else {
+            self.hydrate_local_online_covers();
+        }
         self.rebuild_view();
         Ok(())
     }
@@ -10156,6 +10849,11 @@ impl lilt::Commands for Backend {
     fn run_lua_console(&mut self, code: String) -> Result<(), CommandError> {
         self.ensure_initialized();
         self.state.lua_console_note.clear();
+        if code.len() > 64 * 1024 {
+            self.state.lua_console_tab = ConsoleTab::Output;
+            self.state.lua_console_note = "控制台输入超过 64 KiB 上限。".into();
+            return Ok(());
+        }
         let trimmed = code.trim();
         if trimmed.is_empty() {
             self.state.lua_console_note = "请输入 Lua 代码，或输入 /help 查看指令。".into();
@@ -10317,6 +11015,7 @@ fn index_scanned(item: ScannedTrack) -> IndexedTrack {
         track: item.track,
         fields,
         cover: item.cover,
+        online_cover: None,
         lyrics: item.lyrics,
         lyric_source: item.lyric_source,
         meta: item.meta,
@@ -11831,34 +12530,47 @@ mod tests {
 
     #[test]
     fn store_tree_groups_plugin_files_and_rejects_unsafe_paths() {
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let sha_c = "c".repeat(40);
         let tree = serde_json::json!({
             "truncated": false,
             "tree": [
-                { "path": "README.md", "type": "blob" },
-                { "path": "plugins/sulafat.netease/manifest.json", "type": "blob" },
-                { "path": "plugins/sulafat.netease/entry.lua", "type": "blob" },
-                { "path": "plugins/sulafat.netease/ncm/wire.lua", "type": "blob" },
-                { "path": "plugins/sulafat.netease", "type": "tree" },
-                { "path": "plugins/no-manifest/readme.txt", "type": "blob" }
+                { "path": "README.md", "type": "blob", "sha": sha_a },
+                { "path": "plugins/sulafat.netease/manifest.json", "type": "blob", "sha": sha_a },
+                { "path": "plugins/sulafat.netease/entry.lua", "type": "blob", "sha": sha_b },
+                { "path": "plugins/sulafat.netease/ncm/wire.lua", "type": "blob", "sha": sha_c },
+                { "path": "plugins/sulafat.netease", "type": "tree", "sha": sha_a },
+                { "path": "plugins/no-manifest/readme.txt", "type": "blob", "sha": sha_a }
             ]
         });
         let grouped = parse_store_tree(&tree).unwrap();
         assert_eq!(grouped.len(), 1);
-        assert_eq!(
-            grouped["sulafat.netease"],
-            vec!["entry.lua", "manifest.json", "ncm/wire.lua"]
-        );
+        let paths: Vec<&str> = grouped["sulafat.netease"]
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["entry.lua", "manifest.json", "ncm/wire.lua"]);
+        assert_eq!(grouped["sulafat.netease"][2].sha, sha_c);
         let traversal = serde_json::json!({
-            "tree": [{ "path": "plugins/evil/../../escape.lua", "type": "blob" }]
+            "tree": [{ "path": "plugins/evil/../../escape.lua", "type": "blob", "sha": sha_a }]
         });
         assert!(parse_store_tree(&traversal).is_err());
         let binary = serde_json::json!({
             "tree": [
-                { "path": "plugins/evil/manifest.json", "type": "blob" },
-                { "path": "plugins/evil/payload.exe", "type": "blob" }
+                { "path": "plugins/evil/manifest.json", "type": "blob", "sha": sha_a },
+                { "path": "plugins/evil/payload.exe", "type": "blob", "sha": sha_a }
             ]
         });
         assert!(parse_store_tree(&binary).is_err());
+        let missing_sha = serde_json::json!({
+            "tree": [{ "path": "plugins/evil/manifest.json", "type": "blob" }]
+        });
+        assert!(parse_store_tree(&missing_sha).is_err());
+        assert_eq!(
+            github_blob_sha1(b"hello\n"),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
         assert!(valid_plugin_id("sulafat.netease"));
         assert!(!valid_plugin_id("../escape"));
         assert!(valid_store_file("ncm/wire.lua"));
@@ -11962,6 +12674,71 @@ mod tests {
             Some("2")
         );
         assert_eq!(pick_online_song(songs, "七里香", "周杰伦", "", 0), None);
+        let wrong_artist = serde_json::json!([
+            {
+                "id": "9",
+                "title": "晴天",
+                "artists": [{ "name": "翻唱歌手" }],
+                "albumName": "翻唱",
+                "durationMs": 269000
+            }
+        ]);
+        assert_eq!(
+            pick_online_song(
+                wrong_artist.as_array().unwrap(),
+                "晴天",
+                "周杰伦",
+                "叶惠美",
+                269000
+            ),
+            None
+        );
+        let duration_mismatch = serde_json::json!([
+            {
+                "id": "10",
+                "title": "晴天 (Live)",
+                "artists": [{ "name": "周杰伦" }],
+                "albumName": "演唱会",
+                "durationMs": 420000
+            }
+        ]);
+        assert_eq!(
+            pick_online_song(
+                duration_mismatch.as_array().unwrap(),
+                "晴天",
+                "周杰伦",
+                "叶惠美",
+                269000
+            ),
+            None
+        );
+        let exact_beats_containment = serde_json::json!([
+            {
+                "id": "contain",
+                "title": "晴天 (伴奏)",
+                "artists": [{ "name": "周杰伦" }],
+                "albumName": "叶惠美",
+                "durationMs": 269000
+            },
+            {
+                "id": "exact",
+                "title": "晴天",
+                "artists": [{ "name": "周杰伦" }],
+                "albumName": "未知专辑",
+                "durationMs": 0
+            }
+        ]);
+        assert_eq!(
+            pick_online_song(
+                exact_beats_containment.as_array().unwrap(),
+                "晴天",
+                "周杰伦",
+                "叶惠美",
+                269000
+            )
+            .as_deref(),
+            Some("exact")
+        );
         let array_lines =
             parse_online_lyrics_value(&serde_json::json!([{ "lrc": "[00:01.00]Hi" }]));
         assert_eq!(array_lines[0].text, "Hi");
@@ -12198,6 +12975,7 @@ mod tests {
             track,
             fields,
             cover: None,
+            online_cover: None,
             lyrics: Vec::new(),
             lyric_source: String::new(),
             meta: String::new(),
@@ -12806,7 +13584,7 @@ mod tests {
     #[test]
     fn download_target_uses_document_tree_export_for_saf_libraries() {
         let tree = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
-        match download_target_for(tree) {
+        match download_target_for(tree, None) {
             DownloadTarget::SafTree {
                 tree_uri,
                 staging_root,
@@ -12816,11 +13594,16 @@ mod tests {
             }
             DownloadTarget::Folder(_) => panic!("SAF tree must not be treated as a local folder"),
         }
-        match download_target_for("/music") {
+        match download_target_for("/music", None) {
             DownloadTarget::Folder(dir) => {
                 assert_eq!(dir, PathBuf::from("/music").join("Sulafat Downloads"));
             }
             DownloadTarget::SafTree { .. } => panic!("local folder must not use SAF export"),
+        }
+        let export = "content://com.android.externalstorage.documents/tree/primary%3ADownload";
+        match download_target_for("/music", Some(export)) {
+            DownloadTarget::SafTree { tree_uri, .. } => assert_eq!(tree_uri, export),
+            DownloadTarget::Folder(_) => panic!("selected SAF export folder must win"),
         }
     }
 

@@ -22,11 +22,11 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 num-bigint = "0.4"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(windows, target_os = "linux", target_os = "android"))'.dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

@@ -69,6 +69,7 @@ pub(crate) enum RecommendationReason {
     FavoriteAlbum,
     RarelyPlayed,
     RecentlyImported,
+    DailyPick,
 }
 
 impl RecommendationReason {
@@ -80,6 +81,7 @@ impl RecommendationReason {
             Self::FavoriteAlbum => "已收藏的专辑",
             Self::RarelyPlayed => "较少播放",
             Self::RecentlyImported => "刚加入曲库",
+            Self::DailyPick => "每日精选",
         }
     }
 }
@@ -239,18 +241,14 @@ impl RecommendationStore {
             return;
         };
         let temp = path.with_extension("json.tmp");
-        if fs::write(&temp, text).is_err() {
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&temp)?;
+            std::io::Write::write_all(&mut file, text.as_bytes())?;
+            file.sync_all()?;
+            crate::stream_cache::atomic_replace(&temp, path)
+        })();
+        if write_result.is_err() {
             let _ = fs::remove_file(&temp);
-            return;
-        }
-        if fs::rename(&temp, path).is_err() {
-            if path.exists() {
-                if fs::remove_file(path).is_err() || fs::rename(&temp, path).is_err() {
-                    let _ = fs::remove_file(&temp);
-                }
-            } else {
-                let _ = fs::remove_file(&temp);
-            }
         }
     }
 
@@ -331,8 +329,16 @@ impl RecommendationStore {
             return (Vec::new(), changed);
         }
         let cached_ok = self.daily.as_ref().is_some_and(|cache| {
+            let all_categories = target < RecommendationCategory::ALL.len()
+                || RecommendationCategory::ALL.iter().all(|category| {
+                    cache
+                        .entries
+                        .iter()
+                        .any(|entry| entry.category == *category)
+                });
             cache.date == today_date
                 && cache.entries.len() == target
+                && all_categories
                 && cache
                     .entries
                     .iter()
@@ -657,20 +663,24 @@ fn generate_daily(
         }
         return chosen
             .into_iter()
-            .map(|index| {
-                make_entry(
-                    &candidates[index],
-                    &metrics[index],
-                    merged_scores[index],
-                    RecommendationCategory::Explore,
-                )
+            .enumerate()
+            .map(|(slot, index)| {
+                let category =
+                    RecommendationCategory::ALL[slot % RecommendationCategory::ALL.len()];
+                DailyEntry {
+                    album_id: candidates[index].album_id.clone(),
+                    category,
+                    reason: RecommendationReason::DailyPick,
+                    score: merged_scores[index] as f32,
+                }
             })
             .collect();
     }
 
     let mut selected = vec![false; candidates.len()];
     let mut entries: Vec<DailyEntry> = Vec::new();
-    for category in RecommendationCategory::ALL {
+    let mut counts = [0usize; 4];
+    for (category_index, category) in RecommendationCategory::ALL.iter().copied().enumerate() {
         let mut picked = 0;
         while picked < CATEGORY_QUOTA && entries.len() < target {
             let pool: Vec<usize> = (0..candidates.len())
@@ -685,6 +695,39 @@ fn generate_daily(
             };
             selected[index] = true;
             picked += 1;
+            counts[category_index] += 1;
+            entries.push(make_entry(
+                &candidates[index],
+                &metrics[index],
+                merged_scores[index],
+                category,
+            ));
+        }
+    }
+    // Guarantee every recommendation section has its quota when enough
+    // albums exist, even if a category's strict rule has no candidates: fill
+    // the missing slots from the remaining weighted pool first.
+    for (category_index, category) in RecommendationCategory::ALL.iter().copied().enumerate() {
+        while counts[category_index] < CATEGORY_QUOTA && entries.len() < target {
+            let strict: Vec<usize> = (0..candidates.len())
+                .filter(|&index| {
+                    !selected[index]
+                        && weights[index] > 0.0
+                        && category_fits(&candidates[index], category, now_unix)
+                })
+                .collect();
+            let pool: Vec<usize> = if strict.is_empty() {
+                (0..candidates.len())
+                    .filter(|&index| !selected[index] && weights[index] > 0.0)
+                    .collect()
+            } else {
+                strict
+            };
+            let Some(index) = pick_weighted(&pool, &weights, &mut rng) else {
+                break;
+            };
+            selected[index] = true;
+            counts[category_index] += 1;
             entries.push(make_entry(
                 &candidates[index],
                 &metrics[index],
@@ -942,10 +985,20 @@ mod tests {
             &QueueSignals::default(),
         );
         assert_eq!(entries.len(), 8);
+        for category in RecommendationCategory::ALL {
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.category == category)
+                    .count(),
+                CATEGORY_QUOTA,
+                "cold start should present all four sections"
+            );
+        }
         assert!(
             entries
                 .iter()
-                .all(|entry| entry.category == RecommendationCategory::Explore)
+                .all(|entry| entry.reason == RecommendationReason::DailyPick)
         );
         let artists: HashSet<&str> = entries
             .iter()
@@ -991,7 +1044,17 @@ mod tests {
             .iter()
             .filter(|entry| entry.category == RecommendationCategory::Recent)
             .count();
-        assert_eq!(recent_count, 1);
+        assert_eq!(recent_count, 2);
+        for category in RecommendationCategory::ALL {
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.category == category)
+                    .count(),
+                CATEGORY_QUOTA,
+                "missing sections are filled from the remaining pool"
+            );
+        }
     }
 
     #[test]

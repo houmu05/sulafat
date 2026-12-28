@@ -44,7 +44,7 @@ fn next_nonce() -> String {
     format!("{}-{:x}-{}", std::process::id(), nanos, sequence)
 }
 
-fn default_limit_bytes() -> u64 {
+pub(crate) fn default_limit_bytes() -> u64 {
     if cfg!(target_os = "android") {
         256 * 1024 * 1024
     } else {
@@ -317,7 +317,7 @@ pub(crate) struct StreamCache {
     shared: Arc<CacheShared>,
     root: PathBuf,
     spool_root: PathBuf,
-    limit_bytes: u64,
+    limit_bytes: Arc<AtomicU64>,
     free_space_probe: DiskSpaceProbe,
 }
 
@@ -492,7 +492,7 @@ impl StreamCache {
             }),
             root,
             spool_root,
-            limit_bytes,
+            limit_bytes: Arc::new(AtomicU64::new(limit_bytes)),
             free_space_probe,
         };
         #[cfg(test)]
@@ -537,6 +537,60 @@ impl StreamCache {
                 .wait(inner)
                 .unwrap_or_else(|error| error.into_inner());
         }
+    }
+
+    /// Change the cache quota at runtime and evict unleased LRU entries down
+    /// to the new limit. Returns the remaining used bytes after eviction.
+    pub(crate) fn set_limit_bytes(&self, limit_bytes: u64) -> u64 {
+        self.limit_bytes.store(limit_bytes, Ordering::Relaxed);
+        self.wait_recovered();
+        let mut inner = self.lock();
+        if inner.used_bytes.saturating_add(inner.reserved_bytes) > limit_bytes {
+            self.evict_locked(&mut inner, limit_bytes);
+        }
+        inner.used_bytes
+    }
+
+    pub(crate) fn limit_bytes(&self) -> u64 {
+        self.limit_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.wait_recovered();
+        let inner = self.lock();
+        inner.used_bytes
+    }
+
+    /// Remove every unleased complete cache entry. Leased (playing) entries
+    /// stay until their playback releases them.
+    pub(crate) fn clear(&self) -> u64 {
+        self.wait_recovered();
+        let mut inner = self.lock();
+        let mut freed = 0u64;
+        let candidates: Vec<(PathBuf, PathBuf)> = inner
+            .entries
+            .values()
+            .filter(|entry| {
+                inner.leases.get(&entry.data_path).copied().unwrap_or(0) == 0
+                    && !inner.in_progress.contains_key(&entry.data_path)
+            })
+            .map(|entry| (entry.data_path.clone(), entry.meta_path.clone()))
+            .collect();
+        for (data_path, meta_path) in candidates {
+            let Some(entry) = inner.entries.get(&data_path) else {
+                continue;
+            };
+            let size = entry.size;
+            if fs::remove_file(&data_path).is_err() {
+                continue;
+            }
+            let _ = fs::remove_file(&meta_path);
+            inner.entries.remove(&data_path);
+            inner.dirty_access.remove(&data_path);
+            inner.used_bytes = inner.used_bytes.saturating_sub(size);
+            freed = freed.saturating_add(size);
+        }
+        freed
     }
 
     fn provider_dir(&self, provider: &str) -> PathBuf {
@@ -718,7 +772,7 @@ impl StreamCache {
         let data_path = self.data_path_for(provider, &req_key, &var_key, &suffix);
         let meta_path = self.meta_path_for(provider, &req_key, &var_key);
         let reservation = SINGLE_TRACK_MAX_BYTES;
-        let limit = self.limit_bytes;
+        let limit = self.limit_bytes.load(Ordering::Relaxed);
         let disk_ok = match (self.free_space_probe)(&self.root) {
             Some(space) => {
                 let reserve = reserve_bytes(space.total);
@@ -1190,14 +1244,7 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
     if ok != 0 {
         return Ok(());
     }
-    let first_error = io::Error::last_os_error();
-    if destination.exists()
-        && fs::remove_file(destination).is_ok()
-        && fs::rename(source, destination).is_ok()
-    {
-        return Ok(());
-    }
-    Err(first_error)
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(not(windows))]
@@ -1897,6 +1944,37 @@ mod tests {
     fn reserve_formula_clamps_thresholds() {
         assert_eq!(reserve_bytes(1024 * 1024 * 1024), RESERVE_FLOOR_BYTES);
         assert_eq!(reserve_bytes(100 * 1024 * 1024 * 1024), RESERVE_CEIL_BYTES);
+    }
+
+    #[test]
+    fn runtime_limit_shrink_and_clear_respect_leases() {
+        let dir = temp_root("limit");
+        write_complete(
+            &dir, "netease", "1", "exhigh", "exhigh", "mp3", b"first", 10,
+        );
+        write_complete(
+            &dir, "netease", "2", "exhigh", "exhigh", "mp3", b"second", 11,
+        );
+        let cache = test_cache(&dir, 512 * 1024 * 1024, Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(cache.limit_bytes(), 512 * 1024 * 1024);
+        assert!(cache.used_bytes() > 0);
+        let leased = cache.lookup_fast("netease", "1", "exhigh").unwrap();
+        let freed = cache.clear();
+        assert!(freed > 0);
+        // Leased entry survives; the other entry is removed.
+        assert!(cache.lookup_fast("netease", "1", "exhigh").is_some());
+        assert!(
+            cache
+                .lookup_exact("netease", "2", "exhigh", "exhigh", "mp3")
+                .is_none()
+        );
+        drop(leased);
+        let freed_rest = cache.clear();
+        assert!(freed_rest > 0);
+        assert_eq!(cache.used_bytes(), 0);
+        cache.set_limit_bytes(256 * 1024 * 1024);
+        assert_eq!(cache.limit_bytes(), 256 * 1024 * 1024);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

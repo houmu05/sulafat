@@ -4,6 +4,29 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-28 发布 v0.4.1-alpha.6
+
+- [~] **发布 `v0.4.1-alpha.6`**：`lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.6`，刷新 `docs/BETA-RELEASE.md`；汇总 `FEAT-033`/`FEAT-034` 与 `FIX-034`–`FIX-047`。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **156 passed / 4 ignored**、`cargo deny check`、Android `cargo check`、双端 `bern check` 通过、Windows 本机 live HTTPS 冒烟通过；本次发布仅版本/文档变更，未重跑本地打包与原生/真机测试，CI 产物待 tag 推送后构建。
+
+## 2026-12-28 Bug 修复、需求补齐与安全审计整改
+
+- [~] **[FEAT-033] 存储页缓存/下载上限与 SAF 导出设置（UI 待预览确认）**：在线缓存上限 Picker（256 MB–4 GB）与运行时生效、占用文案、清理在线缓存；Android SAF「下载与缓存导出文件夹」选择/清除（下载与错误日志导出优先写入该目录）；Fake-IP 开关入口；新增协议/命令/持久化与 `stream_cache` 运行时配额/清理单测。验证：离线测试、clippy、Android `cargo check`、双端 `bern check` 通过；未原生窗口/真机实测。
+- [~] **[FEAT-034] 本地缺失封面/歌词在线自动补全（未真实联网验证）**：播放缺封面或歌词的本地曲目时后台严格匹配并下载封面/歌词，缓存到 `covers/online_local_*` 与 `lyrics/online_local_*.json`，扫描/启用 Lua 时恢复，关闭 Lua 隐藏。验证：离线测试/clippy/Android check；未用真实插件验证。
+- [~] **[FIX-034] 在线喜欢翻页**：按 100/页翻页同步全部在线喜欢（最多 50 页去重）；验证：编译/离线单测，未真实账号 >100 首实测。
+- [x] **[FIX-035] 每日推荐四类板块补齐**：冷启动与缺失分类从加权池补齐四类，缓存校验四类齐全；验证：离线单测通过，未原生界面复查。
+- [~] **[FIX-036] 在线歌词/封面严格匹配**：精确标题优先、歌手冲突/时长差 >10 秒拒绝，封面取自同一匹配条目；验证：扩展单测通过，未真实联网回归。
+- [~] **[FIX-037] 本地曲目隐藏下载按钮（UI 待预览确认）**：三种正在播放布局仅在在线曲目显示下载；验证：`bern check`。
+- [~] **[FIX-038] Android 我喜欢行布局修复（UI 待预览确认）**：收藏/更多按钮固定宽度列；验证：`bern check`，未真机复测。
+- [~] **[FIX-039] Android 错误日志导出到 SAF**：优先写入已选 SAF 下载/导出文件夹（回退媒体库 SAF 文件夹），提示可见路径；验证：Android/bern check；未真机验证。
+- [x] **[FIX-040] 安全审计 H-1/L-1 DNS 固定与预检**：Windows/Android/Linux 直连改为一次解析校验后固定 IP + rustls（系统根证书、原始域名 SNI/证书校验）；静态系统代理/PAC 保留平台代理路径；`app_https_get` 恢复 DNS 预检；验证：离线测试/clippy/Android check、Windows 本机 live HTTPS smoke status=200 通过；未测平台代理/Android/Linux 真机。
+- [x] **[FIX-041] 安全审计 M-1 凭据头域隔离**：敏感头仅发往插件首个显式网络主机所属 registrable domain，跨域剥离 `CROSS_ORIGIN_STRIP_HEADERS`；验证：单测通过。
+- [~] **[FIX-042] 安全审计 M-2 显式 Fake-IP 策略（UI 待预览确认）**：默认拒绝；存储页开关放行 198.18.0.0/15；`LILT_FAKE_IP_POLICY`/`LILT_FAKE_IP_RANGES` 显式 CIDR；移除环境代理/网卡自动授权；硬拦截私网等；验证：策略单测通过；未原生/真机实测。
+- [x] **[FIX-043] 安全审计 M-3 公共后缀表扩充**：新增常见 gTLD/两级 ccTLD/免费托管域与 `registrable_domain`；验证：单测通过。
+- [x] **[FIX-044] 安全审计 L-1 插件商店完整性校验**：store tree blob SHA-1 校验 manifest 与每个下载文件；验证：store 单测通过；仍无签名/tag pinning。
+- [~] **[FIX-045] 安全审计 L-2 控制台输入上限与 Android 清单核对**：Lua 控制台输入 ≤64 KiB；确认仅 MainActivity launcher 导出、无控制台 Intent 入口；验证：编译/清单核对。
+- [~] **[FIX-046] 安全审计 L-3 下载流式落盘与安全持久化**：在线下载流式写临时文件+同步+原子替换；`state.json`/推荐/插件存储同步原子替换且失败不删旧文件；验证：离线测试/clippy；未崩溃注入/真实在线下载实测。
+- [x] **[FIX-047] GitHub Release 发布说明改版**：发布正文拆为「功能更新」「Bug 修复」两个板块并更新本轮修复/功能与过时边界描述，删除“各平台成熟度不同，请按下方说明选择包；”；验证：文本编辑，未触发 CI。
+
 ## 2026-12-28 工作区与文档整理
 
 - [x] **[FIX-033] 文档与工作区清理**：逐轮历史/旧基线归档到 `docs/HISTORY.md`；AGENTS.md/TODO.md 精简为当前事实与任务并修正过时结论；删除旧版 `BETA-RELEASE` 归档、历史 artifacts 截图、本地 `artifacts/release/` 与旧 `vibe_images/` 预览；历史压缩为单个初始提交。验证：仅文档与文件整理，未改代码，未重跑构建测试。
@@ -20,7 +43,7 @@
 - [x] 在线播放边下边播（约 10 秒预缓冲）与完整缓存秒开（FEAT-027）；在线流缓存治理 V1（FEAT-032：稳定键、sidecar、配额、LRU、租约、取消、Spool、恢复清理）。
 - [~] **真实账号与联网回归**：真实 VIP/SVIP 音质提升与会员识别仅有离线单测/探针；真实扫码登录、插件商店下载安装、检查更新、本地无歌词歌曲的在线歌词查找未做全量真实联网回归；写入类操作（歌单/收藏/评论/推荐/一起听等）未接 UI。
 - [ ] 登录入口扩展：把插件已实现的短信/密码登录与导出 Cookie 接到账户页。
-- [ ] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）。
+- [~] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）：已落地 FEAT-034/FIX-036，播放本地曲目缺封面或歌词时后台在线补全并缓存，关闭 Lua 隐藏；**未用真实插件/真实在线源验证，未做全库批量预取**。
 - [ ] 在线歌词/封面来源回退（如第三方源）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消与缓存；保持「关掉插件 = 纯本地播放器」：中止在途请求、清空在线列表并断言零请求。
 - [~] Lua 插件宿主超时/并发：单次 call 有预算/墙钟与 VM 重建，但 `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`，无独立 worker/崩溃隔离。
 - [~] 流缓存 V1 仅单测与编译验证，待原生窗口/真实在线音源实机复核（首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序、Android `statvfs`）；仍缺队列内在线曲目跨重启续播与 V1.1 连续前缀 Range/ETag 续传。
@@ -48,7 +71,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.5` 已发布。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.6` 已打 tag（CI 产物待构建完成）。
 - [ ] MSI 安装器：当前用 Bern 原生 `setup.exe`（`installer = "exe"`）；MSI 此前在中文路径工作区因 makecab DDF 编码与 MSI 1631 失败，需在 ASCII 构建目录复查。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
@@ -63,5 +86,5 @@
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **151 passed / 4 ignored**、`bern check` 双端 **49 components / 3 windows**（最近一次于 FEAT-030 轮验证）、Windows release 构建通过（详见 `AGENTS.md` §7）。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **156 passed / 4 ignored**、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
 - 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。

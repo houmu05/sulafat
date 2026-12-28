@@ -322,6 +322,8 @@ pub struct LiltDraft {
     pub folder: String,
     /// Folder chosen with the system folder picker (SAF tree on Android).
     pub picked_folder: MediaSource,
+    /// SAF folder chosen for downloads and diagnostic log exports.
+    pub picked_download_folder: MediaSource,
     /// Search text, applied with the Search button or Return.
     pub search: String,
     /// Whether the right-hand queue drawer is open.
@@ -1878,15 +1880,19 @@ pub fn track_row(
                         Text(content: track.duration, style: caption, emphasis: secondary)
                     }
                 }
-                if track.favorite {
-                    IconButton(id: track_unfavorite, icon: "heart.fill", label: tr! { "zh-Hans" => "已喜欢 · 取消收藏", "en" => "Liked · remove" }, variant: fav, prominence: plain) => app.toggle_favorite(track.id)
-                } else {
-                    IconButton(id: track_favorite, icon: "heart", label: tr! { "zh-Hans" => "喜欢这首", "en" => "Add to favorites" }, variant: fav, prominence: plain) => app.toggle_favorite(track.id)
+                Column(width: 44) {
+                    if track.favorite {
+                        IconButton(id: track_unfavorite, icon: "heart.fill", label: tr! { "zh-Hans" => "已喜欢 · 取消收藏", "en" => "Liked · remove" }, variant: fav, prominence: plain) => app.toggle_favorite(track.id)
+                    } else {
+                        IconButton(id: track_favorite, icon: "heart", label: tr! { "zh-Hans" => "喜欢这首", "en" => "Add to favorites" }, variant: fav, prominence: plain) => app.toggle_favorite(track.id)
+                    }
                 }
-                Menu(id: track_menu, label: tr! { "zh-Hans" => "更多操作", "en" => "More actions" }, icon: "ellipsis", style: icon) {
-                    MenuItem(id: track_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
-                    MenuItem(id: track_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
-                    MenuItem(id: track_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
+                Column(width: 40) {
+                    Menu(id: track_menu, label: tr! { "zh-Hans" => "更多操作", "en" => "More actions" }, icon: "ellipsis", style: icon) {
+                        MenuItem(id: track_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
+                        MenuItem(id: track_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
+                        MenuItem(id: track_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
+                    }
                 }
             }
         }
@@ -2427,7 +2433,9 @@ pub fn now_actions(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
                         MenuItem(id: now_quality_lossless, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, checked: app.online_quality == OnlineQuality::Lossless) => app.set_online_quality(OnlineQuality::Lossless)
                         MenuItem(id: now_quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, checked: app.online_quality == OnlineQuality::Hires) => app.set_online_quality(OnlineQuality::Hires)
                     }
-                    Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && app.current_online && !app.download_busy) => app.download_current()
+                    if app.current_online {
+                        Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                    }
                     Spacer
                     IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain, height: 40, font_size: 18) => draft.now_info_open.toggle()
                     if app.current_favorite {
@@ -2461,7 +2469,9 @@ pub fn now_actions_stacked(app: lilt::Client, #[session] draft: LiltDraft) -> im
                 Spacer
             }
             Row(gap: 6, align: center) {
-                Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && app.current_online && !app.download_busy) => app.download_current()
+                if app.current_online {
+                    Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                }
                 Spacer
                 IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain) => draft.now_info_open.toggle()
                 if app.current_favorite {
@@ -2650,7 +2660,9 @@ pub fn now_actions_compact(app: lilt::Client, #[session] draft: LiltDraft) -> im
                     MenuItem(id: now_quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, checked: app.online_quality == OnlineQuality::Hires) => app.set_online_quality(OnlineQuality::Hires)
                 }
                 Spacer
-                Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && app.current_online && !app.download_busy) => app.download_current()
+                if app.current_online {
+                    Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                }
                 IconButton(id: now_open_album, icon: "square.grid.2x2", label: tr! { "zh-Hans" => "查看专辑", "en" => "Open album" }, prominence: plain) => app.open_album(app.current_album)
             }
             if app.download_note != "" {
@@ -4113,6 +4125,51 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 }
                             }
                         }
+                        if app.storage_android {
+                            Divider
+                            Column(gap: 8) {
+                                Text(content: tr! { "zh-Hans" => "下载与缓存导出文件夹", "en" => "Downloads and cache export folder" }, style: body, bold: true)
+                                Text(content: tr! { "zh-Hans" => "下载歌曲和导出错误日志会写入这个 SAF 文件夹，普通文件管理器可直接查看；在线播放缓存仍保存在应用私有目录并受下方上限约束。", "en" => "Downloaded songs and exported diagnostic logs go to this SAF folder, visible in the file manager. Online playback cache stays in the app data directory under the quota below." }, style: caption, emphasis: secondary)
+                                Row(gap: 8, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "当前下载文件夹", "en" => "Current download folder" }, style: caption, emphasis: secondary)
+                                    Spacer
+                                    if app.download_folder_label == "" {
+                                        Text(content: tr! { "zh-Hans" => "尚未选择（使用媒体库 SAF 文件夹）", "en" => "Not selected (uses library SAF folder)" }, style: caption, emphasis: secondary, lines: 1)
+                                    } else {
+                                        Text(content: app.download_folder_label, style: caption, emphasis: secondary, lines: 1)
+                                    }
+                                }
+                                Button(id: pick_download_folder, label: tr! { "zh-Hans" => "选择下载/缓存导出文件夹", "en" => "Choose download/export folder" }, icon: "folder", prominence: prominent, width: fill, pick: draft.picked_download_folder, files: "folder") => app.set_download_folder(draft.picked_download_folder)
+                                if app.download_folder_label != "" {
+                                    Button(id: clear_download_folder, label: tr! { "zh-Hans" => "清除已选下载文件夹", "en" => "Clear download folder" }, icon: "xmark", width: fill) => app.clear_download_folder()
+                                }
+                            }
+                        }
+                        Divider
+                        Column(gap: 8) {
+                            Text(content: tr! { "zh-Hans" => "缓存与下载存储上限", "en" => "Cache and download storage limit" }, style: body, bold: true)
+                            Text(content: tr! { "zh-Hans" => "限制在线播放缓存与临时下载暂存占用的空间；超出时按最近最少使用自动清理，正在播放的缓存会保留。", "en" => "Limits storage used by online playback cache and temporary download staging. Least-recently-used entries are evicted automatically while active playback stays cached." }, style: caption, emphasis: secondary)
+                            Row(gap: 8, align: center) {
+                                Text(content: tr! { "zh-Hans" => "缓存上限", "en" => "Cache quota" }, style: caption, emphasis: secondary)
+                                Spacer
+                                Picker(id: settings_cache_limit, label: tr! { "zh-Hans" => "缓存上限", "en" => "Cache quota" }, selected: app.cache_limit, style: chips, shape: capsule, label_hidden: true) => app.set_cache_limit(app.cache_limit)
+                            }
+                            Text(content: app.cache_usage, style: caption, emphasis: secondary)
+                            Row(gap: 8, align: center) {
+                                Button(id: settings_clear_cache, label: tr! { "zh-Hans" => "清理在线缓存", "en" => "Clear online cache" }, icon: "trash") => app.clear_stream_cache()
+                                Spacer
+                            }
+                        }
+                        Divider
+                        Column(gap: 8) {
+                            Text(content: tr! { "zh-Hans" => "代理与 Fake-IP", "en" => "Proxy and fake-IP" }, style: body, bold: true)
+                            Text(content: tr! { "zh-Hans" => "Clash / Mihomo / sing-box 等代理在 Fake-IP 模式下会把域名解析到 198.18.0.0/15。默认出于安全拒绝该地址段；仅在确认使用 Fake-IP 代理时打开。透明代理（TUN/TProxy）与系统代理均适用。", "en" => "Fake-IP proxies such as Clash, Mihomo and sing-box resolve domains to 198.18.0.0/15. This range is denied by default; enable it only when you use a fake-IP proxy (system proxy, TUN or TProxy)." }, style: caption, emphasis: secondary)
+                            Row(gap: 12, align: center) {
+                                Text(content: tr! { "zh-Hans" => "允许 Fake-IP (198.18.0.0/15)", "en" => "Allow fake-IP (198.18.0.0/15)" }, style: caption, emphasis: secondary)
+                                Spacer
+                                Switch(id: settings_allow_fake_ip, label: tr! { "zh-Hans" => "允许 Fake-IP", "en" => "Allow fake-IP" }, label_hidden: true, checked: app.allow_fake_ip) => app.set_allow_fake_ip(app.allow_fake_ip)
+                            }
+                        }
                         Text(content: app.feedback, style: caption, emphasis: secondary)
                         Row(gap: 8, align: center) {
                             Button(id: settings_go_library, label: tr! { "zh-Hans" => "查看曲库", "en" => "Open library" }, icon: "music.note.list") => app.go(Page::Library)
@@ -4147,6 +4204,9 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                         }
                         Divider
                         Text(content: tr! { "zh-Hans" => "导出错误日志会生成一份诊断文本（版本、平台、曲库与插件状态、播放与存储摘要），并自动移除 Cookie、令牌、账号信息、URL 与个人路径。", "en" => "Exporting an error log writes a diagnostic summary (version, platform, library and plugin state, playback and storage) with cookies, tokens, account details, URLs and personal paths redacted." }, style: caption, emphasis: secondary)
+                        if app.storage_android {
+                            Text(content: tr! { "zh-Hans" => "Android 上日志会导出到 设置 → 存储 选择的 SAF 下载/缓存导出文件夹（未选择时使用媒体库 SAF 文件夹），可在文件管理器中直接打开。", "en" => "On Android the log is exported into the SAF download/cache-export folder chosen in Settings → Storage (or the library SAF folder when unset), so it is visible in the file manager." }, style: caption, emphasis: secondary)
+                        }
                         Adaptive(id: about_export_log_row) {
                             Layout(size: expanded) {
                                 Row(gap: 10, align: center) {

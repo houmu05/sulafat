@@ -8,9 +8,13 @@
 //! JNI; automatic redirects are disabled. Other platforms report the
 //! transport as unavailable.
 
-use crate::manifest::{AccessKind, Permissions, is_public_ip};
+use crate::manifest::{
+    AccessKind, CROSS_ORIGIN_STRIP_HEADERS, Permissions, is_public_ip, primary_credential_domain,
+    registrable_domain,
+};
 use std::collections::BTreeMap;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::{OnceLock, RwLock};
 
 pub(crate) const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
@@ -158,11 +162,117 @@ pub(crate) fn authorize_target(
     Ok(())
 }
 
-/// Proxy clients with fake-IP DNS (Clash/Mihomo, sing-box, Surge) hand out
-/// addresses from 198.18.0.0/15 for every allow-listed host; the tunnel routes
-/// them remotely. Rejecting that range broke every HTTPS request for users
-/// behind such a proxy, so it is treated like a public target here (loopback,
-/// private, link-local, CGNAT and the other reserved ranges stay blocked).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FakeIpMode {
+    /// Default: only globally routable public unicast addresses are allowed.
+    Deny,
+    /// Allow explicitly configured CIDRs (in addition to public addresses).
+    Configured,
+    /// Allow every address that is not hard-blocked private/local space.
+    AllowAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FakeIpPolicy {
+    mode: FakeIpMode,
+    ranges: Vec<(u32, u8)>,
+}
+
+impl Default for FakeIpPolicy {
+    fn default() -> Self {
+        Self {
+            mode: FakeIpMode::Deny,
+            ranges: Vec::new(),
+        }
+    }
+}
+
+fn parse_ipv4_cidr(text: &str) -> Option<(u32, u8)> {
+    let (address, prefix) = text.trim().split_once('/')?;
+    let ip: std::net::Ipv4Addr = address.trim().parse().ok()?;
+    let prefix: u8 = prefix.trim().parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    Some((u32::from(ip), prefix))
+}
+
+fn parse_fake_ip_policy_from_env() -> FakeIpPolicy {
+    let mode = std::env::var("LILT_FAKE_IP_POLICY")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "allow_all" | "allow-all" => FakeIpPolicy {
+            mode: FakeIpMode::AllowAll,
+            ranges: Vec::new(),
+        },
+        "configured" | "cidr" => {
+            let ranges: Vec<(u32, u8)> = std::env::var("LILT_FAKE_IP_RANGES")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(parse_ipv4_cidr)
+                .collect();
+            FakeIpPolicy {
+                mode: FakeIpMode::Configured,
+                ranges: if ranges.is_empty() {
+                    vec![(0xC612_0000, 15)]
+                } else {
+                    ranges
+                },
+            }
+        }
+        _ => FakeIpPolicy::default(),
+    }
+}
+
+static FAKE_IP_POLICY: OnceLock<RwLock<FakeIpPolicy>> = OnceLock::new();
+
+fn fake_ip_policy_cell() -> &'static RwLock<FakeIpPolicy> {
+    FAKE_IP_POLICY.get_or_init(|| RwLock::new(parse_fake_ip_policy_from_env()))
+}
+
+fn current_fake_ip_policy() -> FakeIpPolicy {
+    fake_ip_policy_cell()
+        .read()
+        .map(|policy| policy.clone())
+        .unwrap_or_else(|error| error.into_inner().clone())
+}
+
+/// Explicit application opt-in for the common 198.18.0.0/15 fake-IP pool.
+/// Used when the user enables the fake-IP option in Settings → Storage.
+/// An explicit `LILT_FAKE_IP_POLICY` environment value always wins.
+pub fn set_fake_ip_allow_198_18(allowed: bool) {
+    if std::env::var("LILT_FAKE_IP_POLICY")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return;
+    }
+    let policy = FakeIpPolicy {
+        mode: if allowed {
+            FakeIpMode::Configured
+        } else {
+            FakeIpMode::Deny
+        },
+        ranges: if allowed {
+            vec![(0xC612_0000, 15)]
+        } else {
+            Vec::new()
+        },
+    };
+    if let Ok(mut guard) = fake_ip_policy_cell().write() {
+        *guard = policy;
+    }
+}
+
+/// Proxy clients with fake-IP DNS (Clash/Mihomo, sing-box, Surge; system
+/// proxy or transparent/TUN/TProxy gateway) hand out addresses such as
+/// 198.18.0.0/15 for allow-listed hosts. These are rejected by default and
+/// only accepted through an explicit policy (the Storage fake-IP switch or
+/// `LILT_FAKE_IP_POLICY=configured|allow_all` with optional
+/// `LILT_FAKE_IP_RANGES=198.18.0.0/15,...`).
+#[cfg(test)]
 fn is_fake_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -173,24 +283,152 @@ fn is_fake_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-pub(crate) fn target_resolves_to_public_addresses(target: &HttpsTarget) -> Result<(), String> {
-    let addresses = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|error| format!("DNS resolution for {} failed: {error}", target.host))?;
-    let mut resolved = false;
+fn is_hard_blocked(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+            {
+                return true;
+            }
+            let n = u32::from(v4);
+            const HARD_BLOCKED: &[(u32, u32)] = &[
+                (0x0000_0000, 8),
+                (0x6440_0000, 10),
+                (0xC000_0000, 24),
+                (0xF000_0000, 4),
+            ];
+            HARD_BLOCKED.iter().any(|&(base, prefix)| {
+                let mask = u32::MAX << (32 - prefix);
+                n & mask == base & mask
+            })
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_hard_blocked(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                return true;
+            }
+            if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            seg[0] == 0x2001 && seg[1] == 0x0db8
+        }
+    }
+}
+
+fn ip_allowed_by_policy(ip: std::net::IpAddr, policy: &FakeIpPolicy) -> bool {
+    if is_public_ip(ip) {
+        return true;
+    }
+    if is_hard_blocked(ip) {
+        return false;
+    }
+    match policy.mode {
+        FakeIpMode::Deny => false,
+        FakeIpMode::AllowAll => true,
+        FakeIpMode::Configured => match ip {
+            std::net::IpAddr::V4(v4) => {
+                let n = u32::from(v4);
+                policy.ranges.iter().any(|&(network, prefix)| {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix as u32)
+                    };
+                    n & mask == network & mask
+                })
+            }
+            std::net::IpAddr::V6(_) => false,
+        },
+    }
+}
+
+fn validate_resolved_addresses(
+    addresses: &[SocketAddr],
+    policy: &FakeIpPolicy,
+) -> Result<(), String> {
+    if addresses.is_empty() {
+        return Err("DNS resolution returned no addresses".into());
+    }
     for address in addresses {
-        resolved = true;
-        let ip = address.ip();
-        if !is_public_ip(ip) && !is_fake_ip(ip) {
+        if !ip_allowed_by_policy(address.ip(), policy) {
             return Err(
                 "Network permission denied: target resolves to a non-public address".into(),
             );
         }
     }
-    if !resolved {
-        return Err("DNS resolution returned no addresses".into());
-    }
     Ok(())
+}
+
+/// Resolve the target once and validate every returned address. The resolved
+/// addresses are returned so a direct transport can connect to an
+/// already-checked address instead of resolving a second time (DNS rebinding
+/// / TOCTOU).
+pub(crate) fn resolve_target_addresses(target: &HttpsTarget) -> Result<Vec<SocketAddr>, String> {
+    let addresses: Vec<SocketAddr> = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|error| format!("DNS resolution for {} failed: {error}", target.host))?
+        .collect();
+    validate_resolved_addresses(&addresses, &current_fake_ip_policy())?;
+    Ok(addresses)
+}
+
+#[cfg(windows)]
+fn wide_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: Win32 returns NUL-terminated UTF-16 buffers for these APIs.
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+/// Static system proxy or PAC URL configured for the current user. WPAD
+/// auto-detect alone is ignored here: without an explicit proxy the direct
+/// pinned transport is used, which never loses IP validation.
+#[cfg(windows)]
+fn windows_system_proxy_configured() -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
+    };
+    // SAFETY: plain C struct of integers and nullable pointers.
+    let mut config: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
+    // SAFETY: config is writable and live for the duration of the call.
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
+        return false;
+    }
+    let proxy = wide_string(config.lpszProxy);
+    let auto_config = wide_string(config.lpszAutoConfigUrl);
+    // SAFETY: these pointers were allocated by WinHTTP and are freed once.
+    unsafe {
+        if !config.lpszProxy.is_null() {
+            GlobalFree(config.lpszProxy as _);
+        }
+        if !config.lpszProxyBypass.is_null() {
+            GlobalFree(config.lpszProxyBypass as _);
+        }
+        if !config.lpszAutoConfigUrl.is_null() {
+            GlobalFree(config.lpszAutoConfigUrl as _);
+        }
+    }
+    !proxy.trim().is_empty() || !auto_config.trim().is_empty()
 }
 
 fn header_name_dropped(name: &str) -> bool {
@@ -250,7 +488,7 @@ fn prepare_headers(headers: &BTreeMap<String, String>) -> Result<String, String>
     Ok(lines.join("\r\n"))
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn parse_response_headers(raw: &str) -> Result<BTreeMap<String, String>, String> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut bytes = 0usize;
@@ -296,11 +534,8 @@ pub(crate) fn request(
 
 /// One-shot HTTPS GET for the application itself (currently the About-page
 /// update check and the Lua plugin store). It runs through the same policy
-/// layer as `host.http` (HTTPS-only, allow-list, header filtering, body cap,
-/// no redirects), but the allow-list and target URLs are compiled into the
-/// application instead of coming from a plugin manifest. The DNS public-IP
-/// preflight is skipped here: the fixed GitHub hosts are not attacker
-/// controlled and users behind fake-IP proxies would otherwise always fail.
+/// layer as `host.http` (HTTPS-only, allow-list, header filtering, public-IP
+/// DNS preflight with fake-IP proxy handling, body cap, no redirects).
 pub fn app_https_get(
     url: &str,
     network_allow: &[String],
@@ -317,7 +552,7 @@ pub fn app_https_get(
         headers,
         body: Vec::new(),
     };
-    let response = request_with_policy(&permissions, request, max_response_body, false)?;
+    let response = request_with_policy(&permissions, request, max_response_body, true)?;
     Ok((response.status, response.body))
 }
 
@@ -364,6 +599,35 @@ fn request_with_policy(
     })
 }
 
+/// Strip credential headers when the request leaves the plugin's primary
+/// credential domain (the first explicit network allow-list host). This keeps
+/// cookies/tokens from leaking to unrelated allow-listed hosts (for example a
+/// CDN or image host) and enables the cross-origin strip list on redirects.
+fn strip_cross_origin_credentials(
+    headers: &mut BTreeMap<String, String>,
+    target: &HttpsTarget,
+    permissions: &Permissions,
+) {
+    if headers.is_empty() {
+        return;
+    }
+    let allowed = match (
+        primary_credential_domain(permissions),
+        registrable_domain(&target.host),
+    ) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => false,
+    };
+    if allowed {
+        return;
+    }
+    headers.retain(|name, _| {
+        !CROSS_ORIGIN_STRIP_HEADERS
+            .iter()
+            .any(|stripped| name.eq_ignore_ascii_case(stripped))
+    });
+}
+
 fn request_sink_with_policy(
     permissions: &Permissions,
     request: HttpRequest,
@@ -383,16 +647,21 @@ fn request_sink_with_policy(
     if request.body.len() > MAX_REQUEST_BODY {
         return Err("request body exceeds 2 MiB".into());
     }
-    let header_text = prepare_headers(&request.headers)?;
-    if check_public_dns {
-        target_resolves_to_public_addresses(&target)?;
-    }
+    let mut headers = request.headers;
+    strip_cross_origin_credentials(&mut headers, &target, permissions);
+    let header_text = prepare_headers(&headers)?;
+    let resolved = if check_public_dns {
+        Some(resolve_target_addresses(&target)?)
+    } else {
+        None
+    };
     send(
         &target,
         &method,
         &header_text,
         &request.body,
         max_response_body,
+        resolved.as_deref(),
         sink,
     )
 }
@@ -404,8 +673,46 @@ fn send(
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
+    resolved: Option<&[SocketAddr]>,
     sink: &mut dyn ResponseSink,
 ) -> Result<(u16, BTreeMap<String, String>), String> {
+    if windows_system_proxy_configured() {
+        send_winhttp(
+            target,
+            method,
+            header_text,
+            body,
+            max_response_body,
+            resolved,
+            sink,
+        )
+    } else {
+        send_rustls(
+            target,
+            method,
+            header_text,
+            body,
+            max_response_body,
+            resolved,
+            sink,
+        )
+    }
+}
+
+#[cfg(windows)]
+fn send_winhttp(
+    target: &HttpsTarget,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+    resolved: Option<&[SocketAddr]>,
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
+    // Proxy transport: WinHTTP connects to the user's configured system
+    // proxy, so the local DNS answer is validated but not used as a socket
+    // destination. The proxy side resolves the allow-listed hostname.
+    let _ = resolved;
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
@@ -633,14 +940,129 @@ fn send(
 }
 
 #[cfg(target_os = "android")]
+fn android_system_proxy_configured(host: &str) -> bool {
+    let Ok(android) = std::panic::catch_unwind(ndk_context::android_context) else {
+        return false;
+    };
+    // SAFETY: ndk-context holds the JavaVM pointer installed by the runtime.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(android.vm().cast()) }) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let result = (|| -> Option<bool> {
+        use jni::objects::JValue;
+        let selector_class = env.find_class("java/net/ProxySelector").ok()?;
+        let selector = env
+            .call_static_method(
+                &selector_class,
+                "getDefault",
+                "()Ljava/net/ProxySelector;",
+                &[],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if selector.is_null() {
+            return Some(false);
+        }
+        let uri_text = env.new_string(format!("https://{host}/")).ok()?;
+        let uri_class = env.find_class("java/net/URI").ok()?;
+        let uri = env
+            .call_static_method(
+                &uri_class,
+                "create",
+                "(Ljava/lang/String;)Ljava/net/URI;",
+                &[JValue::Object(&uri_text)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let list = env
+            .call_method(
+                &selector,
+                "select",
+                "(Ljava/net/URI;)Ljava/util/List;",
+                &[JValue::Object(&uri)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if list.is_null() {
+            return Some(false);
+        }
+        let size = env.call_method(&list, "size", "()I", &[]).ok()?.i().ok()?;
+        if size <= 0 {
+            return Some(false);
+        }
+        let proxy = env
+            .call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(0)])
+            .ok()?
+            .l()
+            .ok()?;
+        if proxy.is_null() {
+            return Some(false);
+        }
+        let address = env
+            .call_method(&proxy, "address", "()Ljava/net/SocketAddress;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        Some(!address.is_null())
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
 fn send(
     target: &HttpsTarget,
     method: &str,
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
+    resolved: Option<&[SocketAddr]>,
     sink: &mut dyn ResponseSink,
 ) -> Result<(u16, BTreeMap<String, String>), String> {
+    if android_system_proxy_configured(&target.host) {
+        send_android_proxy(
+            target,
+            method,
+            header_text,
+            body,
+            max_response_body,
+            resolved,
+            sink,
+        )
+    } else {
+        send_rustls(
+            target,
+            method,
+            header_text,
+            body,
+            max_response_body,
+            resolved,
+            sink,
+        )
+    }
+}
+
+#[cfg(target_os = "android")]
+fn send_android_proxy(
+    target: &HttpsTarget,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+    resolved: Option<&[SocketAddr]>,
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
+    // Proxy transport: HttpURLConnection uses the Android system proxy, so
+    // the proxy resolves the allow-listed hostname instead of this process.
+    let _ = resolved;
     let android = std::panic::catch_unwind(ndk_context::android_context)
         .map_err(|_| "Android HTTPS transport is unavailable: missing JVM context".to_string())?;
     // SAFETY: ndk-context holds the JavaVM pointer installed once by the
@@ -952,7 +1374,128 @@ fn android_exchange(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+fn platform_root_ders() -> Vec<Vec<u8>> {
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ] {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let mut certs = Vec::new();
+        for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
+            let Some(end) = block.find("-----END CERTIFICATE-----") else {
+                continue;
+            };
+            let encoded: Vec<u8> = block[..end]
+                .bytes()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect();
+            if let Ok(der) = crate::crypto::base64_decode(&encoded) {
+                certs.push(der);
+            }
+        }
+        if !certs.is_empty() {
+            return certs;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn platform_root_ders() -> Vec<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_CONTEXT, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
+        CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        CertCloseStore, CertEnumCertificatesInStore, CertOpenStore,
+    };
+    let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+    let mut store = std::ptr::null_mut();
+    for location in [
+        CERT_SYSTEM_STORE_CURRENT_USER,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE,
+    ] {
+        let flags = CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG | location;
+        // SAFETY: provider is a valid system-store provider and the name is a
+        // NUL-terminated UTF-16 string valid for the duration of the call.
+        let opened = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                flags,
+                store_name.as_ptr().cast(),
+            )
+        };
+        if !opened.is_null() {
+            store = opened;
+            break;
+        }
+    }
+    if store.is_null() {
+        return Vec::new();
+    }
+    let mut certs = Vec::new();
+    let mut context: *const CERT_CONTEXT = std::ptr::null();
+    loop {
+        // SAFETY: CertEnumCertificatesInStore frees the previous context and
+        // returns the next one or null at the end of the store.
+        let next = unsafe { CertEnumCertificatesInStore(store, context) };
+        if next.is_null() {
+            break;
+        }
+        context = next;
+        // SAFETY: next is a live CERT_CONTEXT owned by the enumeration.
+        let entry = unsafe { &*next };
+        if !entry.pbCertEncoded.is_null() && entry.cbCertEncoded > 0 {
+            // SAFETY: the encoded certificate buffer is valid for its length.
+            let der = unsafe {
+                std::slice::from_raw_parts(entry.pbCertEncoded, entry.cbCertEncoded as usize)
+            };
+            certs.push(der.to_vec());
+        }
+    }
+    // SAFETY: store was opened above and is closed exactly once.
+    unsafe {
+        CertCloseStore(store, 0);
+    }
+    certs
+}
+
+#[cfg(target_os = "android")]
+fn platform_root_ders() -> Vec<Vec<u8>> {
+    let mut certs = Vec::new();
+    for dir in [
+        "/apex/com.android.conscrypt/cacerts",
+        "/apex/com.android.runtime/etc/security/cacerts",
+        "/system/etc/security/cacerts",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+            {
+                certs.push(bytes);
+            }
+        }
+        if !certs.is_empty() {
+            break;
+        }
+    }
+    certs
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     use std::sync::{Arc, OnceLock};
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
@@ -960,36 +1503,12 @@ fn linux_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let mut roots = rustls::RootCertStore::empty();
             let mut loaded = 0usize;
-            for path in [
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/etc/ssl/ca-bundle.pem",
-                "/etc/ssl/cert.pem",
-                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-            ] {
-                let Ok(text) = std::fs::read_to_string(path) else {
-                    continue;
-                };
-                for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
-                    let Some(end) = block.find("-----END CERTIFICATE-----") else {
-                        continue;
-                    };
-                    let encoded: Vec<u8> = block[..end]
-                        .bytes()
-                        .filter(|byte| !byte.is_ascii_whitespace())
-                        .collect();
-                    let Ok(der) = crate::crypto::base64_decode(&encoded) else {
-                        continue;
-                    };
-                    if roots
-                        .add(rustls::pki_types::CertificateDer::from(der))
-                        .is_ok()
-                    {
-                        loaded += 1;
-                    }
-                }
-                if loaded > 0 {
-                    break;
+            for der in platform_root_ders() {
+                if roots
+                    .add(rustls::pki_types::CertificateDer::from(der))
+                    .is_ok()
+                {
+                    loaded += 1;
                 }
             }
             if loaded == 0 {
@@ -1004,7 +1523,7 @@ fn linux_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
         .clone()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn read_http_line<R: std::io::BufRead>(reader: &mut R, max_len: usize) -> Result<String, String> {
     let mut line = Vec::new();
     loop {
@@ -1038,7 +1557,7 @@ fn read_http_line<R: std::io::BufRead>(reader: &mut R, max_len: usize) -> Result
         .to_string())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn read_chunked_body<R: std::io::BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -1086,7 +1605,7 @@ fn read_chunked_body<R: std::io::BufRead>(
     Ok(total)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 fn read_plain_body<R: std::io::Read>(
     reader: &mut R,
     expected_len: Option<u64>,
@@ -1133,24 +1652,25 @@ fn read_plain_body<R: std::io::Read>(
     Ok(total)
 }
 
-#[cfg(target_os = "linux")]
-fn send(
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+fn send_rustls(
     target: &HttpsTarget,
     method: &str,
     header_text: &str,
     body: &[u8],
     max_response_body: usize,
+    resolved: Option<&[SocketAddr]>,
     sink: &mut dyn ResponseSink,
 ) -> Result<(u16, BTreeMap<String, String>), String> {
     use std::io::{BufReader, Write};
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::net::TcpStream;
     use std::time::Duration;
 
     let address = format!("{}:{}", target.host, target.port);
-    let addresses: Vec<_> = address
-        .to_socket_addrs()
-        .map_err(|error| format!("DNS resolution for {} failed: {error}", target.host))?
-        .collect();
+    let addresses: Vec<SocketAddr> = match resolved {
+        Some(addresses) => addresses.to_vec(),
+        None => resolve_target_addresses(target)?,
+    };
     if addresses.is_empty() {
         return Err("DNS resolution returned no addresses".into());
     }
@@ -1180,7 +1700,7 @@ fn send(
 
     let server_name = rustls::pki_types::ServerName::try_from(target.host.clone())
         .map_err(|error| format!("invalid TLS server name `{}`: {error}", target.host))?;
-    let connection = rustls::ClientConnection::new(linux_tls_config()?, server_name)
+    let connection = rustls::ClientConnection::new(tls_config()?, server_name)
         .map_err(|error| format!("HTTPS TLS setup failed: {error}"))?;
     let mut tls = rustls::StreamOwned::new(connection, tcp);
 
@@ -1260,6 +1780,27 @@ fn send(
     Ok((status, headers))
 }
 
+#[cfg(target_os = "linux")]
+fn send(
+    target: &HttpsTarget,
+    method: &str,
+    header_text: &str,
+    body: &[u8],
+    max_response_body: usize,
+    resolved: Option<&[SocketAddr]>,
+    sink: &mut dyn ResponseSink,
+) -> Result<(u16, BTreeMap<String, String>), String> {
+    send_rustls(
+        target,
+        method,
+        header_text,
+        body,
+        max_response_body,
+        resolved,
+        sink,
+    )
+}
+
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 fn send(
     _target: &HttpsTarget,
@@ -1267,6 +1808,7 @@ fn send(
     _header_text: &str,
     _body: &[u8],
     _max_response_body: usize,
+    _resolved: Option<&[SocketAddr]>,
     _sink: &mut dyn ResponseSink,
 ) -> Result<(u16, BTreeMap<String, String>), String> {
     Err("host.http is unavailable on this platform: no HTTPS transport".into())
@@ -1348,6 +1890,121 @@ mod tests {
         assert!(!is_fake_ip(
             "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn explicit_fake_ip_policy_controls_resolved_address_validation() {
+        let deny = FakeIpPolicy::default();
+        assert!(!ip_allowed_by_policy("198.18.0.1".parse().unwrap(), &deny));
+        assert!(ip_allowed_by_policy("8.8.8.8".parse().unwrap(), &deny));
+        assert!(!ip_allowed_by_policy("127.0.0.1".parse().unwrap(), &deny));
+
+        let configured = FakeIpPolicy {
+            mode: FakeIpMode::Configured,
+            ranges: vec![parse_ipv4_cidr("198.18.0.0/16").unwrap()],
+        };
+        assert!(ip_allowed_by_policy(
+            "198.18.0.1".parse().unwrap(),
+            &configured
+        ));
+        assert!(ip_allowed_by_policy(
+            "198.18.255.254".parse().unwrap(),
+            &configured
+        ));
+        assert!(!ip_allowed_by_policy(
+            "198.19.0.1".parse().unwrap(),
+            &configured
+        ));
+        assert!(ip_allowed_by_policy(
+            "198.20.0.1".parse().unwrap(),
+            &configured
+        ));
+        assert!(!ip_allowed_by_policy(
+            "10.0.0.1".parse().unwrap(),
+            &configured
+        ));
+        assert!(!ip_allowed_by_policy(
+            "127.0.0.1".parse().unwrap(),
+            &configured
+        ));
+        assert!(ip_allowed_by_policy(
+            "1.1.1.1".parse().unwrap(),
+            &configured
+        ));
+
+        let allow_all = FakeIpPolicy {
+            mode: FakeIpMode::AllowAll,
+            ranges: Vec::new(),
+        };
+        assert!(ip_allowed_by_policy(
+            "198.18.0.1".parse().unwrap(),
+            &allow_all
+        ));
+        assert!(!ip_allowed_by_policy(
+            "10.0.0.1".parse().unwrap(),
+            &allow_all
+        ));
+        assert!(!ip_allowed_by_policy(
+            "169.254.169.254".parse().unwrap(),
+            &allow_all
+        ));
+        assert!(!ip_allowed_by_policy(
+            "100.64.0.1".parse().unwrap(),
+            &allow_all
+        ));
+        assert!(!ip_allowed_by_policy(
+            "fd12:3456::1".parse().unwrap(),
+            &allow_all
+        ));
+
+        let mixed: Vec<SocketAddr> = vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "198.18.0.1:443".parse().unwrap(),
+        ];
+        assert!(validate_resolved_addresses(&mixed, &deny).is_err());
+        assert!(validate_resolved_addresses(&mixed, &configured).is_ok());
+        let public_and_private: Vec<SocketAddr> = vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+        ];
+        assert!(validate_resolved_addresses(&public_and_private, &configured).is_err());
+        assert!(validate_resolved_addresses(&public_and_private, &allow_all).is_err());
+        assert!(parse_ipv4_cidr("198.18.0.0/33").is_none());
+        assert!(parse_ipv4_cidr("not-a-cidr").is_none());
+    }
+
+    #[test]
+    fn credential_headers_only_reach_the_primary_domain() {
+        let permissions = Permissions {
+            network: vec![
+                "music.163.com".into(),
+                "*.music.126.net".into(),
+                "interface3.music.163.com".into(),
+            ],
+            ..Permissions::default()
+        };
+        let allowed = parse_https_target("https://interface3.music.163.com/x").unwrap();
+        let mut headers = BTreeMap::new();
+        headers.insert("Cookie".into(), "MUSIC_U=secret".into());
+        headers.insert("Authorization".into(), "Bearer x".into());
+        strip_cross_origin_credentials(&mut headers, &allowed, &permissions);
+        assert!(headers.contains_key("Cookie"));
+        assert!(headers.contains_key("Authorization"));
+
+        let other = parse_https_target("https://p1.music.126.net/a.jpg").unwrap();
+        let mut headers = BTreeMap::new();
+        headers.insert("Cookie".into(), "MUSIC_U=secret".into());
+        headers.insert("Authorization".into(), "Bearer x".into());
+        headers.insert("X-Api-Key".into(), "key".into());
+        headers.insert("User-Agent".into(), "Sulafat".into());
+        strip_cross_origin_credentials(&mut headers, &other, &permissions);
+        assert!(!headers.contains_key("Cookie"));
+        assert!(!headers.contains_key("Authorization"));
+        assert!(!headers.contains_key("X-Api-Key"));
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some("Sulafat")
+        );
     }
 
     #[test]
@@ -1468,5 +2125,13 @@ mod tests {
         .expect("HTTPS request should succeed");
         println!("status={} bytes={}", response.status, response.body.len());
         assert!(response.status == 200 || response.status == 302 || response.status == 301);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn platform_tls_config_loads_system_roots() {
+        if let Err(error) = tls_config() {
+            panic!("tls_config failed: {error}");
+        }
     }
 }

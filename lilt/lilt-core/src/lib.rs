@@ -12,8 +12,8 @@ use bern::media::MediaSource;
 use bern::now_playing::{Command as NowPlayingCommand, NowPlaying};
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
-    self, Appearance, ConsoleTab, LibraryTab, OnlineQuality, Page, SearchTab, SettingsSection,
-    Snapshot, SortKey,
+    self, Appearance, CacheLimit, ConsoleTab, LibraryTab, OnlineQuality, Page, SearchTab,
+    SettingsSection, Snapshot, SortKey,
 };
 use std::io::Read;
 use std::sync::Arc;
@@ -314,6 +314,11 @@ delegate_commands! {
     fn set_exit_minimize(enabled: bool);
     fn cancel_exit_prompt();
     fn set_online_quality(quality: OnlineQuality);
+    fn set_cache_limit(limit: CacheLimit);
+    fn clear_stream_cache();
+    fn set_download_folder(folder: MediaSource);
+    fn clear_download_folder();
+    fn set_allow_fake_ip(enabled: bool);
     fn scan(folder: String);
     fn scan_document(folder: MediaSource);
     fn rescan();

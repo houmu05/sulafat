@@ -142,25 +142,25 @@ impl HostState {
 }
 
 fn persist_storage(dir: &Path, storage: &BTreeMap<String, Json>) -> Result<(), String> {
+    use std::io::Write as _;
     let bytes = serde_json::to_vec(storage)
         .map_err(|error| format!("cannot serialize storage: {error}"))?;
     fs::create_dir_all(dir).map_err(|error| format!("cannot create storage directory: {error}"))?;
     let final_path = dir.join(STORAGE_FILE_NAME);
     let temp_path = dir.join("storage.json.tmp");
-    fs::write(&temp_path, &bytes)
-        .map_err(|error| format!("cannot write storage temp file: {error}"))?;
+    {
+        let mut file = fs::File::create(&temp_path)
+            .map_err(|error| format!("cannot write storage temp file: {error}"))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("cannot write storage temp file: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync storage temp file: {error}"))?;
+    }
     if let Err(error) = fs::rename(&temp_path, &final_path) {
-        // Windows may refuse to replace an existing destination with a plain
-        // rename. Removing the destination makes the best effort to complete
-        // the write; on Unix the rename above is atomic.
-        if final_path.exists() {
-            fs::remove_file(&final_path)
-                .map_err(|error| format!("cannot replace storage: {error}"))?;
-            fs::rename(&temp_path, &final_path)
-                .map_err(|error| format!("cannot rename storage: {error}"))?;
-        } else {
-            return Err(format!("cannot rename storage: {error}"));
-        }
+        let _ = fs::remove_file(&temp_path);
+        // Never delete the existing storage file: a failed replacement must
+        // leave the previous copy intact rather than risk losing everything.
+        return Err(format!("cannot replace storage: {error}"));
     }
     Ok(())
 }
