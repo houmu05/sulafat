@@ -3277,6 +3277,21 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Label(title: tr! { "zh-Hans" => "进入音频设置", "en" => "Open audio" }, icon: "chevron.right", display: icon)
                         }
                     } => app.set_settings_section(SettingsSection::Audio)
+                    Button(id: settings_network_btn, label: tr! { "zh-Hans" => "网络", "en" => "Network" }, variant: settingscard, width: fill) {
+                        Row(gap: 14, padding: 16, align: center) {
+                            Stack(variant: icon_tile, width: 44, height: 44) {
+                                Column(width: 44, height: 44, align: center, padding_y: 10) {
+                                    Label(title: tr! { "zh-Hans" => "网络", "en" => "Network" }, icon: "globe", display: icon, color: on_accent)
+                                }
+                            }
+                            Column(gap: 2) {
+                                Text(content: tr! { "zh-Hans" => "网络", "en" => "Network" }, style: headline, bold: true)
+                                Text(content: tr! { "zh-Hans" => "代理", "en" => "Proxy" }, style: caption, emphasis: secondary)
+                            }
+                            Spacer
+                            Label(title: tr! { "zh-Hans" => "进入网络设置", "en" => "Open network" }, icon: "chevron.right", display: icon)
+                        }
+                    } => app.set_settings_section(SettingsSection::Network)
                     Button(id: settings_plugins_btn, label: tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" }, variant: settingscard, width: fill) {
                         Row(gap: 14, padding: 16, align: center) {
                             Stack(variant: icon_tile, width: 44, height: 44) {
@@ -3548,6 +3563,27 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Spacer
                                 Label(title: tr! { "zh-Hans" => "本机引擎", "en" => "Local engine" }, icon: "waveform", color: accent)
                             }
+                        }
+                    }
+                }
+            }
+            if app.settings_section == SettingsSection::Network {
+                Column(gap: 12) {
+                    Stack(variant: panel) {
+                        Column(gap: 12, padding: 20) {
+                            Text(content: tr! { "zh-Hans" => "网络与代理", "en" => "Network and proxy" }, style: headline, bold: true)
+                            Text(content: tr! { "zh-Hans" => "控制插件与应用访问在线服务时的地址校验策略。", "en" => "Controls how requests to online services validate resolved addresses." }, style: caption, emphasis: secondary)
+                            Divider
+                            Column(gap: 8) {
+                                Text(content: tr! { "zh-Hans" => "代理与 Fake-IP", "en" => "Proxy and fake-IP" }, style: body, bold: true)
+                                Text(content: tr! { "zh-Hans" => "Clash / Mihomo / sing-box 等代理在 Fake-IP 模式下会把域名解析到 198.18.0.0/15。默认出于安全拒绝该地址段；仅在确认使用 Fake-IP 代理时打开。透明代理（TUN/TProxy）与系统代理均适用。", "en" => "Fake-IP proxies such as Clash, Mihomo and sing-box resolve domains to 198.18.0.0/15. This range is denied by default; enable it only when you use a fake-IP proxy (system proxy, TUN or TProxy)." }, style: caption, emphasis: secondary)
+                                Row(gap: 12, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "允许 Fake-IP (198.18.0.0/15)", "en" => "Allow fake-IP (198.18.0.0/15)" }, style: body)
+                                    Spacer
+                                    Switch(id: settings_allow_fake_ip, label: tr! { "zh-Hans" => "允许 Fake-IP", "en" => "Allow fake-IP" }, label_hidden: true, checked: app.allow_fake_ip) => app.set_allow_fake_ip(app.allow_fake_ip)
+                                }
+                            }
+                            Text(content: app.feedback, style: caption, emphasis: secondary)
                         }
                     }
                 }
@@ -4158,16 +4194,6 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Row(gap: 8, align: center) {
                                 Button(id: settings_clear_cache, label: tr! { "zh-Hans" => "清理在线缓存", "en" => "Clear online cache" }, icon: "trash") => app.clear_stream_cache()
                                 Spacer
-                            }
-                        }
-                        Divider
-                        Column(gap: 8) {
-                            Text(content: tr! { "zh-Hans" => "代理与 Fake-IP", "en" => "Proxy and fake-IP" }, style: body, bold: true)
-                            Text(content: tr! { "zh-Hans" => "Clash / Mihomo / sing-box 等代理在 Fake-IP 模式下会把域名解析到 198.18.0.0/15。默认出于安全拒绝该地址段；仅在确认使用 Fake-IP 代理时打开。透明代理（TUN/TProxy）与系统代理均适用。", "en" => "Fake-IP proxies such as Clash, Mihomo and sing-box resolve domains to 198.18.0.0/15. This range is denied by default; enable it only when you use a fake-IP proxy (system proxy, TUN or TProxy)." }, style: caption, emphasis: secondary)
-                            Row(gap: 12, align: center) {
-                                Text(content: tr! { "zh-Hans" => "允许 Fake-IP (198.18.0.0/15)", "en" => "Allow fake-IP (198.18.0.0/15)" }, style: caption, emphasis: secondary)
-                                Spacer
-                                Switch(id: settings_allow_fake_ip, label: tr! { "zh-Hans" => "允许 Fake-IP", "en" => "Allow fake-IP" }, label_hidden: true, checked: app.allow_fake_ip) => app.set_allow_fake_ip(app.allow_fake_ip)
                             }
                         }
                         Text(content: app.feedback, style: caption, emphasis: secondary)

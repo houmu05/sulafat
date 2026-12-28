@@ -92,6 +92,8 @@ pub mod lilt {
         Appearance,
         #[label(tr! { "zh-Hans" => "音频", "en" => "Audio" })]
         Audio,
+        #[label(tr! { "zh-Hans" => "网络", "en" => "Network" })]
+        Network,
         #[label(tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" })]
         Plugins,
         #[label(tr! { "zh-Hans" => "账户", "en" => "Account" })]

@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-28 设置新增「网络」分区
+
+- [x] **[FEAT-035] 设置新增网络分区并迁移 Fake-IP 开关**：`SettingsSection::Network`、总览「网络」卡片（副标题仅「代理」）、二级网络页承载「代理与 Fake-IP」说明与开关，存储页移除该分组；验证：预览经用户确认、Windows release 构建 + 隔离实例点击实拍、fmt/clippy、离线测试 **158 passed / 4 ignored**、Android check、`bern check` 双端、`cargo deny --offline check` 通过；未在 Android 真机复测。
+
 ## 2026-12-28 在线播放流式下载断点续传
 
 - [~] **[FIX-050] 在线播放中途断流 Range 续传重试**：`stream_online_media` 对可重试传输错误保留前缀并以 `Range` 续传（校验 206/Content-Range），最多 3 次；`stream_online_to_file` 传输错误最多重跑 3 次；本地错误/HTTP 状态/取消不重试；验证：真实 CDN 实测 Range 206、10 首下载成功，fmt/clippy、离线测试 **158 passed / 4 ignored**、Android check、cargo deny 通过；未复现 10054 本身与原生播放中断流注入验证。

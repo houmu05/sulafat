@@ -15,6 +15,14 @@
 - **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 
+## 2026-12-28 设置新增「网络」分区
+
+**新增功能**
+- [FEAT-035] 「允许 Fake-IP」开关错放在设置→存储页 → `SettingsSection` 新增 `Network`（网络/Network），设置总览新增「网络」卡片（副标题仅「代理」，不在主页面暴露 Fake-IP 字样），新建二级网络页承载「代理与 Fake-IP」说明与开关，并从存储页移除该分组；存储页仅保留曲库、缓存上限与下载相关项（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`；验证口径：用户已确认预览 `vibe_images/sulafat-settings-network-overview-preview.png`、`vibe_images/sulafat-settings-network-section-preview.png`，Windows release 构建 + 隔离实例 CLI 点击进入网络页实拍通过，`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **158 passed / 4 ignored**、Android `cargo check`、`bern check` 双端 49 components / 3 windows、`cargo deny --offline check` 通过；未在 Android 真机复测）。
+
+**修复**
+- 无。
+
 ## 2026-12-28 在线播放流式下载断点续传
 
 **新增功能**
