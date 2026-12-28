@@ -1,0 +1,13 @@
+[package]
+name = "lilt-core"
+description = "Lilt: Bern protocol adapter over the shared Sulafat backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bern.workspace = true
+lilt-protocol.workspace = true
+lilt-backend.workspace = true

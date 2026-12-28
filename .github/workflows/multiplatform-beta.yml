@@ -1,0 +1,488 @@
+name: Multi-platform beta packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version label (for example 0.4.1-alpha.5)
+        required: true
+        default: 0.4.1-alpha.5
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  BERN_VERSION: 0.7.1
+  RUST_VERSION: 1.100.1
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
+  windows-x64:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Bern 0.7.1 CLI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'bern-cli'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh release download "v$env:BERN_VERSION" -R AimesSoft/Bern -p "bern-x86_64-pc-windows-msvc.zip" -D $dir
+          Expand-Archive -Path (Join-Path $dir "bern-x86_64-pc-windows-msvc.zip") -DestinationPath $dir -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          & (Join-Path $dir 'bern.exe') --version
+
+      - name: Rust unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location lilt
+          try {
+            & cargo test --locked -p lilt-domain -p lilt-audio -p lilt-lua -p lilt-backend -p lilt-core -p lilt-protocol
+            if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
+
+      - name: Seed pinned Bern glue lockfiles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path lilt/target/bern/windows/glue, lilt/target/bern/windows/tools | Out-Null
+          Copy-Item packaging/windows/glue-Cargo.lock lilt/target/bern/windows/glue/Cargo.lock
+          Copy-Item packaging/windows/tools-Cargo.lock lilt/target/bern/windows/tools/Cargo.lock
+
+      - name: Bern check, package setup.exe and smoke-test staged CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location lilt
+          try {
+            & bern check --target windows
+            if ($LASTEXITCODE -ne 0) { throw "bern check failed with exit code $LASTEXITCODE" }
+            & bern package --target windows
+            if ($LASTEXITCODE -ne 0) { throw "bern package failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
+          $dist = 'lilt/target/bern/dist'
+          $setup = Get-ChildItem $dist -Filter '*-windows-*-setup.exe' -File | Select-Object -First 1
+          if (-not $setup -or $setup.Length -lt 1000000) { throw "setup.exe not produced in $dist" }
+          $zip = Get-ChildItem $dist -Filter '*.zip' -File | Select-Object -First 1
+          $ver = '${{ needs.prepare.outputs.version }}'
+          $out = 'release-dist'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item $setup.FullName (Join-Path $out "Sulafat-$ver-windows-x64-setup.exe")
+          if ($zip) { Copy-Item $zip.FullName (Join-Path $out "Sulafat-$ver-windows-x64.zip") }
+          $cli = Get-ChildItem 'lilt/target/bern/windows/package' -Recurse -Filter 'lilt.exe' -File | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $cli) { throw "staged CLI not found under package/" }
+          $help = & $cli.FullName --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help.Trim().Length -lt 1000) { throw "CLI --help smoke failed: $help" }
+          $gui = Get-ChildItem 'lilt/target/bern/windows/package' -Recurse -Filter 'lilt.exe' -File | Where-Object { $_.Directory.Name -ne 'bin' } | Select-Object -First 1
+          if (-not $gui -or $gui.Length -lt 1000000) { throw "staged GUI binary missing" }
+          Write-Host "Staged CLI and GUI binaries verified; CLI help length $($help.Length)"
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release-dist/*
+          if-no-files-found: error
+
+  linux:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            flatpak_arch: x86_64
+            bern_arch: x86_64
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            flatpak_arch: aarch64
+            bern_arch: aarch64
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies (GTK4, libadwaita, ALSA, Flatpak)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev libasound2-dev libdbus-1-dev libgtk-4-media-gstreamer gstreamer1.0-libav gstreamer1.0-plugins-good flatpak flatpak-builder
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Bern 0.7.1 CLI
+        shell: bash
+        env:
+          BERN_ARCH: ${{ matrix.bern_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bern-cli"
+          curl -sSfL "https://github.com/AimesSoft/Bern/releases/download/v${BERN_VERSION}/bern-${BERN_ARCH}-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/bern-cli.tar.gz"
+          tar -xzf "$RUNNER_TEMP/bern-cli.tar.gz" -C "$RUNNER_TEMP/bern-cli"
+          chmod +x $(find "$RUNNER_TEMP/bern-cli" -type f -name bern)
+          BIN_DIR=$(dirname "$(find "$RUNNER_TEMP/bern-cli" -type f -name bern | head -n 1)")
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/bern" --version
+
+      - name: Pin Bern glue crates to CLI version 0.7.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          REAL_CARGO="$(command -v cargo)"
+          PIN_DIR="$RUNNER_TEMP/bern-pin-bin"
+          mkdir -p "$PIN_DIR"
+          printf '%s\n' "$REAL_CARGO" > "$PIN_DIR/real-cargo-path"
+          cat > "$PIN_DIR/cargo" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          REAL="$(cat "$HERE/real-cargo-path")"
+          M=""
+          prev=""
+          for a in "$@"; do
+            if [ "$prev" = "--manifest-path" ]; then M="$a"; fi
+            prev="$a"
+          done
+          if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
+          case "$M" in
+            */target/bern/*)
+              if [ -f "$M" ]; then
+                sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$M"
+              fi
+              ;;
+          esac
+          exec "$REAL" "$@"
+          EOF
+          chmod +x "$PIN_DIR/cargo"
+          echo "$PIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Bern check and package Linux (tar.gz + deb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd lilt
+          pkg-config --modversion gtk4 libadwaita-1 libsoup-3.0 alsa dbus-1
+          bern check --target linux
+          bern package --target linux
+          mkdir -p "$GITHUB_WORKSPACE/release-dist"
+          tar_pkg=$(ls target/bern/dist/*-linux-*.tar.gz | head -n 1)
+          deb_pkg=$(ls target/bern/dist/*-linux-*.deb | head -n 1)
+          cp "$tar_pkg" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.tar.gz"
+          cp "$deb_pkg" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.deb"
+          ldd_dir="$RUNNER_TEMP/ldd-check"
+          mkdir -p "$ldd_dir"
+          tar -xzf "$tar_pkg" -C "$ldd_dir"
+          app_bin=$(find "$ldd_dir" -path '*/bin/lilt' -type f | head -n 1)
+          ldd "$app_bin" | tee "$ldd_dir/ldd.txt"
+          ! grep -q "not found" "$ldd_dir/ldd.txt"
+
+      - name: Build and verify Flatpak bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo flatpak remote-add --if-not-exists --system flathub https://flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive --system flathub org.gnome.Platform//48 org.gnome.Sdk//48
+          work="$RUNNER_TEMP/flatpak"
+          rm -rf "$work"
+          mkdir -p "$work/deb-root"
+          deb_pkg="$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.deb"
+          dpkg-deb -x "$deb_pkg" "$work/deb-root"
+          cp packaging/flatpak/dev.lilt.player.yml "$work/dev.lilt.player.yml"
+          cp packaging/flatpak/dev.lilt.player.png "$work/dev.lilt.player.png"
+          flatpak-builder --system --disable-rofiles-fuse --force-clean --repo="$work/repo" "$work/builddir" "$work/dev.lilt.player.yml"
+          flatpak-builder --run "$work/builddir" "$work/dev.lilt.player.yml" ldd /app/opt/dev.lilt.player/bin/lilt | tee "$work/flatpak-ldd.txt"
+          ! grep -q "not found" "$work/flatpak-ldd.txt"
+          flatpak build-bundle --arch="${{ matrix.flatpak_arch }}" --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo "$work/repo" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.flatpak" dev.lilt.player
+          ls -lh "$GITHUB_WORKSPACE/release-dist"
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: release-dist/*
+          if-no-files-found: error
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Rust toolchain with Android target
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+
+      - name: Install Android SDK platform and NDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865"
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk"/* | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK: $NDK_DIR"
+          ls -la "$ANDROID_HOME/platforms"
+          find "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" -name "aarch64-linux-android28*" -exec ls -la {} +
+
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.5.0'
+
+      - name: Export Gradle and cargo target settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "BERN_GRADLE=$(command -v gradle)" >> "$GITHUB_ENV"
+          echo "GRADLE_USER_HOME=$HOME/.gradle" >> "$GITHUB_ENV"
+
+      - name: Install Bern 0.7.1 CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bern-cli"
+          curl -sSfL "https://github.com/AimesSoft/Bern/releases/download/v${BERN_VERSION}/bern-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/bern-cli.tar.gz"
+          tar -xzf "$RUNNER_TEMP/bern-cli.tar.gz" -C "$RUNNER_TEMP/bern-cli"
+          chmod +x $(find "$RUNNER_TEMP/bern-cli" -type f -name bern)
+          BIN_DIR=$(dirname "$(find "$RUNNER_TEMP/bern-cli" -type f -name bern | head -n 1)")
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/bern" --version
+
+      - name: Pin Bern glue crates to CLI version 0.7.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          REAL_CARGO="$(command -v cargo)"
+          PIN_DIR="$RUNNER_TEMP/bern-pin-bin"
+          mkdir -p "$PIN_DIR"
+          printf '%s\n' "$REAL_CARGO" > "$PIN_DIR/real-cargo-path"
+          cat > "$PIN_DIR/cargo" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          REAL="$(cat "$HERE/real-cargo-path")"
+          M=""
+          prev=""
+          for a in "$@"; do
+            if [ "$prev" = "--manifest-path" ]; then M="$a"; fi
+            prev="$a"
+          done
+          if [ -z "$M" ]; then M="$PWD/Cargo.toml"; fi
+          case "$M" in
+            */target/bern/*)
+              if [ -f "$M" ]; then
+                sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$M"
+              fi
+              ;;
+          esac
+          exec "$REAL" "$@"
+          EOF
+          chmod +x "$PIN_DIR/cargo"
+          echo "$PIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Decode release keystore
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KS_B64:-}" ]; then
+            echo "ANDROID_KEYSTORE_B64 secret is not set; the APK will stay debug-signed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/sulafat-release.p12"
+          echo "BERN_ANDROID_KEYSTORE=$RUNNER_TEMP/sulafat-release.p12" >> "$GITHUB_ENV"
+          echo "Release keystore decoded ($(wc -c < "$RUNNER_TEMP/sulafat-release.p12") bytes)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Bern check and package Android APK
+        shell: bash
+        env:
+          BERN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BERN_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BERN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd lilt
+          rustup target add aarch64-linux-android
+          bern check --target android
+          bern package --target android
+          mkdir -p "$GITHUB_WORKSPACE/release-dist"
+          apk=$(ls target/bern/dist/*-android*.apk | head -n 1)
+          cp "$apk" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
+          cd "$GITHUB_WORKSPACE"
+          apk="release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
+          unzip -l "$apk" | grep "lib/arm64-v8a/.*\.so"
+
+          # Signature guard: the release key (cert SHA-256 fingerprint below)
+          # must sign every published APK, otherwise users cannot update in
+          # place and must uninstall. Debug-signed builds only ever carry the
+          # Android debug certificate.
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | head -n 1)
+          certs=$("$apksigner" verify --print-certs "$apk" | tr -d ':' | tr 'A-Z' 'a-z')
+          echo "$certs"
+          if [ -n "${BERN_ANDROID_KEYSTORE:-}" ]; then
+            if ! echo "$certs" | grep -q "7abfdce0e78404cea98aba776a1610979231d2b39b7da3b1d0bbeb059d6ae1a4"; then
+              echo "ERROR: APK is not signed with the Sulafat release certificate" >&2
+              exit 1
+            fi
+          else
+            echo "WARNING: debug-signed APK (no release keystore secret)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Regression guard: 0.3.0-beta.5 shipped without libc++_shared.so.
+          # libbern_app.so has DT_NEEDED libc++_shared.so, so the app crashed at
+          # startup with UnsatisfiedLinkError: dlopen failed: library
+          # "libc++_shared.so" not found. lilt/Bern.toml must keep
+          # targets.android.android.cxx_runtime = true (Bern copies the NDK STL
+          # into jniLibs), and every non-platform DT_NEEDED must be in the APK.
+          check_dir="$RUNNER_TEMP/apk-native-libs"
+          rm -rf "$check_dir" && mkdir -p "$check_dir"
+          unzip -q "$apk" 'lib/arm64-v8a/*.so' -d "$check_dir"
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          needed=$("$readelf" -d "$check_dir/lib/arm64-v8a/libbern_app.so" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+          echo "libbern_app.so DT_NEEDED: $needed"
+          sysroot="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
+          for lib in $needed; do
+            [ -f "$check_dir/lib/arm64-v8a/$lib" ] && continue
+            # Android platform libraries (API-level dirs) come from the device.
+            if ls "$sysroot"/*/"$lib" >/dev/null 2>&1; then continue; fi
+            echo "ERROR: libbern_app.so needs $lib but the APK does not bundle lib/arm64-v8a/$lib (check cxx_runtime = true in lilt/Bern.toml)" >&2
+            exit 1
+          done
+          ls -lh release-dist
+
+      - name: Upload Android package
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-dist/*.apk
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, windows-x64, linux, android]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Collect checksums and create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # gh needs a repository after the script cds into upload/ (no .git there).
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          find dist -type f -name 'Sulafat-*.zip' -exec cp {} upload/ \;
+          find dist -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.flatpak' -o -name '*.apk' -o -name '*.exe' -o -name '*.msi' \) -exec cp {} upload/ \;
+          cd upload
+          sha256sum Sulafat-* > SHA256SUMS.txt
+          for f in Sulafat-*; do sha256sum "$f" > "$f.sha256"; done
+          {
+          echo "## Sulafat / 天琴 ${VERSION} — 全平台测试版"
+          echo
+          echo "> 全平台测试预览，各平台成熟度不同，请按下方说明选择包；本版未经应用商店分发签名。"
+          echo
+          echo "### 本版本要点"
+          echo
+          echo "- **界面改版**：正在播放页改为左右双栏（大封面/操作/控制 + 右侧歌词），隐藏页面底部重复控制栏；新增歌曲信息弹层、下载当前在线歌曲、播放页在线音质切换；底部播放器左侧整块可点击进入正在播放页，中栏精简为上一首/播放/下一首/进度，右侧保留音量与播放队列入口。"
+          echo "- **逐词歌词与翻译**：解析插件 YRC 逐词时间与翻译、本地增强 LRC，接入 Bern 原生 \`Text(lit:, lit_path:, lit_clock:, lit_since:)\` 逐字高亮；当前行 34px、其他行 28px、译文 17px。"
+          echo "- **我喜欢合并与红心同步**：本地收藏与 Lua 在线喜欢合并为一页，重复歌曲按链接或歌名+歌手+时长去重合并；来源列只显示单个汇总标签（本地/在线/双源），点击或右键查看来源详情；红心通过插件 \`setFavorite\` 与 \`favorites\` 双向同步并保存本地镜像。"
+          echo "- **音乐库布局与交互**：顶部改为三行（标题与操作 / 内容分类 Tabs / 状态统计与排序方式下拉）；表格单行省略并统一列间距；支持单击/双击播放、右键菜单、当前行强调色竖线与低透明度底色、收藏按钮悬停反馈。"
+          echo "- **Lua 插件二维码登录**：设置→账户新增二维码登录主卡片，Cookie 登录保留为备用；平台只保留通用接口（\`qrKey/qrUrl/qrCheck\` 与 \`describe.auth\` 声明），具体平台登录实现由 Lua 插件提供；扫码成功后自动刷新会话并同步在线喜欢。"
+          echo "- **延续已有能力**：Lua 插件管理/网络授权/商店、专辑聚类与分页、两级持久化封面缩略图、导出诊断日志、动态强调色与 GPL-3.0-or-later 均保留。"
+          echo "### 包内容与选择建议"
+          echo
+          echo "- **Windows x64**："
+          echo "  - \`Sulafat-${VERSION}-windows-x64-setup.exe\`（推荐）：原生 WinUI 3 单窗口安装器，每用户安装到 \`%LOCALAPPDATA%\Programs\Lilt\`（免管理员权限），自带卸载器与开始菜单入口。未签名，SmartScreen 提示时选「仍要运行」。"
+          echo "  - \`Sulafat-${VERSION}-windows-x64.zip\`：同内容便携版，完整解压后运行 \`lilt.exe\`。"
+          echo "  - CI 构建含 Rust 单元测试、\`bern check\`、release 打包与随包 CLI \`--help\` 二进制冒烟。"
+          echo "- **Linux x86_64 / arm64**（\`x86_64\` 对应 x86-64/AMD64，\`arm64\` 对应 ARM64/AArch64）："
+          echo "  - \`.flatpak\`（推荐桌面安装）：GNOME 48 runtime 打包，内置桌面入口与图标，可离线本地曲库播放；数据写入 \`~/.var/app/dev.lilt.player/data/lilt\`。"
+          echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
+          echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
+          echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
+          echo "  - **签名**：优先使用 Sulafat release keystore 签名（CI 会校验证书 SHA-256 指纹）；若未配置密钥 secret 则回退为 debug 签名。可直接侧载，不能上架应用商店；跨构建升级需同一签名，切换签名前先卸载。"
+          echo
+          echo "### 安装 Flatpak 单文件包"
+          echo
+          echo '```bash'
+          echo "flatpak install --user Sulafat-${VERSION}-linux-x86_64.flatpak"
+          echo "flatpak run dev.lilt.player"
+          echo '```'
+          echo "（首次安装需系统已启用 Flathub 以便拉取 \`org.gnome.Platform//48\` 运行时；arm64 机器选 \`arm64\` 包。）"
+          echo
+          echo "### 跨平台已知边界（重要）"
+          echo
+          echo "- **在线联网与 HTTPS**：Windows 使用 WinHTTP，Android 使用 JNI \`HttpURLConnection\`（未做真机完整联网验证）；Linux（含 Flatpak）构建的 Lua \`host.http\` 与内置 HTTPS 仍未启用。"
+          echo "- **Android 本地曲库与后台**：当前默认扫描环境 \`HOME/Music\` 或设置中指定的文件夹；Android 11+ 外置共享存储权限、SAF 曲库选择和后台媒体控制仍受系统沙箱限制，本版未在真机上做完整曲库回归。"
+          echo "- **Linux 音频**：依赖 ALSA / PulseAudio 兼容层（Flatpak 通过 pulseaudio socket 连接系统音频）。"
+          echo "- **Lua 插件不随包分发**：包内仅含示例插件；网易云网关 \`sulafat.netease\` 需从 \`https://github.com/houmu05/sulafat-plugins\` 获取并复制到插件目录。本包不含 Lazer 的闭源 \`lazer.netease\` 插件。"
+          echo "- **校验和**：\`SHA256SUMS.txt\` 汇总全部发行文件的 SHA-256，另附单文件 \`.sha256\`。"
+          } > RELEASE-NOTES.md
+          shopt -s nullglob
+          ASSETS=(Sulafat-*.exe Sulafat-*.msi Sulafat-*.zip *.tar.gz *.deb *.flatpak *.apk SHA256SUMS.txt)
+          for sha in *.sha256; do ASSETS+=("$sha"); done
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "$REPO" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md
+            gh release upload "$TAG" -R "$REPO" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" -R "$REPO" --target "${{ github.sha }}" --title "Sulafat ${VERSION} (multi-platform beta)" --prerelease --notes-file RELEASE-NOTES.md "${ASSETS[@]}"
+          fi

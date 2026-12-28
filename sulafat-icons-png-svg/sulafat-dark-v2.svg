@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+  <stop stop-color="#071329"/><stop offset=".58" stop-color="#171A46"/><stop offset="1" stop-color="#2B1B48"/>
+ </linearGradient>
+ <radialGradient id="mist"><stop stop-color="#6478C8" stop-opacity=".38"/><stop offset="1" stop-color="#6478C8" stop-opacity="0"/></radialGradient>
+ <radialGradient id="sulafat"><stop stop-color="#FFF2C9"/><stop offset=".18" stop-color="#FFF2C9"/><stop offset=".43" stop-color="#E98255" stop-opacity=".55"/><stop offset="1" stop-color="#E98255" stop-opacity="0"/></radialGradient>
+ <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFF2C9"/><stop offset=".58" stop-color="#E9B96B"/><stop offset="1" stop-color="#E98255"/></linearGradient>
+ <filter id="glow"><feGaussianBlur stdDeviation="14"/></filter>
+ <filter id="soft"><feGaussianBlur stdDeviation="34"/></filter>
+ <clipPath id="round"><rect width="1024" height="1024" rx="205"/></clipPath>
+</defs>
+<g clip-path="url(#round)">
+ <rect width="1024" height="1024" fill="url(#bg)"/>
+ <ellipse cx="730" cy="630" rx="440" ry="260" fill="url(#mist)" transform="rotate(-35 730 630)"/>
+ <ellipse cx="250" cy="810" rx="300" ry="190" fill="url(#mist)" transform="rotate(-25 250 810)"/>
+ <circle cx="42" cy="36" r="1.4" fill="#DCE8FF" opacity="0.28"/><circle cx="239" cy="349" r="1.9" fill="#DCE8FF" opacity="0.41"/><circle cx="436" cy="662" r="2.5" fill="#DCE8FF" opacity="0.54"/><circle cx="633" cy="975" r="1.4" fill="#DCE8FF" opacity="0.67"/><circle cx="830" cy="336" r="1.9" fill="#DCE8FF" opacity="0.28"/><circle cx="87" cy="649" r="2.5" fill="#DCE8FF" opacity="0.41"/><circle cx="284" cy="962" r="1.4" fill="#DCE8FF" opacity="0.54"/><circle cx="481" cy="323" r="1.9" fill="#DCE8FF" opacity="0.67"/><circle cx="678" cy="636" r="2.5" fill="#DCE8FF" opacity="0.28"/><circle cx="875" cy="949" r="1.4" fill="#DCE8FF" opacity="0.41"/><circle cx="132" cy="310" r="1.9" fill="#DCE8FF" opacity="0.54"/><circle cx="329" cy="623" r="2.5" fill="#DCE8FF" opacity="0.67"/><circle cx="526" cy="936" r="1.4" fill="#DCE8FF" opacity="0.28"/><circle cx="723" cy="297" r="1.9" fill="#DCE8FF" opacity="0.41"/><circle cx="920" cy="610" r="2.5" fill="#DCE8FF" opacity="0.54"/><circle cx="177" cy="923" r="1.4" fill="#DCE8FF" opacity="0.67"/><circle cx="374" cy="284" r="1.9" fill="#DCE8FF" opacity="0.28"/><circle cx="571" cy="597" r="2.5" fill="#DCE8FF" opacity="0.41"/><circle cx="768" cy="910" r="1.4" fill="#DCE8FF" opacity="0.54"/><circle cx="965" cy="271" r="1.9" fill="#DCE8FF" opacity="0.67"/><circle cx="222" cy="584" r="2.5" fill="#DCE8FF" opacity="0.28"/><circle cx="419" cy="897" r="1.4" fill="#DCE8FF" opacity="0.41"/><circle cx="616" cy="258" r="1.9" fill="#DCE8FF" opacity="0.54"/><circle cx="813" cy="571" r="2.5" fill="#DCE8FF" opacity="0.67"/><circle cx="70" cy="884" r="1.4" fill="#DCE8FF" opacity="0.28"/><circle cx="267" cy="245" r="1.9" fill="#DCE8FF" opacity="0.41"/><circle cx="464" cy="558" r="2.5" fill="#DCE8FF" opacity="0.54"/><circle cx="661" cy="871" r="1.4" fill="#DCE8FF" opacity="0.67"/><circle cx="858" cy="232" r="1.9" fill="#DCE8FF" opacity="0.28"/><circle cx="115" cy="545" r="2.5" fill="#DCE8FF" opacity="0.41"/><circle cx="312" cy="858" r="1.4" fill="#DCE8FF" opacity="0.54"/><circle cx="509" cy="219" r="1.9" fill="#DCE8FF" opacity="0.67"/><circle cx="706" cy="532" r="2.5" fill="#DCE8FF" opacity="0.28"/><circle cx="903" cy="845" r="1.4" fill="#DCE8FF" opacity="0.41"/><circle cx="160" cy="206" r="1.9" fill="#DCE8FF" opacity="0.54"/><circle cx="357" cy="519" r="2.5" fill="#DCE8FF" opacity="0.67"/><circle cx="554" cy="832" r="1.4" fill="#DCE8FF" opacity="0.28"/><circle cx="751" cy="193" r="1.9" fill="#DCE8FF" opacity="0.41"/><circle cx="948" cy="506" r="2.5" fill="#DCE8FF" opacity="0.54"/><circle cx="205" cy="819" r="1.4" fill="#DCE8FF" opacity="0.67"/><circle cx="402" cy="180" r="1.9" fill="#DCE8FF" opacity="0.28"/><circle cx="599" cy="493" r="2.5" fill="#DCE8FF" opacity="0.41"/><circle cx="796" cy="806" r="1.4" fill="#DCE8FF" opacity="0.54"/><circle cx="53" cy="167" r="1.9" fill="#DCE8FF" opacity="0.67"/><circle cx="250" cy="480" r="2.5" fill="#DCE8FF" opacity="0.28"/><circle cx="447" cy="793" r="1.4" fill="#DCE8FF" opacity="0.41"/><circle cx="644" cy="154" r="1.9" fill="#DCE8FF" opacity="0.54"/><circle cx="841" cy="467" r="2.5" fill="#DCE8FF" opacity="0.67"/><circle cx="98" cy="780" r="1.4" fill="#DCE8FF" opacity="0.28"/><circle cx="295" cy="141" r="1.9" fill="#DCE8FF" opacity="0.41"/><circle cx="492" cy="454" r="2.5" fill="#DCE8FF" opacity="0.54"/><circle cx="689" cy="767" r="1.4" fill="#DCE8FF" opacity="0.67"/><circle cx="886" cy="128" r="1.9" fill="#DCE8FF" opacity="0.28"/><circle cx="143" cy="441" r="2.5" fill="#DCE8FF" opacity="0.41"/>
+ <!-- Subtle atmospheric arc, not a planetary ring -->
+ <path d="M90 840 Q500 690 940 860" fill="none" stroke="#E98255" stroke-width="3" opacity=".13"/>
+ <!-- Lyra: Vega connected to the upper-left star of the four-star parallelogram -->
+ <g fill="none" stroke="url(#gold)" stroke-linecap="round" stroke-linejoin="round">
+   <path d="M285 285 L405 405 L690 455 L720 790 L405 710 Z" stroke-width="7" opacity=".95"/>
+   <!-- Four restrained strings imply the lyre without replacing the star map -->
+   <path d="M465 416 L470 720 M525 426 L535 740 M585 437 L600 755 M645 447 L665 770" stroke-width="4" opacity=".78"/>
+   <path d="M285 285 L405 405" stroke-width="5" opacity=".9"/>
+ </g>
+ <!-- Vega: visually bright, but Sulafat is the named focal star -->
+ <circle cx="285" cy="285" r="78" fill="url(#mist)"/>
+ <g stroke="#FFF2C9" stroke-width="3" opacity=".7">
+   <path d="M285 235 V335 M235 285 H335"/>
+ </g>
+ <circle cx="285" cy="285" r="12" fill="#FFF2C9"/>
+ <!-- Four quadrilateral stars -->
+ <g fill="#E9B96B">
+   <circle cx="405" cy="405" r="9"/><circle cx="690" cy="455" r="9"/>
+   <circle cx="405" cy="710" r="9"/>
+ </g>
+ <!-- Sulafat (Gamma Lyrae): lower-right vertex, deliberately emphasized -->
+ <circle cx="720" cy="790" r="116" fill="url(#sulafat)" filter="url(#glow)"/>
+ <g stroke="#FFF2C9" stroke-width="3" opacity=".9">
+   <path d="M720 710 V870 M640 790 H800 M664 734 L776 846 M776 734 L664 846"/>
+ </g>
+ <circle cx="720" cy="790" r="17" fill="#FFF2C9"/>
+ <circle cx="720" cy="790" r="6" fill="#FFFFFF"/>
+</g>
+</svg>

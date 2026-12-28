@@ -1,0 +1,826 @@
+//! The typed contract between the native Bern interface and Lilt's engine.
+
+#[bern::protocol(namespace = "lilt", version = 1)]
+pub mod lilt {
+    use bern::prelude::*;
+
+    /// The pages of the Sulafat shell.
+    #[value]
+    pub enum Page {
+        #[label(tr! { "zh-Hans" => "首页", "en" => "Home" })]
+        Home,
+        #[label(tr! { "zh-Hans" => "搜索", "en" => "Search" })]
+        Search,
+        #[label(tr! { "zh-Hans" => "曲库", "en" => "Library" })]
+        Library,
+        #[label(tr! { "zh-Hans" => "专辑", "en" => "Album" })]
+        Album,
+        #[label(tr! { "zh-Hans" => "艺术家", "en" => "Artist" })]
+        Artist,
+        #[label(tr! { "zh-Hans" => "正在播放", "en" => "Now Playing" })]
+        NowPlaying,
+        #[label(tr! { "zh-Hans" => "歌单", "en" => "Playlists" })]
+        Playlists,
+        #[label(tr! { "zh-Hans" => "歌单详情", "en" => "Playlist" })]
+        PlaylistDetail,
+        #[label(tr! { "zh-Hans" => "设置", "en" => "Settings" })]
+        Settings,
+    }
+
+    /// Tabs of the music library.
+    #[value]
+    pub enum LibraryTab {
+        #[label(tr! { "zh-Hans" => "本地音乐", "en" => "Local music" })]
+        Tracks,
+        #[label(tr! { "zh-Hans" => "我喜欢", "en" => "Favorites" })]
+        Favorites,
+        #[label(tr! { "zh-Hans" => "专辑", "en" => "Albums" })]
+        Albums,
+        #[label(tr! { "zh-Hans" => "艺术家", "en" => "Artists" })]
+        Artists,
+    }
+
+    /// Categories of search results.
+    #[value]
+    pub enum SearchTab {
+        #[label(tr! { "zh-Hans" => "全部", "en" => "All" })]
+        All,
+        #[label(tr! { "zh-Hans" => "歌曲", "en" => "Songs" })]
+        Songs,
+        #[label(tr! { "zh-Hans" => "专辑", "en" => "Albums" })]
+        Albums,
+        #[label(tr! { "zh-Hans" => "艺术家", "en" => "Artists" })]
+        Artists,
+        #[label(tr! { "zh-Hans" => "来源", "en" => "Sources" })]
+        Sources,
+        #[label(tr! { "zh-Hans" => "在线", "en" => "Online" })]
+        Online,
+    }
+
+    /// Sorting of the local library, favorites and the queue.
+    #[value]
+    pub enum SortKey {
+        #[label(tr! { "zh-Hans" => "加入时间", "en" => "Date added" })]
+        Added,
+        #[label(tr! { "zh-Hans" => "歌曲名", "en" => "Title" })]
+        Title,
+        #[label(tr! { "zh-Hans" => "歌手名", "en" => "Artist" })]
+        Artist,
+        #[label(tr! { "zh-Hans" => "收藏时间", "en" => "Date favorited" })]
+        FavoriteTime,
+    }
+
+    /// Current playback order, rendered with a matching icon in the shell.
+    #[value]
+    pub enum PlaybackMode {
+        #[label(tr! { "zh-Hans" => "顺序播放", "en" => "Play in order" })]
+        Sequence,
+        #[label(tr! { "zh-Hans" => "列表循环", "en" => "Repeat all" })]
+        RepeatAll,
+        #[label(tr! { "zh-Hans" => "单曲循环", "en" => "Repeat one" })]
+        RepeatOne,
+        #[label(tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" })]
+        Shuffle,
+    }
+
+    /// Sections of Settings.
+    #[value]
+    pub enum SettingsSection {
+        #[label(tr! { "zh-Hans" => "设置", "en" => "Settings" })]
+        Overview,
+        #[label(tr! { "zh-Hans" => "外观", "en" => "Appearance" })]
+        Appearance,
+        #[label(tr! { "zh-Hans" => "音频", "en" => "Audio" })]
+        Audio,
+        #[label(tr! { "zh-Hans" => "Lua 插件", "en" => "Lua plugins" })]
+        Plugins,
+        #[label(tr! { "zh-Hans" => "账户", "en" => "Account" })]
+        Account,
+        #[label(tr! { "zh-Hans" => "存储", "en" => "Storage" })]
+        Storage,
+        #[label(tr! { "zh-Hans" => "关于", "en" => "About" })]
+        About,
+    }
+
+    /// Views inside the Lua developer console.
+    #[value]
+    pub enum ConsoleTab {
+        #[label(tr! { "zh-Hans" => "控制台", "en" => "Console" })]
+        Output,
+        #[label(tr! { "zh-Hans" => "插件日志", "en" => "Plugin logs" })]
+        Logs,
+    }
+
+    /// Appearance preference: follow the system, or keep one mode explicitly.
+    #[value]
+    pub enum Appearance {
+        #[label(tr! { "zh-Hans" => "跟随系统", "en" => "Follow system" })]
+        System,
+        #[label(tr! { "zh-Hans" => "浅色", "en" => "Light" })]
+        Light,
+        #[label(tr! { "zh-Hans" => "深色", "en" => "Dark" })]
+        Dark,
+    }
+
+    /// Preferred quality tier for online playback. Each source clamps the
+    /// request by its own account tier and falls back when unsupported.
+    #[value]
+    pub enum OnlineQuality {
+        #[label(tr! { "zh-Hans" => "标准", "en" => "Standard" })]
+        Standard,
+        #[label(tr! { "zh-Hans" => "较高", "en" => "Higher" })]
+        Higher,
+        #[label(tr! { "zh-Hans" => "极高", "en" => "Ex high" })]
+        Exhigh,
+        #[label(tr! { "zh-Hans" => "无损", "en" => "Lossless" })]
+        Lossless,
+        #[label(tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" })]
+        Hires,
+    }
+
+    /// One row of the local library.
+    #[value]
+    pub struct TrackRow {
+        pub id: String,
+        #[content]
+        pub index: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub album: String,
+        #[content]
+        pub duration: String,
+        pub favorite: bool,
+        /// Summary origin of this row: "local", "online" or "both".
+        pub source: String,
+        /// Short localized label for the source badge.
+        #[content]
+        pub source_label: String,
+        /// Human readable specific origins shown in the source details panel.
+        #[content]
+        pub source_detail: String,
+    }
+
+    /// One online result returned by the backend's Lua gateway. Playback URLs
+    /// and stream headers are deliberately absent from this snapshot.
+    #[value]
+    pub struct OnlineTrackRow {
+        pub id: String,
+        #[content]
+        pub index: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub album: String,
+        #[content]
+        pub duration: String,
+        #[content]
+        pub source: String,
+    }
+
+    /// One album card.
+    #[value]
+    pub struct AlbumCard {
+        pub id: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub count: String,
+        pub cover: MediaSource,
+        pub has_cover: bool,
+    }
+
+    /// One album in the deterministic daily recommendation section.
+    #[value]
+    pub struct RecommendedAlbumRow {
+        pub id: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub count: String,
+        /// Category key: recent, rediscover, favorite or explore.
+        #[content]
+        pub category: String,
+        /// Human-readable reason shown on the card and hero.
+        #[content]
+        pub reason: String,
+        pub cover: MediaSource,
+        pub has_cover: bool,
+    }
+
+    /// One artist card.
+    #[value]
+    pub struct ArtistRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub count: String,
+        #[content]
+        pub album_count: String,
+        pub cover: MediaSource,
+        pub has_cover: bool,
+    }
+
+    /// One source row in Search → Sources.
+    #[value]
+    pub struct SourceRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub detail: String,
+        pub active: bool,
+    }
+
+    /// One user playlist.
+    #[value]
+    pub struct PlaylistRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub description: String,
+        #[content]
+        pub count: String,
+    }
+
+    /// One entry of the playback queue.
+    #[value]
+    pub struct QueueRow {
+        pub id: String,
+        #[content]
+        pub index_label: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub artist: String,
+        #[content]
+        pub duration: String,
+        pub position: i64,
+        pub active: bool,
+    }
+
+    /// One lyric line, with the time and position the engine keeps for
+    /// highlighting and click-to-seek.
+    #[value]
+    pub struct LyricLine {
+        pub id: String,
+        #[content]
+        pub text: String,
+        #[content]
+        pub translation: String,
+        pub active: bool,
+        /// Distance from the active line: 0 current, -1 previous, 1 next,
+        /// and >= 2 / <= -2 for all other lines. Drives the three-tier
+        /// visual weight and opacity of lyrics.
+        pub distance: i64,
+        /// Position of this line in thousandths of the track duration.
+        pub progress: i64,
+        /// Karaoke character progress: >= 0 enables the lit overlay,
+        /// below zero shows the whole line normally.
+        pub lit: f64,
+        /// Bern Text lit_path route: alternating seconds and character counts.
+        #[content]
+        pub lit_path: String,
+        /// Playback second captured at `lit_since`.
+        pub lit_clock: f64,
+        /// Unix seconds when `lit_clock` was captured; zero holds still.
+        pub lit_since: f64,
+    }
+
+    /// One locally installed Luau plugin, listed in Settings.
+    #[value]
+    pub struct PluginRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub version: String,
+        #[content]
+        pub status: String,
+        #[content]
+        pub permissions: String,
+        #[content]
+        pub description: String,
+        pub ok: bool,
+        /// Per-plugin preference; disabled plugins stay listed but are not loaded.
+        pub enabled: bool,
+        /// Whether the manifest declares a network allow-list.
+        pub network: bool,
+        /// Whether network access is currently granted (always true without network permissions).
+        pub network_allowed: bool,
+    }
+
+    /// One plugin offered by the official Lua plugin store.
+    #[value]
+    pub struct StorePluginRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub version: String,
+        #[content]
+        pub description: String,
+        #[content]
+        pub permissions: String,
+        /// "未安装" / "已安装" / "已安装 vX，可更新到 vY".
+        #[content]
+        pub status: String,
+        pub installed: bool,
+    }
+
+    /// One enabled online plugin that supports account sign-in.
+    #[value]
+    pub struct AccountGatewayRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub provider: String,
+        pub qr_supported: bool,
+        pub cookie_supported: bool,
+        /// True for the gateway currently used for sign-in and account sync.
+        pub selected: bool,
+    }
+
+    /// A complete, immutable view of backend state at one revision.
+    ///
+    /// The native GUI renders this snapshot. Commands go to the backend, and
+    /// the runtime publishes a newer snapshot after a wake-up or command.
+    #[state]
+    pub struct Snapshot {
+        #[keyed(id)]
+        pub tracks: Vec<TrackRow>,
+        #[keyed(id)]
+        pub albums: Vec<AlbumCard>,
+        #[keyed(id)]
+        pub artists: Vec<ArtistRow>,
+        #[keyed(id)]
+        pub recent: Vec<TrackRow>,
+        #[keyed(id)]
+        pub recommend_recent: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub recommend_rediscover: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub recommend_favorite: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub recommend_explore: Vec<RecommendedAlbumRow>,
+        #[keyed(id)]
+        pub playlists: Vec<PlaylistRow>,
+        #[keyed(id)]
+        pub queue_rows: Vec<QueueRow>,
+        #[keyed(id)]
+        pub sources: Vec<SourceRow>,
+        #[keyed(id)]
+        pub lyrics: Vec<LyricLine>,
+        #[keyed(id)]
+        pub plugins: Vec<PluginRow>,
+        #[keyed(id)]
+        pub plugin_store: Vec<StorePluginRow>,
+        #[keyed(id)]
+        pub online_tracks: Vec<OnlineTrackRow>,
+        /// Enabled online gateways that can be chosen for account sign-in.
+        #[keyed(id)]
+        pub account_gateways: Vec<AccountGatewayRow>,
+        /// True when more than one login-capable gateway is enabled.
+        pub show_account_gateway_picker: bool,
+        #[content]
+        pub status: String,
+        #[content]
+        pub feedback: String,
+        #[content]
+        pub folder: String,
+        /// Short display label for `folder` (SAF tree URIs are decoded).
+        #[content]
+        pub folder_label: String,
+        #[content]
+        pub query: String,
+        pub scanning: bool,
+        pub page: Page,
+        /// Whether `back()` has somewhere to return to (a previous page, or a
+        /// settings sub-page going back to the settings overview).
+        pub can_go_back: bool,
+        pub library_tab: LibraryTab,
+        pub search_tab: SearchTab,
+        pub sort_key: SortKey,
+        pub settings_section: SettingsSection,
+        pub has_tracks: bool,
+        pub has_albums: bool,
+        pub has_artists: bool,
+        pub has_recent: bool,
+        pub has_recommendations: bool,
+        pub has_rec_recent: bool,
+        pub has_rec_rediscover: bool,
+        pub has_rec_favorite: bool,
+        pub has_rec_explore: bool,
+        #[content]
+        pub recommend_date: String,
+        pub has_playlists: bool,
+        pub has_queue: bool,
+        pub has_current: bool,
+        pub has_cover: bool,
+        pub has_hero_cover: bool,
+        pub has_lyrics: bool,
+        pub has_plugins: bool,
+        pub has_plugin_store: bool,
+        pub has_online_tracks: bool,
+        pub current_favorite: bool,
+        /// The album at the head of the home page.
+        pub hero_album: String,
+        #[content]
+        pub hero_title: String,
+        #[content]
+        pub hero_artist: String,
+        #[content]
+        pub hero_note: String,
+        /// Album detail fields.
+        #[content]
+        pub detail_id: String,
+        #[content]
+        pub detail_title: String,
+        #[content]
+        pub detail_artist: String,
+        #[content]
+        pub detail_count: String,
+        #[content]
+        pub detail_meta: String,
+        pub detail_cover: MediaSource,
+        pub detail_has_cover: bool,
+        /// Artist detail fields.
+        #[content]
+        pub artist_name: String,
+        #[content]
+        pub artist_meta: String,
+        /// Selected playlist fields.
+        #[content]
+        pub playlist_id: String,
+        #[content]
+        pub playlist_name: String,
+        #[content]
+        pub playlist_description: String,
+        #[content]
+        pub playlist_count: String,
+        /// The artwork of the current track, when the files carry one.
+        pub cover: MediaSource,
+        pub hero_cover: MediaSource,
+        pub current_id: String,
+        #[content]
+        pub current_title: String,
+        #[content]
+        pub current_artist: String,
+        #[content]
+        pub current_album: String,
+        #[content]
+        pub current_meta: String,
+        /// Where the current track comes from: local library or an online source.
+        #[content]
+        pub current_source: String,
+        /// Format/quality summary of the current track (for example the online
+        /// tier that was actually served, or "本地文件" for local tracks).
+        #[content]
+        pub current_quality: String,
+        /// Whether the current track was resolved through an online gateway.
+        pub current_online: bool,
+        /// Result line for downloading the current online track.
+        #[content]
+        pub download_note: String,
+        pub download_busy: bool,
+        /// Whether the source-details panel is open.
+        pub source_detail_open: bool,
+        #[content]
+        pub source_detail_title: String,
+        /// "local", "online" or "both".
+        pub source_detail_origin: String,
+        #[content]
+        pub source_detail_local: String,
+        #[content]
+        pub source_detail_online: String,
+        #[content]
+        pub position_label: String,
+        #[content]
+        pub duration_label: String,
+        #[content]
+        pub mode_label: String,
+        /// Which playback-order icon and label the player controls should show.
+        pub play_mode: PlaybackMode,
+        /// Light/dark preference; System follows the platform setting.
+        pub appearance: Appearance,
+        /// Whether the desktop window uses the frameless integrated title bar.
+        pub borderless_window: bool,
+        /// Whether this platform supports toggling the desktop window chrome.
+        pub borderless_window_supported: bool,
+        /// Whether the main window is currently maximized.
+        pub window_maximized: bool,
+        /// Whether closing the main window minimizes to the system tray.
+        pub exit_minimize: bool,
+        /// True until the user chooses what closing the main window does.
+        pub exit_choice_pending: bool,
+        /// Whether the system tray and minimize-on-exit choice are available.
+        pub tray_supported: bool,
+        /// Preferred online audio quality; the gateway clamps it by membership.
+        pub online_quality: OnlineQuality,
+        #[content]
+        pub library_count: String,
+        #[content]
+        pub page_label: String,
+        #[content]
+        pub queue_count: String,
+        /// Current page of the playback queue (rendered at most 50 rows at a time).
+        #[content]
+        pub queue_page_label: String,
+        pub queue_has_prev: bool,
+        pub queue_has_next: bool,
+        #[content]
+        pub lyric_source: String,
+        #[content]
+        pub lyric_note: String,
+        /// Id of the active lyric line, used to scroll the lyrics view.
+        #[content]
+        pub current_lyric_id: String,
+        /// Increments whenever the active lyric line changes.
+        pub lyric_scroll_tick: i64,
+        /// Increments whenever a track is added to a playlist so an open
+        /// picker can close.
+        pub playlist_add_tick: i64,
+        /// JSON semantic palette derived from the current album artwork.
+        #[content]
+        pub palette: String,
+        pub progress: i64,
+        pub volume: i64,
+        pub playing: bool,
+        pub has_prev: bool,
+        pub has_next: bool,
+        /// Whether the local Luau plugin list is enabled.
+        pub lua_enabled: bool,
+        /// Header count label such as "3 个插件已安装".
+        #[content]
+        pub plugin_count: String,
+        #[content]
+        pub lua_status: String,
+        /// Output of the most recent Lua console evaluation.
+        #[content]
+        pub lua_console_output: String,
+        /// Active tab of the Lua console (console output or plugin logs).
+        pub lua_console_tab: ConsoleTab,
+        /// Captured `host.log` entries from enabled plugins.
+        #[content]
+        pub lua_console_logs: String,
+        /// Short feedback line for console actions (copy/clear/errors).
+        #[content]
+        pub lua_console_note: String,
+        /// First-run network access consent prompt for the next plugin.
+        pub plugin_consent_pending: bool,
+        #[content]
+        pub plugin_consent_id: String,
+        #[content]
+        pub plugin_consent_name: String,
+        #[content]
+        pub plugin_consent_meta: String,
+        /// Bullet list of allow-listed hosts, one per line.
+        #[content]
+        pub plugin_consent_hosts: String,
+        pub plugin_consent_storage: bool,
+        pub plugin_consent_allow: bool,
+        #[content]
+        pub plugin_dir: String,
+        /// Status line for the plugin store (idle hint, refreshing, result or error).
+        #[content]
+        pub plugin_store_status: String,
+        pub plugin_store_busy: bool,
+        /// One-shot result line for plugin management actions (for example an uninstall).
+        #[content]
+        pub plugin_note: String,
+        #[content]
+        pub online_status: String,
+        /// Whether the enabled online gateway reports a signed-in account.
+        pub online_logged_in: bool,
+        #[content]
+        pub online_account: String,
+        /// QR sign-in state: "idle", "loading", "waiting", "scanned",
+        /// "expired", "success" or "error".
+        #[content]
+        pub qr_state: String,
+        #[content]
+        pub qr_status: String,
+        pub qr_has_image: bool,
+        pub qr_image: MediaSource,
+        /// Display name of the active online source, taken from its plugin's
+        /// `describe` response (empty when no source is available).
+        #[content]
+        pub online_provider: String,
+        /// Whether the active provider declares QR sign-in support.
+        pub online_qr_supported: bool,
+        /// Whether the active provider declares cookie sign-in support.
+        pub online_cookie_supported: bool,
+        /// The resolved application data directory shown on 设置 → 存储.
+        #[content]
+        pub data_dir: String,
+        /// Build platform label, e.g. "Windows x64" or "Android arm64".
+        #[content]
+        pub platform_label: String,
+        /// True on Android builds, where the library folder is chosen through
+        /// the system folder picker (SAF).
+        pub storage_android: bool,
+        /// Result line for the About page update check (idle, checking,
+        /// newest release comparison or a failure summary).
+        #[content]
+        pub update_note: String,
+        /// Result line for the About page diagnostic log export (path or error).
+        #[content]
+        pub log_export_note: String,
+        /// Monotonic backend revision this snapshot was built from.
+        ///
+        /// The CLI's outer `revision` is Bern's own publication counter; this
+        /// field is the authority revision of the shared backend library.
+        pub backend_revision: i64,
+    }
+
+    #[commands]
+    pub trait Commands {
+        /// Switch the visible page.
+        fn go(&mut self, page: Page) -> Result<(), CommandError>;
+        /// Return one level: album/artist -> library, playlist detail -> playlists.
+        fn back(&mut self) -> Result<(), CommandError>;
+        fn set_library_tab(&mut self, tab: LibraryTab) -> Result<(), CommandError>;
+        fn set_search_tab(&mut self, tab: SearchTab) -> Result<(), CommandError>;
+        fn set_sort(&mut self, key: SortKey) -> Result<(), CommandError>;
+        fn set_settings_section(&mut self, section: SettingsSection) -> Result<(), CommandError>;
+        /// Choose a light/dark appearance or follow the system setting.
+        fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError>;
+        /// Switch between the frameless integrated window chrome and the native frame.
+        fn set_borderless_window(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Minimize the main window.
+        fn window_minimize(&mut self) -> Result<(), CommandError>;
+        /// Toggle the main window between maximized and restored.
+        fn window_toggle_maximize(&mut self) -> Result<(), CommandError>;
+        /// Close the main window, honoring the exit behavior.
+        fn window_close_main(&mut self) -> Result<(), CommandError>;
+        /// Choose whether closing the main window minimizes to the tray or quits.
+        fn set_exit_minimize(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Dismiss the first-exit prompt and bring the main window back.
+        fn cancel_exit_prompt(&mut self) -> Result<(), CommandError>;
+        /// Choose the preferred online audio quality (clamped by account membership).
+        fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError>;
+        /// Start scanning a folder in the background. An empty folder means the default music folder.
+        fn scan(&mut self, folder: String) -> Result<(), CommandError>;
+        /// Start scanning a folder picked by the system folder picker (SAF on Android).
+        fn scan_document(&mut self, folder: MediaSource) -> Result<(), CommandError>;
+        /// Scan the folder the engine already holds.
+        fn rescan(&mut self) -> Result<(), CommandError>;
+        fn search(&mut self, query: String) -> Result<(), CommandError>;
+        fn clear_search(&mut self) -> Result<(), CommandError>;
+        fn next_page(&mut self) -> Result<(), CommandError>;
+        fn previous_page(&mut self) -> Result<(), CommandError>;
+        /// Play the selected tracks in list order.
+        fn play(&mut self, ids: Vec<String>) -> Result<(), CommandError>;
+        /// Play one row of the current list, queuing the whole visible list.
+        fn play_track(&mut self, id: String) -> Result<(), CommandError>;
+        /// Append one local track to the playback queue without replacing it.
+        fn add_to_queue(&mut self, id: String) -> Result<(), CommandError>;
+        /// Play every track of one album, in track order.
+        fn play_album(&mut self, album: String) -> Result<(), CommandError>;
+        /// Play all currently filtered tracks from the first one.
+        fn play_first(&mut self) -> Result<(), CommandError>;
+        /// Play one of the recently played tracks, queuing the recent list.
+        fn play_recent(&mut self, id: String) -> Result<(), CommandError>;
+        /// Play all albums in one daily recommendation group
+        /// (recent, rediscover, favorite or explore).
+        fn play_recommendation_group(&mut self, category: String) -> Result<(), CommandError>;
+        fn toggle_favorite(&mut self, id: String) -> Result<(), CommandError>;
+        /// Show the source details panel for a track row.
+        fn open_source_detail(&mut self, id: String) -> Result<(), CommandError>;
+        fn close_source_detail(&mut self) -> Result<(), CommandError>;
+        fn open_album(&mut self, album: String) -> Result<(), CommandError>;
+        fn open_artist(&mut self, artist: String) -> Result<(), CommandError>;
+        fn create_playlist(&mut self, name: String) -> Result<(), CommandError>;
+        fn open_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn rename_playlist(&mut self, id: String, name: String) -> Result<(), CommandError>;
+        fn delete_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn play_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        fn add_current_to_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        /// Add one specific local track to a playlist.
+        fn add_track_to_playlist(
+            &mut self,
+            id: String,
+            track_id: String,
+        ) -> Result<(), CommandError>;
+        fn remove_from_playlist(
+            &mut self,
+            id: String,
+            track_id: String,
+        ) -> Result<(), CommandError>;
+        /// Move a track inside a playlist by -1 (up) or +1 (down).
+        fn move_playlist_track(
+            &mut self,
+            id: String,
+            track_id: String,
+            delta: i64,
+        ) -> Result<(), CommandError>;
+        /// Reorder the playback queue by title or artist. The current track keeps playing.
+        fn sort_queue(&mut self, key: SortKey) -> Result<(), CommandError>;
+        fn play_queue_at(&mut self, position: i64) -> Result<(), CommandError>;
+        fn remove_queue_at(&mut self, position: i64) -> Result<(), CommandError>;
+        fn move_queue_at(&mut self, position: i64, delta: i64) -> Result<(), CommandError>;
+        /// Move a queue item from one zero-based index to another.
+        fn reorder_queue(&mut self, from: i64, to: i64) -> Result<(), CommandError>;
+        /// Move an item inside the currently rendered queue page; indices are
+        /// page-local and the backend adds the page offset.
+        fn reorder_queue_page(&mut self, from: i64, to: i64) -> Result<(), CommandError>;
+        fn queue_previous_page(&mut self) -> Result<(), CommandError>;
+        fn queue_next_page(&mut self) -> Result<(), CommandError>;
+        /// Move a playlist item from one zero-based index to another.
+        fn reorder_playlist(&mut self, id: String, from: i64, to: i64) -> Result<(), CommandError>;
+        fn toggle_pause(&mut self) -> Result<(), CommandError>;
+        fn next_track(&mut self) -> Result<(), CommandError>;
+        fn previous_track(&mut self) -> Result<(), CommandError>;
+        fn cycle_mode(&mut self) -> Result<(), CommandError>;
+        /// Seek to a position measured in thousandths of the track duration.
+        fn seek(&mut self, permille: i64) -> Result<(), CommandError>;
+        /// Report whether the user is dragging/scrolling the lyrics list by
+        /// hand. True pauses auto-follow; false schedules a delayed resume.
+        fn set_lyrics_browsing(&mut self, browsing: bool) -> Result<(), CommandError>;
+        /// Resume lyric auto-follow and re-centre the current lyric line.
+        fn follow_lyrics(&mut self) -> Result<(), CommandError>;
+        fn set_volume(&mut self, percent: i64) -> Result<(), CommandError>;
+        /// Turn the local Luau plugin loader on or off.
+        fn set_lua(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Scan the local plugin folder again while the Lua switch is on.
+        fn reload_plugins(&mut self) -> Result<(), CommandError>;
+        /// Enable or disable one installed plugin without removing its files.
+        fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
+        /// Remove an installed plugin folder and its isolated plugin data, then rescan.
+        fn uninstall_plugin(&mut self, id: String) -> Result<(), CommandError>;
+        /// Change the "allow network access" switch inside the consent prompt
+        /// without saving the decision yet.
+        fn set_plugin_consent_allow(&mut self, allow: bool) -> Result<(), CommandError>;
+        /// Close the current network consent prompt, persisting the selected
+        /// allow/deny choice and continuing with the next pending plugin.
+        fn confirm_plugin_consent(&mut self) -> Result<(), CommandError>;
+        /// Re-open the network consent prompt for an already installed plugin
+        /// (for example after the user previously denied network access).
+        fn open_plugin_consent(&mut self, id: String) -> Result<(), CommandError>;
+        /// Fetch the plugin index from the official plugin repository in the
+        /// background; rows and status land in the snapshot.
+        fn refresh_plugin_store(&mut self) -> Result<(), CommandError>;
+        /// Download, validate and install one plugin from the fetched store
+        /// index in the background, then rescan installed plugins.
+        fn install_store_plugin(&mut self, id: String) -> Result<(), CommandError>;
+        /// Evaluate a Lua snippet (or a `/` console command) in the first
+        /// enabled plugin's sandbox and store the printed/returned output in
+        /// `lua_console_output`.
+        fn run_lua_console(&mut self, code: String) -> Result<(), CommandError>;
+        /// Switch the console between the output and plugin-log views.
+        fn set_lua_console_tab(&mut self, tab: ConsoleTab) -> Result<(), CommandError>;
+        /// Drain newly captured `host.log` entries into `lua_console_logs`.
+        fn refresh_lua_logs(&mut self) -> Result<(), CommandError>;
+        /// Copy the active console view to the system clipboard.
+        fn copy_lua_console(&mut self) -> Result<(), CommandError>;
+        /// Clear the active console view.
+        fn clear_lua_console(&mut self) -> Result<(), CommandError>;
+        /// Search the enabled NetEase gateway (requires the Lua switch and an
+        /// enabled NetEase gateway plugin).
+        fn search_online(&mut self, query: String) -> Result<(), CommandError>;
+        /// Resolve one online result through its plugin at the selected quality,
+        /// cache the returned audio
+        /// stream locally, and play it through the backend audio worker.
+        fn play_online_track(&mut self, id: String) -> Result<(), CommandError>;
+        /// Download the currently playing online track at the selected quality
+        /// into the library folder. Unavailable when Lua plugins are off or
+        /// the current track is local.
+        fn download_current(&mut self) -> Result<(), CommandError>;
+        /// Sign in to the enabled NetEase gateway by pasting a web Cookie.
+        /// The value is forwarded to the plugin's own storage and never enters
+        /// a snapshot or event.
+        fn online_login(&mut self, cookie: String) -> Result<(), CommandError>;
+        /// Choose which enabled login-capable online plugin is used for
+        /// sign-in, session checks and account-bound sync.
+        fn select_online_gateway(&mut self, id: String) -> Result<(), CommandError>;
+        /// Log out of the NetEase gateway and clear the visible account mark.
+        fn online_logout(&mut self) -> Result<(), CommandError>;
+        /// Generate a new login QR code and start polling it in the background.
+        fn start_qr_login(&mut self) -> Result<(), CommandError>;
+        /// Stop polling the current login QR code and clear it.
+        fn cancel_qr_login(&mut self) -> Result<(), CommandError>;
+        /// Ask the gateway for its current account session (read-only).
+        fn refresh_online_session(&mut self) -> Result<(), CommandError>;
+        /// Fetch the newest published GitHub release in the background and
+        /// compare it with `current` (the running app version). The outcome
+        /// lands in `update_note`; no installer or auto-update is performed.
+        fn check_update(&mut self, current: String) -> Result<(), CommandError>;
+        /// Write a redacted diagnostic log (no cookies, tokens, URLs, account
+        /// names or personal paths) under the app logs directory.
+        fn export_error_log(&mut self, current: String) -> Result<(), CommandError>;
+    }
+}
