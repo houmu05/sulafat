@@ -1500,7 +1500,6 @@ fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let mut roots = rustls::RootCertStore::empty();
             let mut loaded = 0usize;
             for der in platform_root_ders() {
@@ -1514,9 +1513,13 @@ fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
             if loaded == 0 {
                 return Err("HTTPS transport failed: no system CA certificates found".into());
             }
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            // Only the `ring` provider feature is enabled, so the protocol
+            // version builder resolves/installs it without the deprecated
+            // process-default `default_provider()`/`builder()` pair.
+            let mut config =
+                rustls::ClientConfig::builder_with_protocol_versions(rustls::DEFAULT_VERSIONS)
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             Ok(Arc::new(config))
         })
