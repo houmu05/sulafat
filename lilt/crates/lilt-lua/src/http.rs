@@ -1382,27 +1382,41 @@ fn platform_root_ders() -> Vec<Vec<u8>> {
         "/etc/ssl/cert.pem",
         "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     ] {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        let mut certs = Vec::new();
-        for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
-            let Some(end) = block.find("-----END CERTIFICATE-----") else {
-                continue;
-            };
-            let encoded: Vec<u8> = block[..end]
-                .bytes()
-                .filter(|byte| !byte.is_ascii_whitespace())
-                .collect();
-            if let Ok(der) = crate::crypto::base64_decode(&encoded) {
-                certs.push(der);
-            }
-        }
+        let certs = parse_certificates(&bytes);
         if !certs.is_empty() {
             return certs;
         }
     }
     Vec::new()
+}
+
+/// Decode system root certificates that may be PEM bundles (Linux CA files,
+/// Android `cacerts/<hash>.0`) or a single raw DER certificate.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = bytes;
+    while let Some(start) = rest.windows(BEGIN.len()).position(|window| window == BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let Some(end) = after.windows(END.len()).position(|window| window == END) else {
+            break;
+        };
+        if let Ok(der) = crate::crypto::base64_decode(&after[..end])
+            && !der.is_empty()
+        {
+            certs.push(der);
+        }
+        rest = &after[end + END.len()..];
+    }
+    if certs.is_empty() && bytes.first() == Some(&0x30) {
+        certs.push(bytes.to_vec());
+    }
+    certs
 }
 
 #[cfg(windows)]
@@ -1481,10 +1495,8 @@ fn platform_root_ders() -> Vec<Vec<u8>> {
             if !path.is_file() {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path)
-                && !bytes.is_empty()
-            {
-                certs.push(bytes);
+            if let Ok(bytes) = std::fs::read(&path) {
+                certs.extend(parse_certificates(&bytes));
             }
         }
         if !certs.is_empty() {
@@ -2135,6 +2147,19 @@ mod tests {
         .expect("HTTPS request should succeed");
         println!("status={} bytes={}", response.status, response.body.len());
         assert!(response.status == 200 || response.status == 302 || response.status == 301);
+    }
+
+    #[test]
+    fn parse_certificates_reads_pem_bundles_and_raw_der() {
+        let der_one = vec![0x30, 0x03, 0x02, 0x01, 0x01];
+        let der_two = vec![0x30, 0x03, 0x02, 0x01, 0x02];
+        let pem = "# Android-style cacerts file\n-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMAMCAQI=\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            parse_certificates(pem.as_bytes()),
+            vec![der_one.clone(), der_two]
+        );
+        assert_eq!(parse_certificates(&der_one), vec![der_one]);
+        assert!(parse_certificates(b"not a certificate").is_empty());
     }
 
     #[cfg(any(windows, target_os = "linux"))]

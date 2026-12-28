@@ -4,6 +4,14 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-28 在线播放流式下载断点续传
+
+- [~] **[FIX-050] 在线播放中途断流 Range 续传重试**：`stream_online_media` 对可重试传输错误保留前缀并以 `Range` 续传（校验 206/Content-Range），最多 3 次；`stream_online_to_file` 传输错误最多重跑 3 次；本地错误/HTTP 状态/取消不重试；验证：真实 CDN 实测 Range 206、10 首下载成功，fmt/clippy、离线测试 **158 passed / 4 ignored**、Android check、cargo deny 通过；未复现 10054 本身与原生播放中断流注入验证。
+
+## 2026-12-28 修复 Android 在线请求证书加载
+
+- [~] **[FIX-049] Android 系统根证书按 PEM 解码**：`parse_certificates` 解析 PEM 证书块并回退原始 DER，Android `platform_root_ders` 正确解码 `cacerts/*.0` 系统根证书，修复 `host.http` 全部失败导致插件会话/搜索显示“上游请求失败”；验证：新增单测、fmt/clippy、离线测试 **157 passed / 4 ignored**、Android `cargo check`、`cargo deny check` 通过；未在 Android 真机验证在线请求恢复。
+
 ## 2026-12-28 发布 v0.4.1-alpha.6
 
 - [~] **发布 `v0.4.1-alpha.6`**：`lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.6`，刷新 `docs/BETA-RELEASE.md`；汇总 `FEAT-033`/`FEAT-034` 与 `FIX-034`–`FIX-047`。验证：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **156 passed / 4 ignored**、`cargo deny check`、Android `cargo check`、双端 `bern check` 通过、Windows 本机 live HTTPS 冒烟通过；本次发布仅版本/文档变更，未重跑本地打包与原生/真机测试，CI 产物待 tag 推送后构建。

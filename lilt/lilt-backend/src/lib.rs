@@ -59,6 +59,8 @@ const ONLINE_STREAM_MAX_BYTES: usize = stream_cache::SINGLE_TRACK_MAX_BYTES as u
 const ONLINE_START_BUFFER_MS: u64 = 10_000;
 const ONLINE_STREAM_FALLBACK_BYTES: u64 = 256 * 1024;
 const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
+const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
+const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
@@ -7191,6 +7193,37 @@ fn fetch_online_stream(
     resolve_online_stream(runtime, song, quality_key)
 }
 
+/// Transient transport failures worth retrying; local errors (disk, HTTP
+/// status, size caps, cancellation) are excluded.
+fn media_transport_retryable(error: &str) -> bool {
+    [
+        "HTTPS read failed",
+        "HTTPS write failed",
+        "HTTPS flush failed",
+        "HTTPS connect",
+        "unexpected end of HTTP response",
+        "connection closed inside chunked response body",
+        "connection closed after",
+        "HTTP transport failed",
+        "Android HTTPS",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+fn content_range_starts_at(value: Option<&str>, offset: u64) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let Some(rest) = value.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((start, _)) = rest.split_once('-') else {
+        return false;
+    };
+    start.trim().parse::<u64>().ok() == Some(offset)
+}
+
 /// Stream a resolved media URL directly to `destination` instead of buffering
 /// the whole track in memory; only a small chunk buffer is held at once.
 fn stream_online_to_file(
@@ -7199,32 +7232,53 @@ fn stream_online_to_file(
     destination: &Path,
 ) -> Result<(), String> {
     use std::io::Write;
-    let mut file =
-        fs::File::create(destination).map_err(|error| format!("无法写入下载文件：{error}"))?;
-    let outcome = lilt_lua::download_media_stream(
-        permissions,
-        &source.url,
-        source.headers.clone(),
-        ONLINE_STREAM_MAX_BYTES,
-        |status, _headers| {
-            if (200..300).contains(&status) {
-                Ok(())
-            } else {
-                Err(format!("媒体请求返回 HTTP {status}"))
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::File::create(destination)
+                .map_err(|error| format!("无法写入下载文件：{error}"))?;
+            let outcome = lilt_lua::download_media_stream(
+                permissions,
+                &source.url,
+                source.headers.clone(),
+                ONLINE_STREAM_MAX_BYTES,
+                |status, _headers| {
+                    if (200..300).contains(&status) {
+                        Ok(())
+                    } else {
+                        Err(format!("媒体请求返回 HTTP {status}"))
+                    }
+                },
+                |chunk| {
+                    file.write_all(chunk)
+                        .map_err(|error| format!("写入下载文件失败：{error}"))
+                },
+            );
+            if let Err(error) = outcome {
+                let _ = fs::remove_file(destination);
+                return Err(format!("音频下载失败：{error}"));
             }
-        },
-        |chunk| {
-            file.write_all(chunk)
-                .map_err(|error| format!("写入下载文件失败：{error}"))
-        },
-    );
-    if let Err(error) = outcome {
-        let _ = fs::remove_file(destination);
-        return Err(format!("音频下载失败：{error}"));
+            file.sync_all()
+                .map_err(|error| format!("刷新下载文件失败：{error}"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < ONLINE_MEDIA_ATTEMPTS
+                    && media_transport_retryable(&error.to_string()) =>
+            {
+                thread::sleep(Duration::from_millis(
+                    ONLINE_MEDIA_RETRY_DELAY_MS * u64::from(attempt),
+                ));
+            }
+            Err(error) => {
+                let _ = fs::remove_file(destination);
+                return Err(error);
+            }
+        }
     }
-    file.sync_all()
-        .map_err(|error| format!("刷新下载文件失败：{error}"))?;
-    Ok(())
 }
 
 fn online_start_buffer_bytes(song: &OnlineSong, source: &ResolvedOnlineStream) -> u64 {
@@ -7250,51 +7304,84 @@ fn stream_online_media(
 ) -> Result<(), String> {
     let cancel = writer.cancel_token();
     let mut written = 0u64;
-    let mut etag: Option<String> = None;
-    let mut last_modified: Option<String> = None;
-    let mut no_store = false;
-    let outcome = lilt_lua::download_media_stream(
-        permissions,
-        url,
-        headers,
-        ONLINE_STREAM_MAX_BYTES,
-        |status, response_headers| {
-            if cancel.is_cancelled() {
-                return Err("cancelled".into());
-            }
-            if !(200..300).contains(&status) {
-                return Err(format!("媒体请求返回 HTTP {status}"));
-            }
-            etag = response_headers.get("etag").cloned();
-            last_modified = response_headers.get("last-modified").cloned();
-            if response_headers
-                .get("cache-control")
-                .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"))
-            {
-                no_store = true;
-            }
-            Ok(())
-        },
-        |chunk| {
-            if cancel.is_cancelled() {
-                return Err("cancelled".into());
-            }
-            writer.write_chunk(chunk)?;
-            written = written.saturating_add(chunk.len() as u64);
-            gate.set_downloaded(written);
-            Ok(())
-        },
-    );
-    match outcome {
-        Ok(_) => {
-            writer.set_validators(etag, last_modified);
-            if no_store {
-                writer.mark_no_store();
-            }
-            Ok(())
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
         }
-        Err(_) if cancel.is_cancelled() => Err("cancelled".into()),
-        Err(error) => Err(format!("音频下载失败：{error}")),
+        let resuming = written > 0;
+        let expected_offset = written;
+        let mut attempt_headers = headers.clone();
+        if resuming {
+            attempt_headers.insert("Range".into(), format!("bytes={written}-"));
+        }
+        let mut attempt_etag: Option<String> = None;
+        let mut attempt_last_modified: Option<String> = None;
+        let mut attempt_no_store = false;
+        let outcome = lilt_lua::download_media_stream(
+            permissions,
+            url,
+            attempt_headers,
+            ONLINE_STREAM_MAX_BYTES,
+            |status, response_headers| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if resuming {
+                    if status != 206 {
+                        return Err(format!("媒体续传不受支持（HTTP {status}）"));
+                    }
+                    if !content_range_starts_at(
+                        response_headers.get("content-range").map(String::as_str),
+                        expected_offset,
+                    ) {
+                        return Err("媒体续传响应的 Content-Range 不匹配".into());
+                    }
+                } else if !(200..300).contains(&status) {
+                    return Err(format!("媒体请求返回 HTTP {status}"));
+                }
+                attempt_etag = response_headers.get("etag").cloned();
+                attempt_last_modified = response_headers.get("last-modified").cloned();
+                if response_headers
+                    .get("cache-control")
+                    .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"))
+                {
+                    attempt_no_store = true;
+                }
+                Ok(())
+            },
+            |chunk| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                writer.write_chunk(chunk)?;
+                written = written.saturating_add(chunk.len() as u64);
+                gate.set_downloaded(written);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(_) => {
+                writer.set_validators(attempt_etag, attempt_last_modified);
+                if attempt_no_store {
+                    writer.mark_no_store();
+                }
+                return Ok(());
+            }
+            Err(_) if cancel.is_cancelled() => return Err("cancelled".into()),
+            Err(error)
+                if attempt < ONLINE_MEDIA_ATTEMPTS
+                    && media_transport_retryable(&error.to_string()) =>
+            {
+                // Keep the written prefix and resume with Range so the
+                // decoder's growing file stays contiguous.
+                thread::sleep(Duration::from_millis(
+                    ONLINE_MEDIA_RETRY_DELAY_MS * u64::from(attempt),
+                ));
+            }
+            Err(error) => return Err(format!("音频下载失败：{error}")),
+        }
     }
 }
 
@@ -13975,6 +14062,32 @@ mod tests {
         let second = unique_download_path(&dir, "Artist - Song", "flac");
         assert_eq!(second.file_name().unwrap(), "Artist - Song (2).flac");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_retry_helpers_classify_transient_and_range_errors() {
+        assert!(media_transport_retryable(
+            "音频下载失败：network: HTTPS read failed: 远程主机强迫关闭了一个现有的连接。 (os error 10054)"
+        ));
+        assert!(media_transport_retryable(
+            "network: HTTPS connect to music.126.net:443 failed: timeout"
+        ));
+        assert!(media_transport_retryable(
+            "network: HTTP transport failed at receive: WinHTTP error 12002"
+        ));
+        assert!(!media_transport_retryable("媒体请求返回 HTTP 404"));
+        assert!(!media_transport_retryable("写入音频缓存失败：disk full"));
+        assert!(!media_transport_retryable("cancelled"));
+        assert!(content_range_starts_at(
+            Some("bytes 1000-6499052/6499053"),
+            1000
+        ));
+        assert!(!content_range_starts_at(
+            Some("bytes 0-6499052/6499053"),
+            1000
+        ));
+        assert!(!content_range_starts_at(None, 1000));
+        assert!(!content_range_starts_at(Some("bytes */6499053"), 0));
     }
 
     fn online_stream_test_song(duration_ms: u64) -> OnlineSong {

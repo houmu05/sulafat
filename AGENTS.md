@@ -15,6 +15,22 @@
 - **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 
+## 2026-12-28 在线播放流式下载断点续传
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-050] Windows 在线播放中途报 `decode failed: 音频下载失败：network: HTTPS read failed … os error 10054`，一次 CDN TCP 重置就整曲播放失败 → `stream_online_media` 对可重试传输错误最多尝试 3 次：保留已写前缀，以 `Range: bytes=<written>-` 请求续传，要求 206 且校验 `Content-Range` 起始偏移后追加到同一缓存文件（非 206/范围不符即失败，避免破坏正在解码的增长文件）；`stream_online_to_file` 对可重试传输错误最多重跑 3 次；本地磁盘错误、HTTP 非 2xx、取消均不重试；新增 `media_retry_helpers_classify_transient_and_range_errors` 单测（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：真实网易 CDN 实测 Range 请求返回 206 且 10 次整曲下载全部成功，离线 `cargo test --locked --offline --workspace` **158 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`、`cargo deny check` 通过；**未复现 10054 断流本身，也未在原生播放中注入断流验证续传恢复**）。
+
+## 2026-12-28 修复 Android 在线请求证书加载
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-049] Android `host.http` 全部请求失败、插件会话/搜索在诊断日志里只显示“上游请求失败” → `lilt-lua/http.rs` 新增 `parse_certificates`（解析 PEM 证书块，无 PEM 时回退原始 DER），Android `platform_root_ders` 从 `/apex/com.android.conscrypt/cacerts`、`/apex/com.android.runtime/etc/security/cacerts`、`/system/etc/security/cacerts` 读取系统根证书并按 PEM 解码为 DER（原先直接把 AOSP `cacerts/*.0` 的 PEM 文本当 DER，导致 `RootCertStore` 加载 0 张证书、`tls_config` 返回 “no system CA certificates found”，插件 `wire.lua` 把传输失败折叠为 `Request failed`，应用显示“上游请求失败”）；Linux CA bundle 复用同一解析器（影响范围：`lilt/crates/lilt-lua/src/http.rs`；验证口径：新增 `parse_certificates_reads_pem_bundles_and_raw_der` 单测通过、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **157 passed / 4 ignored**、Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`、`cargo deny check` 通过；**未在 Android 真机验证在线请求恢复**）。
+
 ## 2026-12-28 发布 v0.4.1-alpha.6
 
 **新增功能**
@@ -239,7 +255,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 
 ## 7. 测试与验证口径
 
-- 当前基线（v0.4.1-alpha.6 / FIX-034–FIX-047、FEAT-033/034 后）：离线 `cargo test --locked --offline --workspace` **156 passed / 4 ignored**（audio 5、backend 86、core 4、domain 5、lua 56 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）、`cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（需 NDK clang 在 PATH / `CC_aarch64_linux_android`）全通过。`bern check --target windows` 与 `--target android` 均 **49 components / 3 windows**；Windows 本机 `cargo test -p lilt-lua --lib live_https_permission_smoke -- --ignored --nocapture`（music.163.com，固定 IP 直连 rustls）**1 passed（status=200）**；Windows release 构建上一次在 FEAT-030 轮验证通过（本轮未重跑打包，UI 改动待预览确认）。
+- 当前基线（v0.4.1-alpha.6 / FIX-050 后）：离线 `cargo test --locked --offline --workspace` **158 passed / 4 ignored**（audio 5、backend 87、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）、`cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（需 NDK clang 在 PATH / `CC_aarch64_linux_android`）全通过。`bern check --target windows` 与 `--target android` 均 **49 components / 3 windows**；Windows 本机 `cargo test -p lilt-lua --lib live_https_permission_smoke -- --ignored --nocapture`（music.163.com，固定 IP 直连 rustls）**1 passed（status=200）**；Windows release 构建上一次在 FEAT-030 轮验证通过（本轮未重跑打包，UI 改动待预览确认）。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；`LILT_BILIBILI_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture`；网络/Schannel 需要正常权限进程。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要读取 Lazer 的 `lua_plugin_data`。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”；未验证项写进 `TODO.md` 与 §5。界面截图放 `artifacts/`（只保留最新批次或按需清理）；冒烟与测试使用独立临时数据目录和短 ASCII 路径。
 - 许可证核验口径：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`），`cargo metadata --no-deps` 中 7 个 workspace 包许可均为 `GPL-3.0-or-later`。历史验证细节见 `docs/HISTORY.md`。
