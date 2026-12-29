@@ -59,8 +59,7 @@ root = "app"
 platform = "windows"
 frontends = ["xaml-islands"]
 channels = ["ipc"]
-# Standard per-user Windows Installer package (.msi) plus portable .zip.
-installer = "msi"
+installer = "exe"
 
 [targets.linux]
 platform = "linux"

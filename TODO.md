@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 Windows 回滚为仅 setup.exe 安装包
+
+- [~] **[FIX-062] Windows 恢复仅 setup.exe 安装包（撤销 FEAT-037）**：`lilt/Bern.toml` 恢复 `installer = "exe"`；CI Windows job 恢复检测/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP，移除 MSI 打包、上传与发布说明条目。验证：工作流 YAML 解析与 `bern check --target windows` 通过；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`（6,018,048 字节）与同名 ZIP；**未触发 CI，未安装实测 setup.exe**。
+
 ## 2026-12-29 发布 v0.4.2-alpha.1
 
 - [~] **发布 `v0.4.2-alpha.1`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-alpha.1`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.1-alpha.8` 起的 commit 生成（仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FEAT-037` 与 `FIX-060`/`FIX-061`。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，新附注标签创建于升版提交，CI 产物待 tag 推送后构建。
@@ -129,8 +133,8 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 MSI/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-alpha.1` 已打 tag（CI 产物待构建完成）。
-- [~] MSI 安装器：`lilt/Bern.toml` 已改用 `installer = "msi"`，Windows 工作流改为产出/上传 `Sulafat-<version>-windows-x64.msi` 并保留便携 ZIP（FEAT-037）；本机已成功构建 `Lilt-0.4.1-alpha.8-windows-x64.msi`，待 `v0.4.2-alpha.1` CI 构建与安装测试验证。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-alpha.1` 已打 tag（CI 产物待构建完成）。
+- [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
 - [ ] 将页面/冒烟测试进一步自动化；若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
