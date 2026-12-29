@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 发布 v0.4.1-alpha.8
+
+- [~] **发布 `v0.4.1-alpha.8`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.8`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.1-alpha.7` 起的 commit 生成（仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FIX-056`–`FIX-059`。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，新附注标签创建于升版提交，CI 产物待 tag 推送后构建。
+
 ## 2026-12-29 拆分持久缓存/传输上限与续传一致性校验
 
 - [~] **[FIX-057] 拆分 48 MiB 持久缓存准入与传输硬上限**：`PERSISTENT_TRACK_MAX_BYTES` 48 MiB 仅管持久缓存准入/预留，`ONLINE_STREAM_TRANSFER_MAX_BYTES` 512 MiB 为传输硬上限；已知超限曲目走 `SessionSpool`，大小未知时写入超限后 `mark_no_store()` 不提交、播放结束后清理；首缓冲上限与下载到曲库同步使用 512 MiB。验证：新增 `oversized_expected_tracks_use_session_spool` 与缓冲断言，离线 **169 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check` 通过；未真实长曲/Hi-Res 或 Android 真机实测。
@@ -112,7 +116,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.7` 已打 tag（CI 产物待构建完成）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.8` 已打 tag（CI 产物待构建完成）。
 - [ ] MSI 安装器：当前用 Bern 原生 `setup.exe`（`installer = "exe"`）；MSI 此前在中文路径工作区因 makecab DDF 编码与 MSI 1631 失败，需在 ASCII 构建目录复查。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。

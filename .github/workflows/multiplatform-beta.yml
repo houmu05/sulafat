@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.1-alpha.7)
+        description: Release version label (for example 0.4.1-alpha.8)
         required: true
-        default: 0.4.1-alpha.7
+        default: 0.4.1-alpha.8
         type: string
   push:
     tags:
@@ -415,16 +415,12 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- **网络设置分区**：设置新增独立「网络」分区，设置总览显示「网络」卡片，并将「允许 Fake-IP」开关从存储页迁入网络页。"
-          echo "- **曲库重复歌曲检测**：扫描时先按文件大小分组，仅对同大小音频计算 SHA-256 内容哈希；文件名不同但内容相同的歌曲在设置→存储列出，默认保留文件名最干净的一首，可选择保留或移入系统回收站（可恢复）。"
+          echo "- 无"
           echo "### Bug 修复"
           echo
-          echo "- Android 系统根证书按 PEM 解码，修复插件在线请求证书加载失败。"
-          echo "- 在线播放流式下载支持 Range 断点续传重试，缓解 CDN TCP 重置导致的整曲播放失败。"
-          echo "- Linux 默认曲库目录跟随 XDG 本地化用户目录（\`XDG_MUSIC_DIR\` / \`user-dirs.dirs\`，回退 \`~/Music\`）。"
-          echo "- Flatpak 默认命令与桌面入口改为 GUI（保留 CLI 子命令），补充托盘 D-Bus 权限并升级到 GNOME 50 runtime。"
-          echo "- 修复 Linux Flatpak 浏览界面偶发 SIGSEGV：vendored \`bern-gtk\` 在 \`LazyGrid\`/\`LazyRow\` 的 \`dispose()\` 解除延迟释放队列残留子控件，Linux 构建由 cargo wrapper 注入补丁。"
-          echo "- 本地曲目缺失封面/歌词的在线补全改为多查询分页收集候选（最多 90 条）并严格匹配，避免被前页翻唱/Live 结果遮挡。"
+          echo "- 在线播放缓存迁至平台缓存目录，Android 系统备份不再打包缓存；启动清理旧缓存目录并自动回收被系统清理后的失效缓存条目。"
+          echo "- 拆分单曲持久缓存准入上限（48 MiB）与传输硬上限（512 MiB）：长曲/Hi-Res 超限时改走临时播放缓存，不再因 48 MiB 截断失败。"
+          echo "- 在线播放断点续传增加 ETag/Last-Modified/\`If-Range\` 与 \`Content-Range\`/总长度一致性校验，远端内容变化时不再拼接损坏缓存，且不截断正在解码的文件。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
