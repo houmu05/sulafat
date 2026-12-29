@@ -56,7 +56,7 @@ const MAX_SEARCH_CARDS: usize = 12;
 const MAX_RECENT: usize = 50;
 const MAX_RECENT_CARDS: usize = 6;
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "wav", "ogg", "oga", "m4a", "aac"];
-const ONLINE_STREAM_MAX_BYTES: usize = stream_cache::SINGLE_TRACK_MAX_BYTES as usize;
+const ONLINE_STREAM_TRANSFER_MAX_BYTES: usize = 512 * 1024 * 1024;
 const ONLINE_START_BUFFER_MS: u64 = 10_000;
 const ONLINE_STREAM_FALLBACK_BYTES: u64 = 256 * 1024;
 const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
@@ -760,6 +760,36 @@ fn data_dir() -> PathBuf {
         let _ = DATA_DIR.set(resolved.clone());
     }
     resolved
+}
+
+fn resolve_cache_root(
+    data: &Path,
+    data_dir_override: bool,
+    platform_cache: Option<PathBuf>,
+) -> PathBuf {
+    if !data_dir_override && let Some(cache) = platform_cache {
+        return cache;
+    }
+    data.join("cache")
+}
+
+/// Root for regenerable data (online stream cache, spool, SAF materialization).
+/// On Android this is the app cache directory, which the system backup and
+/// device transfer exclude; `LILT_DATA_DIR` keeps isolated instances inside
+/// their redirected directory.
+fn cache_root() -> PathBuf {
+    let data_override = std::env::var_os("LILT_DATA_DIR").is_some_and(|v| !v.is_empty());
+    resolve_cache_root(&data_dir(), data_override, bern::storage::cache_dir())
+}
+
+fn migrate_legacy_stream_dirs(data: &Path, cache: &Path) {
+    for name in ["streams", "spool"] {
+        let legacy = data.join(name);
+        let target = cache.join(name);
+        if legacy != target {
+            let _ = fs::remove_dir_all(&legacy);
+        }
+    }
 }
 
 fn resolve_data_dir() -> PathBuf {
@@ -2409,7 +2439,9 @@ impl Backend {
         }
         self.persist = load_persist();
         self.recommendation = RecommendationStore::load(&recommendation_path());
-        self.stream_cache = Some(StreamCache::new(&data_dir()));
+        let cache = cache_root();
+        migrate_legacy_stream_dirs(&data_dir(), &cache);
+        self.stream_cache = Some(StreamCache::new(&cache));
         self.favorites = self.persist.favorites.iter().cloned().collect();
         self.restore_queue_from_persist();
         if let Some(folder) = self.persist.library_folder.clone() {
@@ -7461,17 +7493,105 @@ fn media_transport_retryable(error: &str) -> bool {
     .any(|needle| error.contains(needle))
 }
 
-fn content_range_starts_at(value: Option<&str>, offset: u64) -> bool {
+fn content_range_matches(value: Option<&str>, offset: u64, expected_total: Option<u64>) -> bool {
     let Some(value) = value else {
         return false;
     };
     let Some(rest) = value.trim().strip_prefix("bytes ") else {
         return false;
     };
-    let Some((start, _)) = rest.split_once('-') else {
+    let Some((range, total)) = rest.split_once('/') else {
         return false;
     };
-    start.trim().parse::<u64>().ok() == Some(offset)
+    let Some((start, end)) = range.split_once('-') else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (start.trim().parse::<u64>(), end.trim().parse::<u64>()) else {
+        return false;
+    };
+    if start != offset || end < start {
+        return false;
+    }
+    let total = total.trim();
+    if total == "*" {
+        return expected_total.is_none();
+    }
+    let Ok(total) = total.parse::<u64>() else {
+        return false;
+    };
+    end < total && expected_total.is_none_or(|expected| expected == total)
+}
+
+fn header_trimmed<'a>(headers: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    headers
+        .get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn strong_etag(etag: Option<&str>) -> Option<&str> {
+    let etag = etag?.trim();
+    if etag.is_empty()
+        || etag
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"W/"))
+    {
+        None
+    } else {
+        Some(etag)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StreamResumeState {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total_bytes: Option<u64>,
+}
+
+impl StreamResumeState {
+    fn from_response_headers(headers: &BTreeMap<String, String>) -> Self {
+        Self {
+            etag: header_trimmed(headers, "etag").map(str::to_string),
+            last_modified: header_trimmed(headers, "last-modified").map(str::to_string),
+            total_bytes: header_trimmed(headers, "content-length")
+                .and_then(|value| value.parse().ok()),
+        }
+    }
+
+    fn if_range(&self) -> Option<String> {
+        if let Some(etag) = strong_etag(self.etag.as_deref()) {
+            return Some(etag.to_string());
+        }
+        self.last_modified.clone()
+    }
+
+    fn verify_resume(&self, headers: &BTreeMap<String, String>) -> Result<(), String> {
+        let etag = header_trimmed(headers, "etag");
+        let last_modified = header_trimmed(headers, "last-modified");
+        let etag_match = match (self.etag.as_deref(), etag) {
+            (Some(expected), Some(actual)) => Some(expected == actual),
+            _ => None,
+        };
+        let last_modified_match = match (self.last_modified.as_deref(), last_modified) {
+            (Some(expected), Some(actual)) => Some(expected == actual),
+            _ => None,
+        };
+        if etag_match == Some(false) || last_modified_match == Some(false) {
+            return Err("媒体内容已变更，无法续传".into());
+        }
+        if self.etag.is_some() || self.last_modified.is_some() {
+            if etag_match == Some(true) || last_modified_match == Some(true) {
+                Ok(())
+            } else {
+                Err("媒体续传响应缺少一致的 ETag/Last-Modified".into())
+            }
+        } else {
+            Err("媒体缺少可校验的 ETag/Last-Modified，无法续传".into())
+        }
+    }
 }
 
 /// Stream a resolved media URL directly to `destination` instead of buffering
@@ -7492,7 +7612,7 @@ fn stream_online_to_file(
                 permissions,
                 &source.url,
                 source.headers.clone(),
-                ONLINE_STREAM_MAX_BYTES,
+                ONLINE_STREAM_TRANSFER_MAX_BYTES,
                 |status, _headers| {
                     if (200..300).contains(&status) {
                         Ok(())
@@ -7541,7 +7661,7 @@ fn online_start_buffer_bytes(song: &OnlineSong, source: &ResolvedOnlineStream) -
     };
     estimate.clamp(
         ONLINE_STREAM_MIN_BUFFER_BYTES,
-        ONLINE_STREAM_MAX_BYTES as u64,
+        ONLINE_STREAM_TRANSFER_MAX_BYTES as u64,
     )
 }
 
@@ -7555,6 +7675,8 @@ fn stream_online_media(
     let cancel = writer.cancel_token();
     let mut written = 0u64;
     let mut attempt = 0u32;
+    let mut resume_state: Option<StreamResumeState> = None;
+    let mut no_store = false;
     loop {
         attempt += 1;
         if cancel.is_cancelled() {
@@ -7564,40 +7686,48 @@ fn stream_online_media(
         let expected_offset = written;
         let mut attempt_headers = headers.clone();
         if resuming {
+            let validator = resume_state
+                .as_ref()
+                .and_then(StreamResumeState::if_range)
+                .ok_or_else(|| "媒体缺少可校验的 ETag/Last-Modified，无法安全续传".to_string())?;
             attempt_headers.insert("Range".into(), format!("bytes={written}-"));
+            attempt_headers.insert("If-Range".into(), validator);
         }
-        let mut attempt_etag: Option<String> = None;
-        let mut attempt_last_modified: Option<String> = None;
-        let mut attempt_no_store = false;
         let outcome = lilt_lua::download_media_stream(
             permissions,
             url,
             attempt_headers,
-            ONLINE_STREAM_MAX_BYTES,
+            ONLINE_STREAM_TRANSFER_MAX_BYTES,
             |status, response_headers| {
                 if cancel.is_cancelled() {
                     return Err("cancelled".into());
                 }
                 if resuming {
                     if status != 206 {
-                        return Err(format!("媒体续传不受支持（HTTP {status}）"));
+                        return Err(format!("媒体资源已变更或续传不受支持（HTTP {status}）"));
                     }
-                    if !content_range_starts_at(
+                    let state = resume_state
+                        .as_ref()
+                        .ok_or_else(|| "媒体续传缺少响应校验信息".to_string())?;
+                    state.verify_resume(response_headers)?;
+                    if !content_range_matches(
                         response_headers.get("content-range").map(String::as_str),
                         expected_offset,
+                        state.total_bytes,
                     ) {
                         return Err("媒体续传响应的 Content-Range 不匹配".into());
                     }
                 } else if !(200..300).contains(&status) {
                     return Err(format!("媒体请求返回 HTTP {status}"));
                 }
-                attempt_etag = response_headers.get("etag").cloned();
-                attempt_last_modified = response_headers.get("last-modified").cloned();
+                if !resuming {
+                    resume_state = Some(StreamResumeState::from_response_headers(response_headers));
+                }
                 if response_headers
                     .get("cache-control")
                     .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"))
                 {
-                    attempt_no_store = true;
+                    no_store = true;
                 }
                 Ok(())
             },
@@ -7607,14 +7737,26 @@ fn stream_online_media(
                 }
                 writer.write_chunk(chunk)?;
                 written = written.saturating_add(chunk.len() as u64);
+                if writer.is_persistent() && written > stream_cache::PERSISTENT_TRACK_MAX_BYTES {
+                    writer.mark_no_store();
+                }
                 gate.set_downloaded(written);
                 Ok(())
             },
         );
         match outcome {
             Ok(_) => {
-                writer.set_validators(attempt_etag, attempt_last_modified);
-                if attempt_no_store {
+                if let Some(state) = &resume_state {
+                    if let Some(total) = state.total_bytes
+                        && written != total
+                    {
+                        return Err(format!(
+                            "音频下载不完整：已接收 {written} 字节，预期 {total} 字节"
+                        ));
+                    }
+                    writer.set_validators(state.etag.clone(), state.last_modified.clone());
+                }
+                if no_store {
                     writer.mark_no_store();
                 }
                 return Ok(());
@@ -7624,8 +7766,8 @@ fn stream_online_media(
                 if attempt < ONLINE_MEDIA_ATTEMPTS
                     && media_transport_retryable(&error.to_string()) =>
             {
-                // Keep the written prefix and resume with Range so the
-                // decoder's growing file stays contiguous.
+                // Keep the written prefix and resume with Range + If-Range so
+                // the decoder's growing file stays contiguous.
                 thread::sleep(Duration::from_millis(
                     ONLINE_MEDIA_RETRY_DELAY_MS * u64::from(attempt),
                 ));
@@ -7723,7 +7865,7 @@ fn online_play_audio_worker(
         &requested_quality,
         &actual_quality,
         &source.suffix,
-        source.storage_policy,
+        source.storage_policy.admit(source.size),
         cancel.clone(),
     )?;
     let data_path = prepared.data_path.clone();
@@ -11965,7 +12107,7 @@ fn local_file_path(id: &str) -> Option<PathBuf> {
 }
 
 fn materialize_document(url: &str) -> Result<PathBuf, CommandError> {
-    let cache_dir = data_dir().join("streams").join("saf");
+    let cache_dir = cache_root().join("streams").join("saf");
     materialize_document_to(&cache_dir, url)
 }
 
@@ -14835,16 +14977,98 @@ mod tests {
         assert!(!media_transport_retryable("媒体请求返回 HTTP 404"));
         assert!(!media_transport_retryable("写入音频缓存失败：disk full"));
         assert!(!media_transport_retryable("cancelled"));
-        assert!(content_range_starts_at(
+        assert!(!media_transport_retryable("媒体内容已变更，无法续传"));
+        assert!(content_range_matches(
             Some("bytes 1000-6499052/6499053"),
-            1000
+            1000,
+            Some(6499053)
         ));
-        assert!(!content_range_starts_at(
+        assert!(!content_range_matches(
             Some("bytes 0-6499052/6499053"),
-            1000
+            1000,
+            Some(6499053)
         ));
-        assert!(!content_range_starts_at(None, 1000));
-        assert!(!content_range_starts_at(Some("bytes */6499053"), 0));
+        assert!(!content_range_matches(
+            Some("bytes 1000-100/6499053"),
+            1000,
+            None
+        ));
+        assert!(!content_range_matches(
+            Some("bytes 1000-6499052/6499053"),
+            1000,
+            Some(6499052)
+        ));
+        assert!(!content_range_matches(
+            Some("bytes 1000-6499052/6499052"),
+            1000,
+            None
+        ));
+        assert!(content_range_matches(Some("bytes 0-10/*"), 0, None));
+        assert!(!content_range_matches(Some("bytes 0-10/*"), 0, Some(11)));
+        assert!(!content_range_matches(None, 1000, None));
+        assert!(!content_range_matches(Some("bytes */6499053"), 0, None));
+    }
+
+    #[test]
+    fn resume_validators_require_strong_match_and_reject_changed_content() {
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<BTreeMap<String, String>>()
+        };
+        let first = headers(&[
+            ("etag", "\"abc\""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("content-length", "100"),
+        ]);
+        let state = StreamResumeState::from_response_headers(&first);
+        assert_eq!(state.if_range().as_deref(), Some("\"abc\""));
+        assert_eq!(state.total_bytes, Some(100));
+        assert!(
+            state
+                .verify_resume(&headers(&[("etag", "\"abc\"")]))
+                .is_ok()
+        );
+        assert!(
+            state
+                .verify_resume(&headers(&[(
+                    "last-modified",
+                    "Wed, 21 Oct 2015 07:28:00 GMT"
+                )]))
+                .is_ok()
+        );
+        assert!(
+            state
+                .verify_resume(&headers(&[("etag", "\"def\"")]))
+                .is_err()
+        );
+        assert!(state.verify_resume(&headers(&[])).is_err());
+
+        let weak = StreamResumeState::from_response_headers(&headers(&[
+            ("etag", "W/\"abc\""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]));
+        assert_eq!(
+            weak.if_range().as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert!(
+            weak.verify_resume(&headers(&[("etag", "W/\"abc\"")]))
+                .is_ok()
+        );
+
+        let weak_only =
+            StreamResumeState::from_response_headers(&headers(&[("etag", "W/\"abc\"")]));
+        assert!(weak_only.if_range().is_none());
+        assert!(
+            weak_only
+                .verify_resume(&headers(&[("etag", "W/\"abc\"")]))
+                .is_ok()
+        );
+        let none = StreamResumeState::from_response_headers(&headers(&[]));
+        assert!(none.if_range().is_none());
+        assert!(none.verify_resume(&headers(&[])).is_err());
     }
 
     fn online_stream_test_song(duration_ms: u64) -> OnlineSong {
@@ -14898,7 +15122,7 @@ mod tests {
         let huge = online_stream_test_song(10_000);
         assert_eq!(
             online_start_buffer_bytes(&huge, &online_stream_test_source(900_000_000, 0)),
-            ONLINE_STREAM_MAX_BYTES as u64
+            ONLINE_STREAM_TRANSFER_MAX_BYTES as u64
         );
     }
 
@@ -14937,5 +15161,67 @@ mod tests {
         assert!(!complete.exists());
         assert!(!partial.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_root_prefers_platform_cache_unless_data_dir_is_overridden() {
+        let data = PathBuf::from("/data/lilt");
+        let platform = PathBuf::from("/cache/dev.lilt.player");
+        assert_eq!(
+            resolve_cache_root(&data, false, Some(platform.clone())),
+            platform
+        );
+        assert_eq!(
+            resolve_cache_root(&data, true, Some(platform)),
+            data.join("cache")
+        );
+        assert_eq!(resolve_cache_root(&data, false, None), data.join("cache"));
+    }
+
+    #[test]
+    fn legacy_stream_dirs_are_removed_when_cache_moves() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "lilt-cache-migrate-{}-{unique}",
+            std::process::id()
+        ));
+        let data = root.join("data");
+        let cache = root.join("cache");
+        fs::create_dir_all(data.join("streams").join("saf")).unwrap();
+        fs::create_dir_all(data.join("spool").join("netease")).unwrap();
+        fs::write(data.join("streams").join("saf").join("track.mp3"), b"old").unwrap();
+        fs::write(data.join("spool").join("netease").join("part.mp3"), b"old").unwrap();
+        fs::write(data.join("state.json"), b"{}").unwrap();
+        migrate_legacy_stream_dirs(&data, &cache);
+        assert!(!data.join("streams").exists());
+        assert!(!data.join("spool").exists());
+        assert!(data.join("state.json").is_file());
+
+        fs::create_dir_all(cache.join("streams").join("netease")).unwrap();
+        fs::write(
+            cache.join("streams").join("netease").join("keep.mp3"),
+            b"new",
+        )
+        .unwrap();
+        migrate_legacy_stream_dirs(&data, &cache);
+        assert!(
+            cache
+                .join("streams")
+                .join("netease")
+                .join("keep.mp3")
+                .is_file()
+        );
+        migrate_legacy_stream_dirs(&cache, &cache);
+        assert!(
+            cache
+                .join("streams")
+                .join("netease")
+                .join("keep.mp3")
+                .is_file()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

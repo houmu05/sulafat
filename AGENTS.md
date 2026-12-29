@@ -16,6 +16,31 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2026-12-29 在线缓存 P1/P2 待办入 TODO
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-059] 在线缓存 P1/P2 改造项只停留在分析对话、未进入任务清单 → 在 `TODO.md`「当前任务」新增 `### F. 在线缓存 P1 / P2（未开始）`，记录动态有效缓存上限、低存储保护与主动 trim、低资源运行时预算、设置页约可缓存曲目数文案、跨音质 `CacheGroupKey` 聚合淘汰、访问时间延迟写回、占用对账统计与备份瘦身后续，并同步重启基线为 169 passed / 4 ignored（影响范围：`TODO.md`；验证口径：仅文档更新，未改代码，未重跑构建测试）。
+
+## 2026-12-29 拆分持久缓存/传输上限与续传一致性校验
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-057] 单曲 48 MiB 同时充当持久缓存准入上限和传输硬上限，长曲/Hi-Res 超过 48 MiB 时播放与下载直接失败 → 拆为 `PERSISTENT_TRACK_MAX_BYTES`（48 MiB，仅用于持久缓存准入与配额预留，定义在 `stream_cache.rs`）与 `ONLINE_STREAM_TRANSFER_MAX_BYTES`（512 MiB，传输硬上限）；`StreamStoragePolicy::admit(expected_size)` 对已知超过持久上限的曲目改走 `SessionSpool`；大小未知时 `stream_online_media` 在累计写入超过持久上限后 `mark_no_store()`，播放结束后由最后一个租约释放清理；`online_start_buffer_bytes` 上限随传输硬上限，下载到曲库同样使用 512 MiB 传输上限（影响范围：`lilt/lilt-backend/src/{lib.rs,stream_cache.rs}`；验证口径：新增 `oversized_expected_tracks_use_session_spool` 单测并更新缓冲上限断言；离线 `cargo test --locked --offline --workspace` **169 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`）通过；**未用真实长曲/Hi-Res 实测流式播放与 spool 清理，未在 Android 真机验证**）。
+- [FIX-058] 断点续传只校验 206 与 `Content-Range` 起始偏移，远端内容变化时可能把新旧字节拼接并标记 Complete → 首次响应记录 ETag/Last-Modified/Content-Length（`StreamResumeState`）；续传请求带 `If-Range`（仅强 ETag 可用，弱 ETag 回退 Last-Modified；无可用校验器直接拒绝续传）；续传响应必须为 206、ETag/Last-Modified 与首次响应一致、`Content-Range` 起始/结束/总长度与预期一致，完成后校验已写字节数等于 Content-Length；不一致或返回 200 时直接失败，不截断/覆盖正在被解码的增长文件；`Cache-Control: no-store` 跨重试保留（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `resume_validators_require_strong_match_and_reject_changed_content` 单测并扩展 `media_retry_helpers_classify_transient_and_range_errors`；离线 `cargo test --locked --offline --workspace` **169 passed / 4 ignored**、fmt/clippy/deny 通过；**未做断流注入或真实 CDN 续传回归，未在 Android/Linux 实测**）。
+
+## 2026-12-29 在线缓存迁移到平台缓存目录（Android 备份瘦身）
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-056] Android 备份把在线流缓存整包打包（215 MB 备份来自 `Android/data/.../files/lilt/streams` 的无损 FLAC）→ `cache_root()` 优先 `bern::storage::cache_dir()`（Android 为系统 cache 目录，系统备份/换机迁移排除；Linux `$XDG_CACHE_HOME/dev.lilt.player`；Windows `%LOCALAPPDATA%\dev.lilt.player\Cache`），`LILT_DATA_DIR` 覆盖时落在其 `cache/` 下保持隔离；`StreamCache` 的 `streams/`、`spool/` 与 `materialize_document` 的 `streams/saf/` 改到 `cache_root()`；启动时 `migrate_legacy_stream_dirs` 删除旧 `<data>/streams`、`<data>/spool`（缓存可再生，`streams/saf` 会重新 materialize）；`stream_cache` 补外部清缓存自愈：lookup/prepare 清理文件缺失或大小不符的 Complete 条目并归还 `used_bytes`，`clear`/LRU 对已不存在文件也释放账目（影响范围：`lilt/lilt-backend/src/{lib.rs,stream_cache.rs}`；验证口径：新增 `cache_root_prefers_platform_cache_unless_data_dir_is_overridden`、`legacy_stream_dirs_are_removed_when_cache_moves`、`externally_removed_cache_files_are_reaped_and_reused`、`clear_releases_accounting_for_files_missing_on_disk` 单测，离线 `cargo test --locked --offline --workspace` **167 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，仅上游 duplicate 告警）通过；Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua` 使用 `.tools/android-ndk-r30` 的 API 28 clang wrapper 通过；**未在 Android 真机验证新缓存路径、系统备份排除与旧目录清理，也未重新生成 Android 备份确认体积；已导出的旧备份不会自动缩小**）。
+
 ## 2026-12-29 发布 v0.4.1-alpha.7
 
 **新增功能**
@@ -177,7 +202,7 @@ Player/
 - **清单/包**：Lazer schema 1 风格字段；**目录加载**，校验文件类型/数量（256）/大小（8 MiB 总量、2 MiB 单文件）/路径（200 字符）/软链接；允许包内 Lua 模块与文本资源；**不含 ZIP 安装器**。
 - **运行时**：入口只执行一次，返回 `{ call = function(operation, args) ... end }`；每插件独立 Luau VM；默认 250,000 预算单位（每回调 interrupt 计 1）+ 40s 墙钟 + 64 MiB 内存，超时后惰性重建 VM 并保留 storage/log；数据边界拒绝函数、非法键、NaN、超深嵌套与超表。
 - **离线 host**：`json/url/log/info/resource/storage/cookie/now/random_hex/sleep` 与 `crypto`（md5、sha1、sha256、hmac、AES-128/192/256 CBC+ECB + PKCS7、`rsa_modpow`、base64、xor、zlib）。
-- **受限网络 host**：`host.http` 仅 `https://`，按 manifest `permissions.network` 匹配 host+port 白名单，敏感头（Cookie/Authorization/X-Api-Key 等）仅发往首个显式网络主机所属 registrable domain，跨域剥离；公网后缀表覆盖常见 gTLD/两级 ccTLD 与免费托管域；DNS 一次解析并校验全部地址（默认拒绝非公网，Fake-IP 采用显式策略：存储页开关放行 198.18.0.0/15，或 `LILT_FAKE_IP_POLICY=deny|configured|allow_all` + `LILT_FAKE_IP_RANGES` 配置 CIDR；回环/私网/链路本地/CGNAT 始终拒绝）；直连时用已验证的固定 IP 建 TCP + rustls（Windows 系统 ROOT 证书库 / Android 系统 cacerts / Linux 系统 CA bundle），以原始域名做 SNI 与主机名校验；Windows/Android 检测到静态系统代理/PAC 时走 WinHTTP/HttpURLConnection（代理端解析域名，仍执行白名单、URL 校验与本地地址预检）；禁自动重定向；请求体 2 MiB / 响应体 8 MiB；过滤头并拒绝 CRLF 注入；单次 40s 预算 + 30s 接收超时。`download_media` 是仅后端可用的受限下载入口（音频缓存上限 48 MiB，下载流式写文件），支持流式回调 `download_media_stream`；`app_https_get` 仅访问应用固定域名（`api.github.com`/`raw.githubusercontent.com`），同样执行 DNS 预检。
+- **受限网络 host**：`host.http` 仅 `https://`，按 manifest `permissions.network` 匹配 host+port 白名单，敏感头（Cookie/Authorization/X-Api-Key 等）仅发往首个显式网络主机所属 registrable domain，跨域剥离；公网后缀表覆盖常见 gTLD/两级 ccTLD 与免费托管域；DNS 一次解析并校验全部地址（默认拒绝非公网，Fake-IP 采用显式策略：存储页开关放行 198.18.0.0/15，或 `LILT_FAKE_IP_POLICY=deny|configured|allow_all` + `LILT_FAKE_IP_RANGES` 配置 CIDR；回环/私网/链路本地/CGNAT 始终拒绝）；直连时用已验证的固定 IP 建 TCP + rustls（Windows 系统 ROOT 证书库 / Android 系统 cacerts / Linux 系统 CA bundle），以原始域名做 SNI 与主机名校验；Windows/Android 检测到静态系统代理/PAC 时走 WinHTTP/HttpURLConnection（代理端解析域名，仍执行白名单、URL 校验与本地地址预检）；禁自动重定向；请求体 2 MiB / 响应体 8 MiB；过滤头并拒绝 CRLF 注入；单次 40s 预算 + 30s 接收超时。`download_media` 是仅后端可用的受限下载入口（持久缓存准入上限 48 MiB、传输硬上限 512 MiB，下载流式写文件），支持流式回调 `download_media_stream`；`app_https_get` 仅访问应用固定域名（`api.github.com`/`raw.githubusercontent.com`），同样执行 DNS 预检。
 - **仍未实现**：ZIP 安装器、socket/WebSocket/timer/player/UI/data 授权、`host.add_setting`、KRC 解密；`search/lyrics/stream` 之外的写入类 provider 操作未接 UI。`scan_plugins` 在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`。
 - 参考取证与差距见 [`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)。
 
@@ -203,7 +228,8 @@ Player/
 ### 3.6 数据目录与环境变量
 
 - 数据目录：桌面 `%LOCALAPPDATA%\Lilt`；非 Windows 依次 `XDG_DATA_HOME/lilt`、`$HOME/.local/share/lilt`、`.lilt-data`；Android `external_files_dir()/lilt`；`LILT_DATA_DIR` 始终优先并重定向整个目录；`LILT_LIBRARY_DIR` 覆盖默认音乐文件夹，非 Android 默认音乐文件夹按 `XDG_MUSIC_DIR` → `user-dirs.dirs` 的 `XDG_MUSIC_DIR` → `$HOME/Music` 解析并优先已存在目录（Linux 本地化目录与 Flatpak `xdg-music` 授权）。
-- 目录内容：`state.json`（收藏/加入与收藏时间/最近播放/歌单/音量/外观/在线音质/播放模式/队列 `queue_tracks/queue_origins/queue_current/play_mode/queue_touched_at`/上次扫描文件夹/插件开关与网络授权/账户网关/退出最小化/无边框窗口/缓存上限 `cache_limit_mb`/Android SAF 下载文件夹 `download_folder`/Fake-IP 开关 `allow_fake_ip`/保留重复哈希 `kept_duplicate_hashes` 等；临时文件同步后原子替换，解析失败备份 `state.json.corrupt-*`）、`recommendation.json`（确定性每日推荐与曝光历史，不写 SQLite）、`diagnostics.report.txt`（导出错误日志；Android 成功导出到 SAF 时删除应用目录临时副本）、`covers/`（含 `online_*.jpg` 与本地曲目在线补全 `online_local_<key>.<ext>`）、`lyrics/online_local_<key>.json`（本地曲目在线补全歌词）、`streams/<provider>/<request-key>.<variant-key>.<suffix>` + sidecar `.meta`（FEAT-032/033：SHA-256 稳定键、状态 Writing/Complete/Invalid、默认配额桌面 512 MiB / Android 256 MiB 可在设置调整（256 MB–4 GB）、LRU、租约、取消、启动恢复清理，跳过 `streams/saf`）、`spool/<provider>/<nonce>.<suffix>`（非持久化临时）、`streams/saf/`（Android SAF 播放缓存）、`plugins/`、`plugin_data/<id>/storage.json`、`lua.enabled`。
+- 目录内容：`state.json`（收藏/加入与收藏时间/最近播放/歌单/音量/外观/在线音质/播放模式/队列 `queue_tracks/queue_origins/queue_current/play_mode/queue_touched_at`/上次扫描文件夹/插件开关与网络授权/账户网关/退出最小化/无边框窗口/缓存上限 `cache_limit_mb`/Android SAF 下载文件夹 `download_folder`/Fake-IP 开关 `allow_fake_ip`/保留重复哈希 `kept_duplicate_hashes` 等；临时文件同步后原子替换，解析失败备份 `state.json.corrupt-*`）、`recommendation.json`（确定性每日推荐与曝光历史，不写 SQLite）、`diagnostics.report.txt`（导出错误日志；Android 成功导出到 SAF 时删除应用目录临时副本）、`covers/`（含 `online_*.jpg` 与本地曲目在线补全 `online_local_<key>.<ext>`）、`lyrics/online_local_<key>.json`（本地曲目在线补全歌词）、`plugins/`、`plugin_data/<id>/storage.json`、`lua.enabled`。
+- **可再生缓存目录（FIX-056）**：`cache_root()` 优先 `bern::storage::cache_dir()`（Android 为应用内部 cache 目录，系统备份/换机迁移排除；Linux `$XDG_CACHE_HOME/dev.lilt.player`、Windows `%LOCALAPPDATA%\dev.lilt.player\Cache`），`LILT_DATA_DIR` 重定向时落在 `<data>/cache`；其中含 `streams/<provider>/<request-key>.<variant-key>.<suffix>` + sidecar `.meta`（FEAT-032/033：SHA-256 稳定键、状态 Writing/Complete/Invalid、默认配额桌面 512 MiB / Android 256 MiB 可在设置调整（256 MB–4 GB）、LRU、租约、取消、启动恢复清理，跳过 `streams/saf`）、`spool/<provider>/<nonce>.<suffix>`（非持久化临时）、`streams/saf/`（Android SAF 播放缓存；上述三目录均随缓存根目录迁移）。启动时删除旧 `<data>/streams`、`<data>/spool`；缓存文件被系统清理后 lookup/prepare/clear/LRU 会回收失效条目并归零账目。
 - **Android SAF**：通过系统文件夹选择器（`content://.../tree/...`，自动 `takePersistableUriPermission`）选择媒体库，无需 `all_files_access`/`MANAGE_EXTERNAL_STORAGE`：`LiltDraft.picked_folder: MediaSource` 经 `Button(pick:, files: "folder")` 返回，动作 `scan_document(folder: MediaSource)` 进入 `begin_scan`；tree URI 持久化在 `state.json` 的 `library_folder`；扫描用 `bern::files::walk` + `bern::files::open` 交给 lofty，播放时 `materialize_document` 流式复制到 `<data>/streams/saf/<hash>.<ext>`；SAF 下载导出暂不支持。设置/首页文案用快照 `platform_label` 与运行时 `data_dir`。
 - Lua `storage` 按插件隔离、1 MiB 上限；未声明 permission 时读静默、写报错。
 
@@ -226,7 +252,7 @@ Player/
 
 - **在线能力依赖外部插件**：应用默认不随包分发任何在线插件；纯本地模式不发起在线请求；本地与在线结果未做统一来源去重；写入类操作（歌单/收藏/评论/推荐等）未接 UI，界面只接公开搜索、歌词、取流与登录。
 - **登录与凭据**：真实二维码扫码端到端登录与会话识别未做完整联网实测；VIP/SVIP 音质提升仅由插件层联网探针验证，应用内下载/播放页未重新点击复查；短信/密码/导出 Cookie 未接界面。
-- **流缓存与在线播放**：FEAT-032 的 `stream_cache` 仅单测与编译验证，**未在原生窗口/真实在线音源实测**首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序与 Android `statvfs`/文件句柄；未重跑 `bern check` 与 release 打包。在线曲目不跨重启续播、不参与本地搜索/持久歌单；seek 到未下载位置等待顺序下载（无 Range 续传）；降级音质需 resolve 后按 `(requested,actual,suffix)` 精确复用；快路径仅接受 `actual_quality==requested_quality`。
+- **流缓存与在线播放**：FEAT-032 的 `stream_cache` 仅单测与编译验证，**未在原生窗口/真实在线音源实测**首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序与 Android `statvfs`/文件句柄；未重跑 `bern check` 与 release 打包；FIX-056 将 `streams`/`spool`/`streams/saf` 迁至平台缓存目录并清理旧目录，FIX-057 拆分持久准入 48 MiB/传输硬上限 512 MiB、FIX-058 补齐 ETag/Last-Modified/`If-Range` 续传校验，均未在真实长曲/断流注入或 Android 真机验证。在线曲目不跨重启续播、不参与本地搜索/持久歌单；seek 到未下载位置等待顺序下载（无 Range 续传）；降级音质需 resolve 后按 `(requested,actual,suffix)` 精确复用；快路径仅接受 `actual_quality==requested_quality`。
 - **外部文件打开（FEAT-016）**：需重新安装新版本 `setup.exe` 才会写入文件关联（便携 ZIP 不注册）；只消费 `file:` URL（Android `content:` 未接入）；外部文件仅会话保留；未做原生安装/点击实测。
 - **歌词视觉状态（FEAT-029，预览已确认）**：仅单测、`cargo check`/双端 `bern check`、Windows release 构建与静态预览图 `vibe_images/sulafat-now-playing-lyrics-states-preview.png` 验证，**未在原生窗口/Android 真机实测滚动动画、暂停恢复与布局**。
 - **网络与平台**：`host.http` 直连为固定 IP + rustls（Windows 系统 ROOT 证书库 / Android `cacerts` / Linux 系统 CA bundle），Windows/Android 静态系统代理或 PAC 时走 WinHTTP/HttpURLConnection（代理端解析域名，属信任边界；Windows proxy bypass 仍可能导致平台直连）；Fake-IP 默认拒绝，需在设置→存储打开 198.18.0.0/15 或通过 `LILT_FAKE_IP_POLICY`/`LILT_FAKE_IP_RANGES` 显式配置；Linux 传输仅在 WSL 单测/live 与 Windows 本机 live 冒烟验证，**未在 Linux 桌面应用内构建与播放实测**，且 Linux 仍不支持 `HTTPS_PROXY`；Android 直连 rustls 与 JNI `ProxySelector` 检测只通过编译校验，**未真机实测**。
@@ -306,7 +332,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 
 ## 7. 测试与验证口径
 
-- 当前基线（v0.4.1-alpha.7 / FIX-055 后）：离线 `cargo test --locked --offline --workspace` **163 passed / 4 ignored**（audio 5、backend 92、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）通过；Windows release 重构建并用真实网易云插件在隔离实例完成本地曲目补全实测（见 FIX-055）。此前基线的 Android `cargo check`、双端 `bern check --target windows` / `--target android`（49 components / 3 windows）与 Windows live HTTPS 冒烟保持为历史验证记录，本轮未重跑。
+- 当前基线（v0.4.1-alpha.7 / FIX-058 后）：离线 `cargo test --locked --offline --workspace` **169 passed / 4 ignored**（audio 5、backend 98、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）通过；Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）通过；Windows release 重构建并用真实网易云插件在隔离实例完成本地曲目补全实测（见 FIX-055）。双端 `bern check` 与 Windows live HTTPS 冒烟保持为历史验证记录，本轮未重跑。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；`LILT_BILIBILI_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture`；网络/Schannel 需要正常权限进程。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要读取 Lazer 的 `lua_plugin_data`。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”；未验证项写进 `TODO.md` 与 §5。界面截图放 `artifacts/`（只保留最新批次或按需清理）；冒烟与测试使用独立临时数据目录和短 ASCII 路径。
 - 许可证核验口径：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`），`cargo metadata --no-deps` 中 7 个 workspace 包许可均为 `GPL-3.0-or-later`。历史验证细节见 `docs/HISTORY.md`。
@@ -314,7 +340,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 ## 8. 上下文重启后的第一件事
 
 1. 先读本文件、[`TODO.md`](TODO.md)、当前 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；需要时再读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/UI-UX-PLAN.md`](docs/UI-UX-PLAN.md)、[`docs/PLUGINS-NETEASE.md`](docs/PLUGINS-NETEASE.md)、[`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)。**不要默认读取 `docs/HISTORY.md`**（仅在需要追溯旧变更时检索）。
-2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 163 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（49 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.1-alpha.7`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
+2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 169 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（49 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.1-alpha.7`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
 3. 开发调试：按 §6.2；应用与 CLI 从短 ASCII 目录运行，启动用 `UseShellExecute=false`；TEMP/TMP 不要过长。不要删除 `.tools/`。
 4. **下一步**：源码主线仍是 `lilt/` Rust + Bern 原生单二进制（无 WebView/Chromium/Node）；不把 Lua 子集称为“完整 Lazer 兼容”，闭源插件源码严禁打进包。当前任务见 [`TODO.md`](TODO.md)（含等待用户决定外观 DPI 与播放引擎方向、Android 真机验证、真实账号联网回归等）。
 

@@ -4,6 +4,15 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 拆分持久缓存/传输上限与续传一致性校验
+
+- [~] **[FIX-057] 拆分 48 MiB 持久缓存准入与传输硬上限**：`PERSISTENT_TRACK_MAX_BYTES` 48 MiB 仅管持久缓存准入/预留，`ONLINE_STREAM_TRANSFER_MAX_BYTES` 512 MiB 为传输硬上限；已知超限曲目走 `SessionSpool`，大小未知时写入超限后 `mark_no_store()` 不提交、播放结束后清理；首缓冲上限与下载到曲库同步使用 512 MiB。验证：新增 `oversized_expected_tracks_use_session_spool` 与缓冲断言，离线 **169 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check` 通过；未真实长曲/Hi-Res 或 Android 真机实测。
+- [~] **[FIX-058] 续传 ETag/Last-Modified/If-Range 一致性校验**：首次响应记录 ETag/Last-Modified/Content-Length；续传带 `If-Range`（强 ETag 优先，弱 ETag 回退 Last-Modified，无校验器拒绝续传），响应必须 206 且校验器与 `Content-Range`（起止与总长）一致，完成校验已写字节数；不一致/200 直接失败且不截断正在解码的文件。验证：新增 `resume_validators_require_strong_match_and_reject_changed_content` 并扩展续传辅助单测，离线 **169 passed / 4 ignored**、fmt/clippy/deny 通过；未做断流注入/真实 CDN 续传与 Android/Linux 实测。
+
+## 2026-12-29 在线缓存迁移到平台缓存目录（Android 备份瘦身）
+
+- [~] **[FIX-056] Android 备份打包在线缓存**：`cache_root()` 优先 `bern::storage::cache_dir()`（Android 系统 cache 目录、Linux `$XDG_CACHE_HOME/dev.lilt.player`、Windows `%LOCALAPPDATA%\dev.lilt.player\Cache`；`LILT_DATA_DIR` 覆盖时为 `<data>/cache`），`streams/`、`spool/`、`streams/saf/` 全部迁入；启动清理旧 `<data>/streams`、`<data>/spool`；`stream_cache` 对系统清除后缺失/大小不符条目在 lookup/prepare/clear/LRU 自愈并归还 `used_bytes`。验证：新增 4 个单测，离线 `cargo test --locked --offline --workspace` **167 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check`、Android 目标 `cargo check`（`.tools/android-ndk-r30`）通过；**未在 Android 真机验证缓存路径、系统备份排除与旧目录清理，未重新生成 Android 备份确认体积；旧备份不会自动缩小**。
+
 ## 2026-12-29 发布 v0.4.1-alpha.7
 
 - [~] **发布 `v0.4.1-alpha.7`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.7`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.1-alpha.6` 起的 commit 生成（仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FEAT-035`/`FEAT-036` 与 `FIX-049`–`FIX-055`。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，原 tag 移至升版提交并重新推送，CI 产物待 CI 构建完成。
@@ -78,7 +87,7 @@
 - [~] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）：已落地 FEAT-034/FIX-036/FIX-055，播放本地曲目缺封面或歌词时后台在线补全并缓存，关闭 Lua 隐藏；**Windows 真实网易云已实测；Android/Linux 与 `sulafat.bilibili` 未实测，未做全库批量预取**。
 - [ ] 在线歌词/封面来源回退（如第三方源）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消与缓存；保持「关掉插件 = 纯本地播放器」：中止在途请求、清空在线列表并断言零请求。
 - [~] Lua 插件宿主超时/并发：单次 call 有预算/墙钟与 VM 重建，但 `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`，无独立 worker/崩溃隔离。
-- [~] 流缓存 V1 仅单测与编译验证，待原生窗口/真实在线音源实机复核（首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序、Android `statvfs`）；仍缺队列内在线曲目跨重启续播与 V1.1 连续前缀 Range/ETag 续传。
+- [~] 流缓存 V1 仅单测与编译验证，待原生窗口/真实在线音源实机复核（首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序、Android `statvfs`）；缓存目录已迁平台 cache 目录（FIX-056），持久准入/传输上限已拆分（FIX-057），续传已加 ETag/If-Range 校验（FIX-058），均待真机与断流注入复核；仍缺队列内在线曲目跨重启续播。
 
 ### B. 原生体验收口
 
@@ -114,9 +123,20 @@
 - [ ] **外观 DPI 缩放**：Bern 0.7.1 无运行时 UI 缩放/字号缩放 API，系统 DPI 已自动跟随；是否接受仅“跟随系统”或改用分页/重载方案。
 - [ ] **播放引擎**：当前为本机 Rust 引擎（Symphonia 解码 + rubato 重采样 + cpal 输出），在线插件解析后走同一引擎；是否更换。
 
+### F. 在线缓存 P1 / P2（未开始）
+
+- [ ] **[P1] 动态有效缓存上限**：`effective_limit = min(user_limit, device_hard_cap, disk_budget)`，其中 `disk_budget = max(0, min(0.03 * free, free - reserve))`，不设最低保底（无法满足最低持久预算时禁用新持久缓存并回退 spool）；保留用户档位 `cache_limit_mb` 作为上限输入，`limit_bytes`/占用文案反映实际生效值。
+- [ ] **[P1] 低存储保护与主动 trim**：可用空间 < 512 MB 时有效上限 ≤ 64 MB、可用空间 < 5% 时只保留当前播放 spool；在启动、退后台/系统内存压力（Android `onTrimMemory` 或等价时机）与新任务预算之外主动执行缓存 trim。
+- [ ] **[P1] 低资源运行时预算**：限制在线流/下载并发与网络/解码缓冲（当前播放路径已单流串行且无下一首预取，若未来引入预取需同时限流）；低端设备默认对无损/Hi-Res 仅用 spool 流式（FIX-057 已让已知 >48 MiB 曲目走 spool，此项补设备档位默认策略）。
+- [ ] **[P1] 设置页缓存文案显示约可缓存曲目数**：例如“当前上限 256 MB，约可缓存 6–8 首 CD 无损；Hi-Res 建议使用临时播放缓存”；属 UI/UX 改动，需先生成预览图并经用户确认后再合并。
+- [ ] **[P2] 跨音质 `CacheGroupKey` 与同曲聚合淘汰**：以 `(provider, remote_id)` 分组，同曲最多保留最近使用的 2 个 variant；优先淘汰长期未用条目、不淘汰有租约条目；保持现有 `request_key`/`variant_key` 精确命中与防降级误命中逻辑不变。
+- [ ] **[P2] 访问时间延迟/合并写回**：利用内存 `dirty_access` 合并 `last_access` 更新，降低租约释放时频繁写 `.meta` 的小文件 I/O。
+- [ ] **[P2] 缓存占用对账与统计增强**：核对内存 `used_bytes` 与实际磁盘文件、清理孤儿 variant，并在清理/trim 后校验实际释放字节；补诊断输出。
+- [ ] **[P2] 备份瘦身后续（可选）**：评估将 `covers/`、`lyrics/online_local_*`、`logs/` 等可再生或临时数据也迁入平台缓存目录或从 Android 备份排除，需先确认恢复/离线可用性影响。
+
 ## 上下文重启后的第一件事
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **162 passed / 4 ignored**、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **169 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
 - 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。

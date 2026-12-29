@@ -18,8 +18,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Matches the existing transport cap; also the per-track cache reservation.
-pub(crate) const SINGLE_TRACK_MAX_BYTES: u64 = 48 * 1024 * 1024;
+/// Largest single track admitted to the persistent stream cache; also the
+/// per-track cache reservation. Larger streams play through a session spool.
+pub(crate) const PERSISTENT_TRACK_MAX_BYTES: u64 = 48 * 1024 * 1024;
 const META_VERSION: u32 = 1;
 const RESERVE_FLOOR_BYTES: u64 = 128 * 1024 * 1024;
 const RESERVE_CEIL_BYTES: u64 = 512 * 1024 * 1024;
@@ -94,6 +95,16 @@ impl StreamStoragePolicy {
             Self::SessionSpool
         } else {
             Self::PersistentCache
+        }
+    }
+
+    /// Tracks known to exceed the persistent entry cap stream through a
+    /// session spool instead of reserving a persistent slot.
+    pub(crate) fn admit(self, expected_size: u64) -> Self {
+        if self == Self::PersistentCache && expected_size > PERSISTENT_TRACK_MAX_BYTES {
+            Self::SessionSpool
+        } else {
+            self
         }
     }
 }
@@ -393,6 +404,10 @@ impl CacheWriter {
         self.no_store = true;
     }
 
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
     pub(crate) fn commit(mut self) -> Result<(), String> {
         if let Some(mut file) = self.file.take() {
             file.flush()
@@ -581,7 +596,7 @@ impl StreamCache {
                 continue;
             };
             let size = entry.size;
-            if fs::remove_file(&data_path).is_err() {
+            if !remove_cache_file(&data_path) {
                 continue;
             }
             let _ = fs::remove_file(&meta_path);
@@ -626,8 +641,13 @@ impl StreamCache {
         let req_key = request_key(provider, remote_id, &requested);
         let mut inner = self.lock();
         let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+        let mut stale: Vec<PathBuf> = Vec::new();
         for entry in inner.entries.values() {
             if entry.meta.state != StreamCacheState::Complete {
+                continue;
+            }
+            if !valid_complete_file(entry) {
+                stale.push(entry.data_path.clone());
                 continue;
             }
             if entry.meta.request_key != req_key {
@@ -647,15 +667,15 @@ impl StreamCache {
             {
                 continue;
             }
-            if !valid_complete_file(entry) {
-                continue;
-            }
             let access = inner
                 .dirty_access
                 .get(&entry.data_path)
                 .copied()
                 .unwrap_or(entry.meta.last_access);
             candidates.push((access, entry.data_path.clone()));
+        }
+        for data_path in stale {
+            purge_stale_entry(&mut inner, &data_path);
         }
         let (_, path) = candidates
             .into_iter()
@@ -687,26 +707,31 @@ impl StreamCache {
         let var_key = variant_key(&actual, &suffix);
         let data_path = self.data_path_for(provider, &req_key, &var_key, &suffix);
         let mut inner = self.lock();
+        let invalid = {
+            let entry = inner.entries.get(&data_path)?;
+            if entry.meta.state != StreamCacheState::Complete {
+                return None;
+            }
+            if entry.meta.request_key != req_key
+                || entry.meta.variant_key != var_key
+                || normalize_quality(&entry.meta.requested_quality) != requested
+                || normalize_quality(&entry.meta.actual_quality) != actual
+                || normalize_suffix(&entry.meta.suffix) != suffix
+                || !entry
+                    .meta
+                    .provider
+                    .trim()
+                    .eq_ignore_ascii_case(provider.trim())
+            {
+                return None;
+            }
+            !valid_complete_file(entry)
+        };
+        if invalid {
+            purge_stale_entry(&mut inner, &data_path);
+            return None;
+        }
         let entry = inner.entries.get(&data_path)?;
-        if entry.meta.state != StreamCacheState::Complete {
-            return None;
-        }
-        if entry.meta.request_key != req_key
-            || entry.meta.variant_key != var_key
-            || normalize_quality(&entry.meta.requested_quality) != requested
-            || normalize_quality(&entry.meta.actual_quality) != actual
-            || normalize_suffix(&entry.meta.suffix) != suffix
-            || !entry
-                .meta
-                .provider
-                .trim()
-                .eq_ignore_ascii_case(provider.trim())
-        {
-            return None;
-        }
-        if !valid_complete_file(entry) {
-            return None;
-        }
         let actual_quality = entry.meta.actual_quality.clone();
         let lease = self.acquire_locked(&mut inner, &data_path, true)?;
         Some(CachedStream {
@@ -771,7 +796,7 @@ impl StreamCache {
         let var_key = variant_key(&actual, &suffix);
         let data_path = self.data_path_for(provider, &req_key, &var_key, &suffix);
         let meta_path = self.meta_path_for(provider, &req_key, &var_key);
-        let reservation = SINGLE_TRACK_MAX_BYTES;
+        let reservation = PERSISTENT_TRACK_MAX_BYTES;
         let limit = self.limit_bytes.load(Ordering::Relaxed);
         let disk_ok = match (self.free_space_probe)(&self.root) {
             Some(space) => {
@@ -784,9 +809,16 @@ impl StreamCache {
             return self.prepare_spool(provider, &suffix, token);
         }
         let mut inner = self.lock();
-        if inner.entries.contains_key(&data_path) || inner.in_progress.contains_key(&data_path) {
+        if inner.in_progress.contains_key(&data_path) {
             drop(inner);
             return self.prepare_spool(provider, &suffix, token);
+        }
+        if let Some(existing) = inner.entries.get(&data_path) {
+            if valid_complete_file(existing) {
+                drop(inner);
+                return self.prepare_spool(provider, &suffix, token);
+            }
+            purge_stale_entry(&mut inner, &data_path);
         }
         let trigger = limit.saturating_mul(EVICTION_TRIGGER_PERCENT) / 100;
         let projected = inner
@@ -968,7 +1000,7 @@ impl StreamCache {
             let projected = inner
                 .used_bytes
                 .saturating_add(inner.reserved_bytes)
-                .saturating_add(SINGLE_TRACK_MAX_BYTES);
+                .saturating_add(PERSISTENT_TRACK_MAX_BYTES);
             if projected <= target {
                 break;
             }
@@ -977,7 +1009,7 @@ impl StreamCache {
             };
             let meta_path = entry.meta_path.clone();
             let size = entry.size;
-            if fs::remove_file(&path).is_err() {
+            if !remove_cache_file(&path) {
                 continue;
             }
             let _ = fs::remove_file(&meta_path);
@@ -1151,6 +1183,22 @@ impl StreamCache {
         inner.dirty_access.clear();
         inner.recovered = true;
         self.shared.ready.notify_all();
+    }
+}
+
+fn remove_cache_file(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn purge_stale_entry(inner: &mut CacheInner, data_path: &Path) {
+    if let Some(entry) = inner.entries.remove(data_path) {
+        inner.dirty_access.remove(data_path);
+        inner.used_bytes = inner.used_bytes.saturating_sub(entry.size);
+        let _ = fs::remove_file(&entry.data_path);
+        let _ = fs::remove_file(&entry.meta_path);
     }
 }
 
@@ -1978,6 +2026,72 @@ mod tests {
     }
 
     #[test]
+    fn externally_removed_cache_files_are_reaped_and_reused() {
+        let dir = temp_root("reaped");
+        let (data, meta) = write_complete(
+            &dir, "netease", "1", "exhigh", "exhigh", "mp3", b"cached", 10,
+        );
+        let cache = test_cache(&dir, 512 * 1024 * 1024, Some(8 * 1024 * 1024 * 1024));
+        let hit = cache.lookup_fast("netease", "1", "exhigh").unwrap();
+        assert_eq!(fs::read(&hit.path).unwrap(), b"cached");
+        drop(hit);
+        // The OS may clear the app cache while the process is running.
+        fs::remove_file(&data).unwrap();
+        assert!(cache.lookup_fast("netease", "1", "exhigh").is_none());
+        assert!(!meta.exists());
+        assert_eq!(cache.used_bytes(), 0);
+        let prepared = cache
+            .prepare_download(
+                "netease",
+                "1",
+                "exhigh",
+                "exhigh",
+                "mp3",
+                StreamStoragePolicy::PersistentCache,
+                CancelToken::new(),
+            )
+            .unwrap();
+        assert!(prepared.persistent);
+        drop(prepared);
+
+        let (data2, _) =
+            write_complete(&dir, "netease", "2", "exhigh", "exhigh", "mp3", b"gone", 11);
+        let cache2 = test_cache(&dir, 512 * 1024 * 1024, Some(8 * 1024 * 1024 * 1024));
+        fs::remove_file(&data2).unwrap();
+        let prepared = cache2
+            .prepare_download(
+                "netease",
+                "2",
+                "exhigh",
+                "exhigh",
+                "mp3",
+                StreamStoragePolicy::PersistentCache,
+                CancelToken::new(),
+            )
+            .unwrap();
+        assert!(prepared.persistent);
+        assert_eq!(cache2.used_bytes(), 0);
+        drop(prepared);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_releases_accounting_for_files_missing_on_disk() {
+        let dir = temp_root("clear-missing");
+        let (data, meta) = write_complete(
+            &dir, "netease", "1", "exhigh", "exhigh", "mp3", b"cached", 10,
+        );
+        let cache = test_cache(&dir, 512 * 1024 * 1024, Some(8 * 1024 * 1024 * 1024));
+        assert!(cache.used_bytes() > 0);
+        fs::remove_file(&data).unwrap();
+        let freed = cache.clear();
+        assert!(freed > 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(!meta.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn storage_policy_parses_plugin_result() {
         let session = serde_json::json!({"cachePolicy": "session_spool"});
         assert_eq!(
@@ -1993,6 +2107,22 @@ mod tests {
         assert_eq!(
             StreamStoragePolicy::from_stream_result(&default),
             StreamStoragePolicy::PersistentCache
+        );
+    }
+
+    #[test]
+    fn oversized_expected_tracks_use_session_spool() {
+        assert_eq!(
+            StreamStoragePolicy::PersistentCache.admit(PERSISTENT_TRACK_MAX_BYTES),
+            StreamStoragePolicy::PersistentCache
+        );
+        assert_eq!(
+            StreamStoragePolicy::PersistentCache.admit(PERSISTENT_TRACK_MAX_BYTES + 1),
+            StreamStoragePolicy::SessionSpool
+        );
+        assert_eq!(
+            StreamStoragePolicy::SessionSpool.admit(0),
+            StreamStoragePolicy::SessionSpool
         );
     }
 }
