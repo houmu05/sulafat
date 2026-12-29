@@ -398,6 +398,26 @@ impl PluginRuntime {
         )
     }
 
+    /// Call `search` asking the gateway for song results only.
+    pub fn search_songs(
+        &mut self,
+        provider: &str,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "search",
+            json!({
+                "platform": provider,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+                "types": ["songs"],
+            }),
+        )
+    }
+
     /// Call `lyrics` with `platform` and `id` args.
     pub fn lyrics(&mut self, provider: &str, id: &str) -> Result<Json, PluginError> {
         self.call("lyrics", json!({"platform": provider, "id": id}))

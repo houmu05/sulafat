@@ -307,7 +307,7 @@ media = {
 
 | 操作 | 参数 | 返回 |
 | --- | --- | --- |
-| `search` | `query`、`limit`、`offset` | `{ songs, albums, artists, playlists }`，四个数组 |
+| `search` | `query`、`limit`、`offset`，可选 `types` 数组（`songs`/`albums`/`artists`/`playlists`） | `{ songs, albums, artists, playlists }`，四个数组；传入 `types` 时只请求对应分类（宿主本地媒体查找只传 `["songs"]`），未传时保持四类全查 |
 | `song` | `id` | 歌曲对象 |
 | `album` | `id` | 专辑对象 |
 | `albums` | `sort`、`limit`、`offset` | 专辑数组；`sort` 只会是 `newest`（默认）或 `random` |

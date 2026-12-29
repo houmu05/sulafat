@@ -302,6 +302,17 @@ fn describe_search_lyrics_and_stream_forward_platform_arguments() {
         json!({"platform": "demo", "query": "夜曲", "limit": 20, "offset": 5})
     );
     assert!(search["args"].get("cursor").is_none(), "v1 has no cursor");
+    let songs = runtime.search_songs("demo", "夜曲", 20, 5).unwrap();
+    assert_eq!(
+        songs["args"],
+        json!({
+            "platform": "demo",
+            "query": "夜曲",
+            "limit": 20,
+            "offset": 5,
+            "types": ["songs"],
+        })
+    );
 
     let lyrics = runtime.lyrics("demo", "song-1").unwrap();
     assert_eq!(lyrics["args"], json!({"platform": "demo", "id": "song-1"}));

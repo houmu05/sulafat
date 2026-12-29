@@ -4,6 +4,11 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 本地歌词查找限流误报修复与收藏同步限流
+
+- [~] **[FIX-060] 在线歌词查找只搜歌曲并加退避重试与错误区分**：`PluginRuntime::search_songs` 传 `types: ["songs"]`，网易/哔哩插件搜索支持可选 `types` 过滤（网易歌词搜索 4 次 cloudsearch 降为 1 次）；`retry_gateway_call` 对 405/406/429/-460、5xx、裸 `Request failed`、`PluginError::Network/Timeout` 最多 3 次退避（700ms/1.8s），歌词搜索分页间隔 300ms；网易插件 `wire.lua` 2xx 空/不可解析响应改抛 `502`、`entry.lua` 405 归为 429，`gateway_error_text` 区分限流/上游异常/无歌词（code 70 立即报无歌词不重试）；在线播放歌词复用同一重试与映射。验证：新增 `local_media_retry_classifies_transient_errors_and_keeps_no_lyrics_immediate`、扩展 runtime 参数与分页匹配单测，离线 **170 passed / 4 ignored**（backend 99）、fmt/clippy/`cargo deny --offline check` 通过，仓库网易插件 live smoke 加载/搜索/歌词返回正常（匿名取流断言失败为既有测试前提）；**未重建 Windows 安装实例实测 405/空响应恢复与重试节奏，未 Android/Linux 实测**。
+- [~] **[FIX-061] 打开我喜欢页再同步在线喜欢并加限流**：移除 `scan_plugins` 启动时自动 `start_online_favorites_sync()`，改为进入“我喜欢”页/会话刷新成功时按需同步；收藏同步页间间隔 400ms，并复用 `retry_gateway_call` 退避重试与具体错误提示。验证：离线 **170 passed / 4 ignored**、fmt/clippy/deny 通过；**未在原生窗口实测打开我喜欢页同步与限流节奏**。
+
 ## 2026-12-29 Windows 工作流打包改为 MSI
 
 - [~] **[FEAT-037] Windows 安装包改用 Bern 原生 MSI**：`lilt/Bern.toml` `installer = "msi"`；CI Windows job 检测/上传 `Sulafat-<version>-windows-x64.msi`（保留便携 ZIP），发布说明同步改为 MSI 推荐 + ZIP；MSI 无需管理员/UAC，含目录选择向导、文件关联与系统设置卸载。验证：工作流 YAML 校验、Bern 0.7.1 源码核对；本机 PowerShell 环境 `bern package --target windows` 成功产出 `Lilt-0.4.1-alpha.8-windows-x64.msi` 与 zip；未安装测试 MSI、未触发 CI，待下次 tag 或手动 workflow_dispatch 验证。

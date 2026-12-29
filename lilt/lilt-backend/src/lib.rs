@@ -12,7 +12,7 @@ use lilt_audio::{AudioEvent, AudioHandle, StreamGate};
 use lilt_domain::{
     PlayMode, Queue, QueueOrigin, SearchFields, Track, TrackOrigin, format_duration, search_fields,
 };
-use lilt_lua::{PluginRuntime, PluginSource, RuntimeOptions};
+use lilt_lua::{PluginError, PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
     self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, CacheLimit, ConsoleTab,
     DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page, PlaybackMode,
@@ -62,6 +62,7 @@ const ONLINE_STREAM_FALLBACK_BYTES: u64 = 256 * 1024;
 const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
 const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
+const ONLINE_FAVORITES_PAGE_DELAY_MS: u64 = 400;
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
@@ -6555,7 +6556,9 @@ impl Backend {
             )
         };
         if self.lua_enabled {
-            self.start_online_favorites_sync();
+            // Online favorites sync is deferred until the Favorites tab is
+            // opened (maybe_start_online_favorites_sync) so launch does not
+            // burst the gateway with paged favorites requests.
         }
     }
 
@@ -6755,8 +6758,10 @@ fn gateway_error_text(value: &serde_json::Value) -> String {
     let http = error.get("httpStatus").and_then(serde_json::Value::as_i64);
     if matches!(code, Some(40 | 41 | 44 | 401)) || http == Some(401) {
         "需要登录，或登录状态已失效".into()
-    } else if http == Some(429) || code == Some(429) {
+    } else if matches!(code, Some(405 | 406 | 429 | -460)) || http == Some(429) {
         "请求过于频繁，请稍后再试".into()
+    } else if matches!(code, Some(500..=599)) || matches!(http, Some(500..=599)) {
+        "上游响应异常，请稍后再试".into()
     } else if code == Some(70) {
         "当前歌曲或音质不可用".into()
     } else {
@@ -7093,6 +7098,100 @@ fn entry_cover_url(entry: &serde_json::Value) -> Option<String> {
 
 const LOCAL_MEDIA_SEARCH_PAGE_SIZE: usize = 30;
 const LOCAL_MEDIA_SEARCH_MAX_RESULTS: usize = 90;
+const LOCAL_MEDIA_SEARCH_PAGE_DELAY_MS: u64 = 300;
+const LOCAL_MEDIA_RETRY_ATTEMPTS: usize = 3;
+const LOCAL_MEDIA_RETRY_DELAYS_MS: [u64; 2] = [700, 1_800];
+
+#[derive(Debug)]
+enum GatewayCallFailure {
+    Plugin(PluginError),
+    Gateway(serde_json::Value),
+}
+
+impl GatewayCallFailure {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Plugin(error) => {
+                matches!(error, PluginError::Network(_) | PluginError::Timeout(_))
+            }
+            Self::Gateway(value) => gateway_error_is_transient(value),
+        }
+    }
+}
+
+fn gateway_error_is_transient(value: &serde_json::Value) -> bool {
+    let Some(error) = value.get("error") else {
+        return false;
+    };
+    let code = error.get("code").and_then(serde_json::Value::as_i64);
+    let http = error.get("httpStatus").and_then(serde_json::Value::as_i64);
+    if matches!(code, Some(405 | 406 | 429 | -460))
+        || http == Some(429)
+        || matches!(code, Some(500..=599))
+        || matches!(http, Some(500..=599))
+    {
+        return true;
+    }
+    code.is_none()
+        && http.is_none()
+        && error.get("reason").and_then(serde_json::Value::as_str) == Some("Request failed")
+}
+
+fn retry_gateway_call<F, S>(
+    mut call: F,
+    mut sleep: S,
+) -> Result<serde_json::Value, GatewayCallFailure>
+where
+    F: FnMut() -> Result<serde_json::Value, PluginError>,
+    S: FnMut(Duration),
+{
+    let mut attempt = 0usize;
+    loop {
+        let failure = match call() {
+            Ok(value) if value.get("error").is_some() => GatewayCallFailure::Gateway(value),
+            Ok(value) => return Ok(value),
+            Err(error) => GatewayCallFailure::Plugin(error),
+        };
+        if attempt + 1 >= LOCAL_MEDIA_RETRY_ATTEMPTS || !failure.is_transient() {
+            return Err(failure);
+        }
+        if let Some(delay) = LOCAL_MEDIA_RETRY_DELAYS_MS.get(attempt) {
+            sleep(Duration::from_millis(*delay));
+        }
+        attempt += 1;
+    }
+}
+
+fn local_media_search_failure_message(failure: GatewayCallFailure) -> String {
+    match failure {
+        GatewayCallFailure::Plugin(error) => {
+            format!("在线搜索失败：{}", network_error_text(&error.to_string()))
+        }
+        GatewayCallFailure::Gateway(value) => {
+            format!("在线搜索失败：{}", gateway_error_text(&value))
+        }
+    }
+}
+
+fn local_media_lyrics_failure_message(failure: GatewayCallFailure) -> String {
+    match failure {
+        GatewayCallFailure::Plugin(error) => format!(
+            "在线歌词请求失败：{}",
+            network_error_text(&error.to_string())
+        ),
+        GatewayCallFailure::Gateway(value) => {
+            let code = value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(serde_json::Value::as_i64);
+            if code == Some(70) {
+                "在线来源没有提供逐行歌词。".into()
+            } else {
+                format!("在线歌词请求失败：{}", gateway_error_text(&value))
+            }
+        }
+    }
+}
 
 /// Search one phrase and page through enough results for strict local-tag
 /// matching. Some providers rank covers, piano versions or live recordings
@@ -7111,12 +7210,14 @@ fn search_lyric_song_entry(
     // Providers may clamp the requested limit below our page size, so keep
     // advancing until a page is empty (bounded by the total result cap).
     while offset < LOCAL_MEDIA_SEARCH_MAX_RESULTS {
-        let value = runtime
-            .search(provider, query, LOCAL_MEDIA_SEARCH_PAGE_SIZE, offset)
-            .map_err(|error| format!("在线搜索失败：{}", network_error_text(&error.to_string())))?;
-        if value.get("error").is_some() {
-            return Err(format!("在线搜索失败：{}", gateway_error_text(&value)));
+        if offset > 0 {
+            thread::sleep(Duration::from_millis(LOCAL_MEDIA_SEARCH_PAGE_DELAY_MS));
         }
+        let value = retry_gateway_call(
+            || runtime.search_songs(provider, query, LOCAL_MEDIA_SEARCH_PAGE_SIZE, offset),
+            thread::sleep,
+        )
+        .map_err(local_media_search_failure_message)?;
         let Some(songs) = value.get("songs").and_then(serde_json::Value::as_array) else {
             break;
         };
@@ -7234,22 +7335,8 @@ fn lookup_local_media_worker(
             if remote_id.is_empty() {
                 return Err("在线来源没有返回歌曲 ID。".into());
             }
-            let lyrics = runtime.lyrics(provider, &remote_id).map_err(|error| {
-                format!(
-                    "在线歌词请求失败：{}",
-                    network_error_text(&error.to_string())
-                )
-            })?;
-            if lyrics.get("error").is_some() {
-                let code = lyrics
-                    .get("error")
-                    .and_then(|error| error.get("code"))
-                    .and_then(serde_json::Value::as_i64);
-                if code == Some(70) {
-                    return Err("在线来源没有提供逐行歌词。".into());
-                }
-                return Err(format!("在线歌词请求失败：{}", gateway_error_text(&lyrics)));
-            }
+            let lyrics = retry_gateway_call(|| runtime.lyrics(provider, &remote_id), thread::sleep)
+                .map_err(local_media_lyrics_failure_message)?;
             let lines = parse_online_lyrics_value(&lyrics);
             if lines.is_empty() {
                 return Err("在线来源没有提供逐行歌词。".into());
@@ -8050,16 +8137,23 @@ fn run_online_favorites_worker(
     let mut records: Vec<OnlineFavoriteRecord> = Vec::new();
     let mut seen = HashSet::new();
     let mut offset = 0usize;
-    for _ in 0..MAX_PAGES {
-        let value = runtime
-            .call(
-                "favorites",
-                serde_json::json!({"limit": PAGE_SIZE, "offset": offset}),
-            )
-            .map_err(|error| error.to_string())?;
-        if value.get("error").is_some() {
-            return Err(gateway_error_text(&value));
+    for page in 0..MAX_PAGES {
+        if page > 0 {
+            thread::sleep(Duration::from_millis(ONLINE_FAVORITES_PAGE_DELAY_MS));
         }
+        let value = retry_gateway_call(
+            || {
+                runtime.call(
+                    "favorites",
+                    serde_json::json!({"limit": PAGE_SIZE, "offset": offset}),
+                )
+            },
+            thread::sleep,
+        )
+        .map_err(|failure| match failure {
+            GatewayCallFailure::Plugin(error) => error.to_string(),
+            GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+        })?;
         let items = value
             .as_array()
             .or_else(|| value.get("songs").and_then(serde_json::Value::as_array))
@@ -8839,24 +8933,11 @@ fn online_fetch_media_worker(
         Some(path.display().to_string())
     });
     let lyric = (|| -> Result<OnlineLyric, String> {
-        let value = runtime
-            .lyrics(&song.provider, &song.remote_id)
-            .map_err(|error| {
-                format!(
-                    "在线歌词请求失败：{}",
-                    network_error_text(&error.to_string())
-                )
-            })?;
-        if value.get("error").is_some() {
-            let code = value
-                .get("error")
-                .and_then(|error| error.get("code"))
-                .and_then(serde_json::Value::as_i64);
-            if code == Some(70) {
-                return Err("在线来源没有提供逐行歌词。".into());
-            }
-            return Err(format!("在线歌词请求失败：{}", gateway_error_text(&value)));
-        }
+        let value = retry_gateway_call(
+            || runtime.lyrics(&song.provider, &song.remote_id),
+            thread::sleep,
+        )
+        .map_err(local_media_lyrics_failure_message)?;
         let lines = parse_online_lyrics_value(&value);
         if lines.is_empty() {
             return Err("在线来源没有提供逐行歌词。".into());
@@ -13708,6 +13789,11 @@ mod tests {
             r#"return {
     call = function(operation, args)
         if operation == "search" then
+            if type(args.types) ~= "table"
+                or #args.types ~= 1
+                or args.types[1] ~= "songs" then
+                return { error = { reason = "expected song-only search" } }
+            end
             local songs = {}
             if args.query == "晴天 周杰伦" then
                 for index = 0, 69 do
@@ -13760,6 +13846,91 @@ mod tests {
         .expect("the original result on a later page should win");
         assert_eq!(entry["id"], "original");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_media_retry_classifies_transient_errors_and_keeps_no_lyrics_immediate() {
+        assert!(gateway_error_is_transient(&serde_json::json!({
+            "error": { "code": 405 }
+        })));
+        assert!(gateway_error_is_transient(&serde_json::json!({
+            "error": { "httpStatus": 429 }
+        })));
+        assert!(gateway_error_is_transient(&serde_json::json!({
+            "error": { "code": 502 }
+        })));
+        assert!(gateway_error_is_transient(&serde_json::json!({
+            "error": { "reason": "Request failed" }
+        })));
+        assert!(!gateway_error_is_transient(&serde_json::json!({
+            "error": { "code": 70 }
+        })));
+        assert!(!gateway_error_is_transient(&serde_json::json!({
+            "error": { "code": 40, "httpStatus": 401 }
+        })));
+        assert!(
+            GatewayCallFailure::Plugin(PluginError::Network("timed out".into())).is_transient()
+        );
+        assert!(!GatewayCallFailure::Plugin(PluginError::Lua("boom".into())).is_transient());
+
+        let mut calls = 0usize;
+        let mut delays = Vec::new();
+        let result = retry_gateway_call(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Ok(serde_json::json!({ "error": { "httpStatus": 429 } }))
+                } else {
+                    Ok(serde_json::json!({ "songs": [] }))
+                }
+            },
+            |delay| delays.push(delay),
+        )
+        .expect("third attempt should succeed");
+        assert_eq!(result["songs"], serde_json::json!([]));
+        assert_eq!(calls, 3);
+        assert_eq!(
+            delays,
+            vec![Duration::from_millis(700), Duration::from_millis(1_800)]
+        );
+
+        let mut calls = 0usize;
+        let failure = retry_gateway_call(
+            || {
+                calls += 1;
+                Ok(serde_json::json!({ "error": { "code": 70 } }))
+            },
+            |_| unreachable!("no-lyrics errors must not sleep"),
+        )
+        .err()
+        .expect("code 70 is a definitive answer");
+        assert_eq!(calls, 1);
+        assert_eq!(
+            local_media_lyrics_failure_message(failure),
+            "在线来源没有提供逐行歌词。"
+        );
+
+        let rate_limited = GatewayCallFailure::Gateway(serde_json::json!({
+            "error": { "httpStatus": 429 }
+        }));
+        assert_eq!(
+            local_media_lyrics_failure_message(rate_limited),
+            "在线歌词请求失败：请求过于频繁，请稍后再试"
+        );
+        let bad_gateway = GatewayCallFailure::Gateway(serde_json::json!({
+            "error": { "code": 502 }
+        }));
+        assert_eq!(
+            local_media_lyrics_failure_message(bad_gateway),
+            "在线歌词请求失败：上游响应异常，请稍后再试"
+        );
+        let search_failure = GatewayCallFailure::Gateway(serde_json::json!({
+            "error": { "code": 405 }
+        }));
+        assert_eq!(
+            local_media_search_failure_message(search_failure),
+            "在线搜索失败：请求过于频繁，请稍后再试"
+        );
     }
 
     #[test]
