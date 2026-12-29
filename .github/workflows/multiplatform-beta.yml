@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.1-alpha.8)
+        description: Release version label (for example 0.4.2-alpha.1)
         required: true
-        default: 0.4.1-alpha.8
+        default: 0.4.2-alpha.1
         type: string
   push:
     tags:
@@ -415,12 +415,11 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 无"
+          echo "- Windows 发行安装包由 \`setup.exe\` 改为标准每用户 MSI（无需管理员权限或 UAC，含目录选择向导、文件关联与系统设置卸载），并保留同内容便携 ZIP。"
           echo "### Bug 修复"
           echo
-          echo "- 在线播放缓存迁至平台缓存目录，Android 系统备份不再打包缓存；启动清理旧缓存目录并自动回收被系统清理后的失效缓存条目。"
-          echo "- 拆分单曲持久缓存准入上限（48 MiB）与传输硬上限（512 MiB）：长曲/Hi-Res 超限时改走临时播放缓存，不再因 48 MiB 截断失败。"
-          echo "- 在线播放断点续传增加 ETag/Last-Modified/\`If-Range\` 与 \`Content-Range\`/总长度一致性校验，远端内容变化时不再拼接损坏缓存，且不截断正在解码的文件。"
+          echo "- 本地曲目在线歌词查找仅请求歌曲类搜索，遇 405/429/5xx/空响应做有限退避重试，区分“无歌词”与限流/上游失败。"
+          echo "- 启动时不再自动同步在线喜欢，改为打开“我喜欢”页时按需同步并限制分页请求节奏。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："

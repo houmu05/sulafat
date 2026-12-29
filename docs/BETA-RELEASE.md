@@ -1,44 +1,43 @@
-# Sulafat / 天琴 0.4.1-alpha.8 — 多平台原生测试版验证记录
+# Sulafat / 天琴 0.4.2-alpha.1 — 多平台原生测试版验证记录
 
-- 发行标签：`v0.4.1-alpha.8`
-- 应用版本：`0.4.1-alpha.8`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
+- 发行标签：`v0.4.2-alpha.1`
+- 应用版本：`0.4.2-alpha.1`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
 - 平台：Windows x64、Linux x86_64/arm64、Android arm64（GitHub Actions 三平台 CI 构建）
 - 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.1
-- 发布：2026-12-29（Asia/Shanghai），GitHub Release “Sulafat 0.4.1-alpha.8 (multi-platform beta)”（prerelease，CI 完成后更新状态）
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.1-alpha.8>
+- 发布：2026-12-29（Asia/Shanghai），GitHub Release “Sulafat 0.4.2-alpha.1 (multi-platform beta)”（prerelease，CI 完成后更新状态）
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.2-alpha.1>
 - 历史验收记录与逐轮记录归档：[HISTORY.md](HISTORY.md)
 
-## 1. 本轮变更（自 v0.4.1-alpha.7 起，更改 ID）
+## 1. 本轮变更（自 v0.4.1-alpha.8 起，更改 ID）
 
 ### 新增功能
 
-- 无。
+- `[FEAT-037]` Windows 发行安装包由单窗口 Direct2D `setup.exe` 改为标准每用户 MSI（`lilt/Bern.toml` `installer = "msi"`）：无需管理员权限或 UAC，含目录选择向导、开始菜单入口、文件关联与系统「设置 → 应用」卸载；工作流检测并上传 `Sulafat-<version>-windows-x64.msi`，保留同内容便携 ZIP。
 
 ### 修复问题
 
-- `[FIX-056]` 在线流缓存保存在应用数据目录，Android 备份会把无损缓存整包打包（实测 215 MB 备份）→ `cache_root()` 改用平台缓存目录（Android 系统 cache 目录，系统备份/换机迁移排除；Linux `$XDG_CACHE_HOME/dev.lilt.player`；Windows `%LOCALAPPDATA%\dev.lilt.player\Cache`；`LILT_DATA_DIR` 覆盖时落在 `<data>/cache`），`streams/`、`spool/`、`streams/saf/` 全部迁入；启动清理旧 `<data>/streams`、`<data>/spool`；系统清缓存后 lookup/prepare/clear/LRU 自动回收失效条目并归还占用账目。
-- `[FIX-057]` 单曲 48 MiB 同时充当持久缓存准入上限与传输硬上限，长曲/Hi-Res 超过 48 MiB 播放与下载直接失败 → 拆为 `PERSISTENT_TRACK_MAX_BYTES`（48 MiB，持久缓存准入/配额预留）与 `ONLINE_STREAM_TRANSFER_MAX_BYTES`（512 MiB，传输硬上限）；已知超限曲目改走 `SessionSpool`，大小未知时写入超过持久上限后标记不可提交并在播放结束后清理；首缓冲上限与下载到曲库同步使用 512 MiB。
-- `[FIX-058]` 断点续传只校验 206 与 `Content-Range` 起始偏移，远端内容变化时可能拼接新旧字节 → 首次响应记录 ETag/Last-Modified/Content-Length，续传带 `If-Range`（强 ETag 优先，弱 ETag 回退 Last-Modified，无校验器拒绝续传），续传响应必须为 206 且校验器与 `Content-Range` 起止/总长一致，完成后校验已写字节数；不一致或返回 200 直接失败，不截断/覆盖正在解码的文件。
+- `[FIX-060]` 本地曲目在线歌词补全在网易云限流/空响应时误报“在线来源没有提供逐行歌词。”，每次搜索连发歌曲/专辑/艺术家/歌单 4 类 cloudsearch 且失败不重试 → 歌词查找只请求歌曲类搜索（插件新增可选 `types` 过滤，网易由 4 次降为 1 次）；后端对 405/406/429/-460、5xx、裸 `Request failed` 与网络/超时错误做最多 3 次退避重试（700ms/1.8s），搜索分页间隔 300ms；网易插件把 2xx 空/不可解析响应改抛可重试的 `502`、405 归为限流 429；错误提示区分「无歌词」「请求过于频繁」「上游响应异常」。
+- `[FIX-061]` 应用启动即自动同步在线喜欢（本机 1176 条约 15+ 次请求），与歌词查找叠加触发上游限流 → 移除启动时自动同步，改为打开「我喜欢」页或会话刷新成功时按需同步；分页间隔 400ms，并对限流/网络错误退避重试后返回具体错误。
 
 ## 2. 自动化与本地验证
 
 - `cargo fmt --all --check` 通过。
 - `cargo clippy --locked --offline --workspace -- -D warnings` 通过。
-- `cargo test --locked --offline --workspace` → **169 passed / 4 ignored**（audio 5、backend 98、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）。
+- `cargo test --locked --offline --workspace` → **170 passed / 4 ignored**（audio 5、backend 99、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）。
 - `cargo deny --offline check` → `advisories ok, bans ok, licenses ok, sources ok`（`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0）。
-- Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`）通过。
+- 插件仓库 `sulafat-plugins` 对应提交 `d7ef937`：网易/哔哩搜索支持可选 `types`，网易 `wire.lua` 空/不可解析 2xx 改抛 `502`、`entry.lua` 405 归为 429；仓库网易插件 live smoke 加载/搜索/歌词返回正常（匿名取流断言失败为测试前提）。
 - 双端 `bern check` 与 Windows release 重构建本轮未重跑；新增/修改项已如实标注未验证边界。
 
 ## 3. CI 与发行产物
 
-- 推送 tag `v0.4.1-alpha.8` 触发「Multi-platform beta packages」工作流；CI run 号与结果待 CI 完成后补充。
-- 预期资产：Windows x64 `setup.exe` / `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
+- 推送 tag `v0.4.2-alpha.1` 触发「Multi-platform beta packages」工作流；CI run 号与结果待 CI 完成后补充。
+- 预期资产：Windows x64 `Sulafat-0.4.2-alpha.1-windows-x64.msi`（推荐）/ `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
 
 ## 4. 已知限制 / 未验证
 
-- FIX-056 未在 Android 真机验证新缓存路径、系统备份排除与旧目录清理，未重新生成 Android 备份确认体积；已导出的旧备份不会自动缩小。
-- FIX-057 未用真实长曲/Hi-Res 实测流式播放与 spool 清理，未在 Android 真机验证。
-- FIX-058 未做断流注入或真实 CDN 续传回归，未在 Android/Linux 实测；无可用 ETag/Last-Modified 的资源在网络中断时会直接失败而非冒险续传。
-- 在线缓存 P1/P2 待办（动态配额、低存储主动 trim、低资源运行时预算、设置页文案、跨音质聚合淘汰、访问时间写回等）已记入 [`TODO.md`](../TODO.md)（FIX-059），尚未实现。
+- FEAT-037 的 MSI 仅完成配置/工作流校验与本机 `bern package --target windows` 构建（`Lilt-0.4.1-alpha.8-windows-x64.msi`），**未安装测试该 MSI，未触发 CI**；本版 tag 将首次验证 Windows MSI 发布路径。
+- FIX-060 / FIX-061 仅通过离线单测与插件 live 冒烟，**未重建 Windows 安装实例实测 405/空响应恢复与重试节奏，未在原生窗口复查打开「我喜欢」页同步，未在 Android/Linux 实测**。
+- 在线歌词分类过滤与 405/502 映射位于独立插件仓库 `sulafat-plugins`；已安装的旧插件副本需同步该插件更新后才会获得完整限流错误分类（应用侧重试与提示区分已生效）。
+- 上一版（v0.4.1-alpha.8）的 FIX-056–FIX-059 边界仍然适用：Android 真机缓存路径/系统备份排除、真实长曲与断流续传、在线缓存 P1/P2 待办等仍未实机验证或未实现。
 - 本次发布为版本/文档与发布说明更新，未重跑本地打包、`bern check` 与完整原生界面/真机测试；产物由 GitHub Actions 构建。
-- Windows `setup.exe` 未代码签名，SmartScreen 可能提示；本版为预发布 alpha 测试版。
+- Windows MSI 未代码签名，SmartScreen 可能提示；本版为预发布 alpha 测试版。

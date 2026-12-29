@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 发布 v0.4.2-alpha.1
+
+- [~] **发布 `v0.4.2-alpha.1`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-alpha.1`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.1-alpha.8` 起的 commit 生成（仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FEAT-037` 与 `FIX-060`/`FIX-061`。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，新附注标签创建于升版提交，CI 产物待 tag 推送后构建。
+
 ## 2026-12-29 本地歌词查找限流误报修复与收藏同步限流
 
 - [~] **[FIX-060] 在线歌词查找只搜歌曲并加退避重试与错误区分**：`PluginRuntime::search_songs` 传 `types: ["songs"]`，网易/哔哩插件搜索支持可选 `types` 过滤（网易歌词搜索 4 次 cloudsearch 降为 1 次）；`retry_gateway_call` 对 405/406/429/-460、5xx、裸 `Request failed`、`PluginError::Network/Timeout` 最多 3 次退避（700ms/1.8s），歌词搜索分页间隔 300ms；网易插件 `wire.lua` 2xx 空/不可解析响应改抛 `502`、`entry.lua` 405 归为 429，`gateway_error_text` 区分限流/上游异常/无歌词（code 70 立即报无歌词不重试）；在线播放歌词复用同一重试与映射。验证：新增 `local_media_retry_classifies_transient_errors_and_keeps_no_lyrics_immediate`、扩展 runtime 参数与分页匹配单测，离线 **170 passed / 4 ignored**（backend 99）、fmt/clippy/`cargo deny --offline check` 通过，仓库网易插件 live smoke 加载/搜索/歌词返回正常（匿名取流断言失败为既有测试前提）；**未重建 Windows 安装实例实测 405/空响应恢复与重试节奏，未 Android/Linux 实测**。
@@ -125,8 +129,8 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.8` 已打 tag（CI 产物待构建完成）。
-- [~] MSI 安装器：`lilt/Bern.toml` 已改用 `installer = "msi"`，Windows 工作流改为产出/上传 `Sulafat-<version>-windows-x64.msi` 并保留便携 ZIP（FEAT-037）；本机已成功构建 `Lilt-0.4.1-alpha.8-windows-x64.msi`，待安装测试与 CI 验证。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 MSI/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-alpha.1` 已打 tag（CI 产物待构建完成）。
+- [~] MSI 安装器：`lilt/Bern.toml` 已改用 `installer = "msi"`，Windows 工作流改为产出/上传 `Sulafat-<version>-windows-x64.msi` 并保留便携 ZIP（FEAT-037）；本机已成功构建 `Lilt-0.4.1-alpha.8-windows-x64.msi`，待 `v0.4.2-alpha.1` CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
 - [ ] 将页面/冒烟测试进一步自动化；若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
