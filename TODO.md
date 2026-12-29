@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 发布 v0.4.1-alpha.7
+
+- [~] **发布 `v0.4.1-alpha.7`**：在当前提交 `5eeadd1` 创建附注标签 `v0.4.1-alpha.7`，汇总本版 `FEAT-035`/`FEAT-036` 与 `FIX-049`–`FIX-055`；标签描述仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述。验证：创建附注标签并记录文档，未重跑构建/测试，tag 随本次提交推送，CI 产物待 CI 构建完成。
+
 ## 2026-12-28 本地曲目在线补全分页匹配修复
 
 - [x] **[FIX-055] 本地曲目在线补全被前 10 条翻唱/Live 结果阻塞**：真实 `sulafat.netease` 搜索中《晴天》前 10 条全是翻唱/伴奏/其他版本、原曲排第 67 条，导致缺封面/歌词的本地曲目提示“没有找到匹配的在线歌词”且不补封面；现在依次尝试标题+歌手、标题+歌手+专辑、标题+专辑、纯标题查询，并按页收集最多 90 条候选后统一严格匹配（原曲后续页可胜出）。验证：新增 `local_media_lookup_pages_past_decoy_results_and_prefers_the_original`、查询候选断言；离线测试 **163 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check` 通过；Windows release 隔离实例真实网易云插件实测《晴天》补全封面与歌词成功（缓存文件已落盘）；未做 Android/Linux 与 `sulafat.bilibili` 实测，仍只补封面/歌词、不回写 ID3。
