@@ -6748,6 +6748,51 @@ fn lyric_search_query(title: &str, artist: &str) -> String {
     }
 }
 
+/// Search phrases for completing a local track's missing cover/lyrics, from
+/// the existing title+artist query to a title+album or title-only fallback.
+/// Gateways may rank covers and live versions above the original, so the
+/// caller pages through results and matches them against the local tags.
+fn local_media_search_queries(title: &str, artist: &str, album: &str) -> Vec<String> {
+    let title = title.trim();
+    let artist = artist.trim();
+    let album = album.trim();
+    let artist = if artist.is_empty() || artist == "未知艺术家" || artist == "未知专辑" {
+        ""
+    } else {
+        artist
+    };
+    let album = if album.is_empty() || album == "未知专辑" {
+        ""
+    } else {
+        album
+    };
+    let mut queries = Vec::new();
+    let mut push = |query: String| {
+        let query = query.trim().to_string();
+        if !query.is_empty() && !queries.contains(&query) {
+            queries.push(query);
+        }
+    };
+    push(lyric_search_query(title, artist));
+    if !title.is_empty() {
+        let mut specific = title.to_string();
+        if !artist.is_empty() {
+            specific.push(' ');
+            specific.push_str(artist);
+        }
+        if !album.is_empty() {
+            specific.push(' ');
+            specific.push_str(album);
+        }
+        push(specific);
+        if !album.is_empty() {
+            push(format!("{title} {album}"));
+        }
+        push(title.to_string());
+    }
+    queries
+}
+
 fn normalize_lyric_match(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_alphanumeric())
@@ -7014,6 +7059,12 @@ fn entry_cover_url(entry: &serde_json::Value) -> Option<String> {
     })
 }
 
+const LOCAL_MEDIA_SEARCH_PAGE_SIZE: usize = 30;
+const LOCAL_MEDIA_SEARCH_MAX_RESULTS: usize = 90;
+
+/// Search one phrase and page through enough results for strict local-tag
+/// matching. Some providers rank covers, piano versions or live recordings
+/// above the original release, so the first ten hits are not enough.
 fn search_lyric_song_entry(
     runtime: &mut PluginRuntime,
     provider: &str,
@@ -7023,17 +7074,29 @@ fn search_lyric_song_entry(
     album: &str,
     duration_ms: u64,
 ) -> Result<Option<serde_json::Value>, String> {
-    let value = runtime
-        .search(provider, query, 10, 0)
-        .map_err(|error| format!("在线搜索失败：{}", network_error_text(&error.to_string())))?;
-    if value.get("error").is_some() {
-        return Err(format!("在线搜索失败：{}", gateway_error_text(&value)));
+    let mut candidates = Vec::new();
+    let mut offset = 0usize;
+    // Providers may clamp the requested limit below our page size, so keep
+    // advancing until a page is empty (bounded by the total result cap).
+    while offset < LOCAL_MEDIA_SEARCH_MAX_RESULTS {
+        let value = runtime
+            .search(provider, query, LOCAL_MEDIA_SEARCH_PAGE_SIZE, offset)
+            .map_err(|error| format!("在线搜索失败：{}", network_error_text(&error.to_string())))?;
+        if value.get("error").is_some() {
+            return Err(format!("在线搜索失败：{}", gateway_error_text(&value)));
+        }
+        let Some(songs) = value.get("songs").and_then(serde_json::Value::as_array) else {
+            break;
+        };
+        if songs.is_empty() {
+            break;
+        }
+        let received = songs.len();
+        candidates.extend(songs.iter().cloned());
+        offset += received;
     }
-    let Some(songs) = value.get("songs").and_then(serde_json::Value::as_array) else {
-        return Ok(None);
-    };
     Ok(pick_online_song_entry(
-        songs,
+        &candidates,
         title,
         artist,
         album,
@@ -7077,8 +7140,8 @@ fn lookup_local_media_worker(
         }
     };
     let title = title.trim();
-    let combined = lyric_search_query(title, artist);
-    if combined.is_empty() {
+    let queries = local_media_search_queries(title, artist, album);
+    if queries.is_empty() {
         if need_lyrics {
             outcome.lyric = Some(Err("歌曲缺少可用于在线搜索的歌名。".into()));
         }
@@ -7087,7 +7150,7 @@ fn lookup_local_media_worker(
     let mut entry = match search_lyric_song_entry(
         &mut runtime,
         provider,
-        &combined,
+        &queries[0],
         title,
         artist,
         album,
@@ -7101,11 +7164,14 @@ fn lookup_local_media_worker(
             return outcome;
         }
     };
-    if entry.is_none() && combined != title && !title.is_empty() {
+    for query in queries.iter().skip(1) {
+        if entry.is_some() {
+            break;
+        }
         entry = search_lyric_song_entry(
             &mut runtime,
             provider,
-            title,
+            query,
             title,
             artist,
             album,
@@ -13312,6 +13378,23 @@ mod tests {
         assert_eq!(lyric_search_query("晴天", "未知艺术家"), "晴天");
         assert_eq!(lyric_search_query("", "周杰伦"), "周杰伦");
         assert_eq!(lyric_search_query("  ", "未知艺术家"), "");
+        assert_eq!(
+            local_media_search_queries("晴天", "周杰伦", "叶惠美"),
+            vec!["晴天 周杰伦", "晴天 周杰伦 叶惠美", "晴天 叶惠美", "晴天"]
+        );
+        assert_eq!(
+            local_media_search_queries("晴天", "未知艺术家", "未知专辑"),
+            vec!["晴天"]
+        );
+        assert_eq!(
+            local_media_search_queries("晴天", "周杰伦", ""),
+            vec!["晴天 周杰伦", "晴天"]
+        );
+        assert_eq!(
+            local_media_search_queries("晴天", "未知艺术家", "叶惠美"),
+            vec!["晴天", "晴天 叶惠美"]
+        );
+        assert!(local_media_search_queries("", "", "").is_empty());
         let songs = serde_json::json!([
             {
                 "id": "1",
@@ -13447,6 +13530,94 @@ mod tests {
         assert_eq!(timed[0].text, "Hello world");
         assert_eq!(timed[1].time_ms, 3000);
         assert_eq!(timed[1].text, "第二句");
+    }
+
+    #[test]
+    fn local_media_lookup_pages_past_decoy_results_and_prefers_the_original() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-local-media-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "id": "test.local-media",
+                "name": "Local media test gateway",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "type": "gateway",
+                "provider": "test_local_media",
+                "entry": "entry.lua",
+                "capabilities": ["search", "lyrics"],
+                "permissions": {
+                    "network": [],
+                    "media": [],
+                    "storage": false,
+                    "filesystem": false,
+                    "data": []
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.lua"),
+            r#"return {
+    call = function(operation, args)
+        if operation == "search" then
+            local songs = {}
+            if args.query == "晴天 周杰伦" then
+                for index = 0, 69 do
+                    if index == 66 then
+                        songs[#songs + 1] = {
+                            id = "original",
+                            title = "晴天",
+                            artists = {{ name = "周杰伦" }},
+                            albumName = "叶惠美",
+                            durationMs = 269000,
+                        }
+                    else
+                        songs[#songs + 1] = {
+                            id = "decoy-" .. tostring(index),
+                            title = "晴天 (Live)",
+                            artists = {{ name = "周杰伦" }},
+                            albumName = "演唱会",
+                            durationMs = 269000,
+                        }
+                    end
+                end
+            end
+            local offset = tonumber(args.offset) or 0
+            local limit = tonumber(args.limit) or 30
+            local result = {}
+            for index = offset + 1, math.min(#songs, offset + limit) do
+                result[#result + 1] = songs[index]
+            end
+            return { songs = result }
+        elseif operation == "lyrics" then
+            return {}
+        end
+        error("unsupported operation: " .. tostring(operation))
+    end,
+}"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let mut runtime = PluginRuntime::new(&source).unwrap();
+        let entry = search_lyric_song_entry(
+            &mut runtime,
+            "test_local_media",
+            "晴天 周杰伦",
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269_000,
+        )
+        .unwrap()
+        .expect("the original result on a later page should win");
+        assert_eq!(entry["id"], "original");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

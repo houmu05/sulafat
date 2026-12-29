@@ -15,6 +15,14 @@
 - **UI/UX 变更标准流程**：任何 UI/UX 修改都必须**先生成渲染图/预览图给用户确认效果**，效果确定后再合并（提交/合入）；未确认前不得合并或视为定稿，只能保留在工作树草稿中并标注“待确认”。
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 
+## 2026-12-28 本地曲目在线补全分页匹配修复
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-055] 播放缺少封面/歌词的本地曲目时在线补全常提示“没有找到匹配的在线歌词”或不补封面（真实 `sulafat.netease` 搜索中，本地《晴天》前 10 条全是翻唱/伴奏/其他版本，原曲排在第 67 条，严格匹配全部拒绝）→ `lookup_local_media_worker` 改为按 `local_media_search_queries` 依次尝试原标题+歌手、标题+歌手+专辑、标题+专辑、纯标题查询；`search_lyric_song_entry` 每页 30 条、最多收集 90 条候选后再统一执行 `pick_online_song_entry` 严格匹配（精确标题、歌手、时长差 ≤10 秒、专辑一致加分），避免第一页 Live 干扰项压过后续页原曲；仍只在播放缺少封面/歌词的本地曲目时后台触发，不补 ID3、不回写音频文件（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `local_media_lookup_pages_past_decoy_results_and_prefers_the_original` 单测、扩展查询候选断言；离线 `cargo test --locked --offline --workspace` **163 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check` 通过；Windows release 重构建 + 隔离实例真实 `sulafat.netease` 插件实测：播放无封面/无内嵌歌词的《晴天》本地 MP3（269 秒）约 4 秒后 `has_cover=true`、`has_lyrics=true`、`lyric_source=在线来源 · 网易云音乐`，生成 `covers/online_local_d604218d020b50bc.png`（1,913,288 字节）与 `lyrics/online_local_d604218d020b50bc.json`（6,335 字节）；未做 Android/Linux 实机与 `sulafat.bilibili` 实机回归）。
+
 ## 2026-12-28 曲库内容去重（保留 / 移入回收站）
 
 **新增功能**
@@ -216,7 +224,7 @@ Player/
 - **Android / 真机未验证**：`bern check --target android` 与 Android Rust check 通过、无 `MANAGE_EXTERNAL_STORAGE`，但真机/模拟器安装、竖屏 compact 布局、系统返回手势、SAF 文件夹选择/持久授权/递归扫描/播放缓存/下载与日志导出（只有 `file://` 替身单测与编译校验）、音频输出流断开自动重建、在线 JNI/rustls 传输与登录同步均**未真机实跑**；Android `content:` URI 的外部打开未接入；「我喜欢」行布局修复、Fake-IP 开关、存储页新增控件与「重复歌曲」面板**待预览确认**；Android 去重仅支持检测与保留，移入回收站不支持。
 - **重复歌曲去重边界**：扫描仅对同大小文件计算 SHA-256（先按大小分组）；保留决策按内容哈希持久化在 `state.json` 的 `kept_duplicate_hashes`；Windows 隔离实例已用 CLI 实测 `SHFileOperationW` 回收站移动成功，UI 确认弹窗按钮未实点；Linux XDG Trash 仅编译与编码单测校验，Android 仅支持检测/保留；设置→存储新增面板预览 `vibe_images/sulafat-storage-duplicates-preview.png` **待用户确认**。
 - **Linux 已知崩溃边界**：Flatpak 0.4.1-alpha.6 报告 3 次 SIGSEGV 根因为 Bern GTK 后端 `LazyGrid`/`LazyRow` 延迟销毁与父控件 finalize 的生命周期缺陷；本仓库已 vendoring 修补版 `lilt/vendor/bern-gtk`（`dispose()` 清理残留子控件），由 `scripts/linux-cargo-wrapper.sh` 在生成的 GTK glue 清单注入 `[patch.crates-io]`，**尚未在 Linux/Flatpak 实机复测**；Flatpak 入口/托盘/GNOME 50 打包修复仅 YAML 校验，未实机构建验证。
-- **本轮新增边界**：本地缺失封面/歌词自动补全仅在播放该本地曲目时触发后台匹配（未做全库批量预取），匹配规则仍为启发式（无歌词内容校验），关闭 Lua 隐藏但不删除磁盘缓存，未用真实插件联网验证；在线喜欢翻页未用真实账号验证；插件商店校验的是 GitHub tree 的 git blob SHA-1（无 tag 签名或已知-good 列表）；流量下载/状态崩溃注入未实测；存储页 UI 新增控件与正在播放大按钮隐藏**待用户预览确认**。
+- **本轮新增边界**：本地缺失封面/歌词自动补全仅在播放该本地曲目时触发后台匹配（未做全库批量预取），匹配规则仍为启发式（无歌词内容校验），关闭 Lua 隐藏但不删除磁盘缓存；Windows 隔离实例已用真实 `sulafat.netease` 插件实测按需补全封面与歌词（FIX-055 分页/专辑查询回退），未在 Android/Linux 实机或 `sulafat.bilibili` 实测；在线喜欢翻页未用真实账号验证；插件商店校验的是 GitHub tree 的 git blob SHA-1（无 tag 签名或已知-good 列表）；流量下载/状态崩溃注入未实测；存储页 UI 新增控件与正在播放大按钮隐藏**待用户预览确认**。
 - **Lua 子集**：不是完整 Lazer：无 ZIP 安装器、socket/WebSocket/timer/player/UI/data 权限、`host.add_setting`、KRC；Luau 与 Lua 5.3 语义不等价；`scan_plugins` 同步执行无独立 worker/崩溃隔离。
 - **外观与 DPI**：浅色/深色/跟随系统已发布；Bern 0.7.1 无运行时 UI 缩放/字号缩放 API，系统 DPI 自动跟随；搜索框为原生小圆角；系统字体。
 - **发行**：Windows `setup.exe` 未签名（SmartScreen 可能提示）；无自动下载安装更新；Android 自 v0.3.2 release 签名，旧 debug 包升级需卸载重装。
@@ -289,7 +297,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 
 ## 7. 测试与验证口径
 
-- 当前基线（v0.4.1-alpha.6 / FIX-050、FIX-051、FEAT-036 后）：离线 `cargo test --locked --offline --workspace` **162 passed / 4 ignored**（audio 5、backend 91、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）、`cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（需 NDK clang 在 PATH / `CC_aarch64_linux_android`）全通过。`bern check --target windows` 与 `--target android` 均 **49 components / 3 windows**；Windows 本机 `cargo test -p lilt-lua --lib live_https_permission_smoke -- --ignored --nocapture`（music.163.com，固定 IP 直连 rustls）**1 passed（status=200）**；Windows release 构建上一次在 FEAT-030 轮验证通过（本轮未重跑打包，UI 改动待预览确认）。
+- 当前基线（v0.4.1-alpha.6 / FIX-055 后）：离线 `cargo test --locked --offline --workspace` **163 passed / 4 ignored**（audio 5、backend 92、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）通过；Windows release 重构建并用真实网易云插件在隔离实例完成本地曲目补全实测（见 FIX-055）。此前基线的 Android `cargo check`、双端 `bern check --target windows` / `--target android`（49 components / 3 windows）与 Windows live HTTPS 冒烟保持为历史验证记录，本轮未重跑。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；`LILT_BILIBILI_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture`；网络/Schannel 需要正常权限进程。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要读取 Lazer 的 `lua_plugin_data`。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”；未验证项写进 `TODO.md` 与 §5。界面截图放 `artifacts/`（只保留最新批次或按需清理）；冒烟与测试使用独立临时数据目录和短 ASCII 路径。
 - 许可证核验口径：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`），`cargo metadata --no-deps` 中 7 个 workspace 包许可均为 `GPL-3.0-or-later`。历史验证细节见 `docs/HISTORY.md`。
@@ -297,7 +305,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 ## 8. 上下文重启后的第一件事
 
 1. 先读本文件、[`TODO.md`](TODO.md)、当前 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；需要时再读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/UI-UX-PLAN.md`](docs/UI-UX-PLAN.md)、[`docs/PLUGINS-NETEASE.md`](docs/PLUGINS-NETEASE.md)、[`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)。**不要默认读取 `docs/HISTORY.md`**（仅在需要追溯旧变更时检索）。
-2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 162 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（49 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.1-alpha.6`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
+2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 163 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（49 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.1-alpha.6`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
 3. 开发调试：按 §6.2；应用与 CLI 从短 ASCII 目录运行，启动用 `UseShellExecute=false`；TEMP/TMP 不要过长。不要删除 `.tools/`。
 4. **下一步**：源码主线仍是 `lilt/` Rust + Bern 原生单二进制（无 WebView/Chromium/Node）；不把 Lua 子集称为“完整 Lazer 兼容”，闭源插件源码严禁打进包。当前任务见 [`TODO.md`](TODO.md)（含等待用户决定外观 DPI 与播放引擎方向、Android 真机验证、真实账号联网回归等）。
 

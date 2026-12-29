@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-28 本地曲目在线补全分页匹配修复
+
+- [x] **[FIX-055] 本地曲目在线补全被前 10 条翻唱/Live 结果阻塞**：真实 `sulafat.netease` 搜索中《晴天》前 10 条全是翻唱/伴奏/其他版本、原曲排第 67 条，导致缺封面/歌词的本地曲目提示“没有找到匹配的在线歌词”且不补封面；现在依次尝试标题+歌手、标题+歌手+专辑、标题+专辑、纯标题查询，并按页收集最多 90 条候选后统一严格匹配（原曲后续页可胜出）。验证：新增 `local_media_lookup_pages_past_decoy_results_and_prefers_the_original`、查询候选断言；离线测试 **163 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check` 通过；Windows release 隔离实例真实网易云插件实测《晴天》补全封面与歌词成功（缓存文件已落盘）；未做 Android/Linux 与 `sulafat.bilibili` 实测，仍只补封面/歌词、不回写 ID3。
+
 ## 2026-12-28 曲库内容去重（保留 / 移入回收站）
 
 - [~] **[FEAT-036] 扫描曲库检测同内容重复歌曲并可移入回收站（UI 待预览确认）**：同大小文件 SHA-256 分组，默认保留文件名更干净的一首；设置→存储列出重复组与保留/重复标记，支持「保留重复项」（持久化 `kept_duplicate_hashes`）与带确认的「移入回收站」（Windows `SHFileOperationW`、Linux/Unix XDG Trash；Android 仅检测/保留）；删除后更新曲库/队列当前状态。验证：新增 3 个单测、离线测试 **162 passed / 4 ignored**、fmt/clippy、`cargo deny --offline check`、`bern check` 双端 49 components / 3 windows 通过；Windows release 构建 + 隔离实例扫描重复并截图 `vibe_images/sulafat-storage-duplicates-preview.png`，CLI `remove-duplicates` 实测移入回收站成功；未点击 UI 确认弹窗按钮、未 Linux 实机/Android SAF 验证；**UI 待预览确认**。
@@ -34,7 +38,7 @@
 ## 2026-12-28 Bug 修复、需求补齐与安全审计整改
 
 - [~] **[FEAT-033] 存储页缓存/下载上限与 SAF 导出设置（UI 待预览确认）**：在线缓存上限 Picker（256 MB–4 GB）与运行时生效、占用文案、清理在线缓存；Android SAF「下载与缓存导出文件夹」选择/清除（下载与错误日志导出优先写入该目录）；Fake-IP 开关入口；新增协议/命令/持久化与 `stream_cache` 运行时配额/清理单测。验证：离线测试、clippy、Android `cargo check`、双端 `bern check` 通过；未原生窗口/真机实测。
-- [~] **[FEAT-034] 本地缺失封面/歌词在线自动补全（未真实联网验证）**：播放缺封面或歌词的本地曲目时后台严格匹配并下载封面/歌词，缓存到 `covers/online_local_*` 与 `lyrics/online_local_*.json`，扫描/启用 Lua 时恢复，关闭 Lua 隐藏。验证：离线测试/clippy/Android check；未用真实插件验证。
+- [~] **[FEAT-034] 本地缺失封面/歌词在线自动补全（Windows 网易云已实测；其他平台/网关未实测）**：播放缺封面或歌词的本地曲目时后台严格匹配并下载封面/歌词，缓存到 `covers/online_local_*` 与 `lyrics/online_local_*.json`，扫描/启用 Lua 时恢复，关闭 Lua 隐藏。验证：离线测试/clippy；FIX-055 后 Windows 隔离实例真实 `sulafat.netease` 补全成功；未做 Android/Linux 与 `sulafat.bilibili` 实测。
 - [~] **[FIX-034] 在线喜欢翻页**：按 100/页翻页同步全部在线喜欢（最多 50 页去重）；验证：编译/离线单测，未真实账号 >100 首实测。
 - [x] **[FIX-035] 每日推荐四类板块补齐**：冷启动与缺失分类从加权池补齐四类，缓存校验四类齐全；验证：离线单测通过，未原生界面复查。
 - [~] **[FIX-036] 在线歌词/封面严格匹配**：精确标题优先、歌手冲突/时长差 >10 秒拒绝，封面取自同一匹配条目；验证：扩展单测通过，未真实联网回归。
@@ -67,7 +71,7 @@
 - [x] 在线播放边下边播（约 10 秒预缓冲）与完整缓存秒开（FEAT-027）；在线流缓存治理 V1（FEAT-032：稳定键、sidecar、配额、LRU、租约、取消、Spool、恢复清理）。
 - [~] **真实账号与联网回归**：真实 VIP/SVIP 音质提升与会员识别仅有离线单测/探针；真实扫码登录、插件商店下载安装、检查更新、本地无歌词歌曲的在线歌词查找未做全量真实联网回归；写入类操作（歌单/收藏/评论/推荐/一起听等）未接 UI。
 - [ ] 登录入口扩展：把插件已实现的短信/密码登录与导出 Cookie 接到账户页。
-- [~] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）：已落地 FEAT-034/FIX-036，播放本地曲目缺封面或歌词时后台在线补全并缓存，关闭 Lua 隐藏；**未用真实插件/真实在线源验证，未做全库批量预取**。
+- [~] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）：已落地 FEAT-034/FIX-036/FIX-055，播放本地曲目缺封面或歌词时后台在线补全并缓存，关闭 Lua 隐藏；**Windows 真实网易云已实测；Android/Linux 与 `sulafat.bilibili` 未实测，未做全库批量预取**。
 - [ ] 在线歌词/封面来源回退（如第三方源）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消与缓存；保持「关掉插件 = 纯本地播放器」：中止在途请求、清空在线列表并断言零请求。
 - [~] Lua 插件宿主超时/并发：单次 call 有预算/墙钟与 VM 重建，但 `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new` + `describe`，无独立 worker/崩溃隔离。
 - [~] 流缓存 V1 仅单测与编译验证，待原生窗口/真实在线音源实机复核（首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序、Android `statvfs`）；仍缺队列内在线曲目跨重启续播与 V1.1 连续前缀 Range/ETag 续传。
