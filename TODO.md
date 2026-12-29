@@ -6,7 +6,7 @@
 
 ## 2026-12-29 发布 v0.4.1-alpha.7
 
-- [~] **发布 `v0.4.1-alpha.7`**：在当前提交 `5eeadd1` 创建附注标签 `v0.4.1-alpha.7`，汇总本版 `FEAT-035`/`FEAT-036` 与 `FIX-049`–`FIX-055`；标签描述仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述。验证：创建附注标签并记录文档，未重跑构建/测试，tag 随本次提交推送，CI 产物待 CI 构建完成。
+- [~] **发布 `v0.4.1-alpha.7`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.7`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.1-alpha.6` 起的 commit 生成（仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FEAT-035`/`FEAT-036` 与 `FIX-049`–`FIX-055`。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，原 tag 移至升版提交并重新推送，CI 产物待 CI 构建完成。
 
 ## 2026-12-28 本地曲目在线补全分页匹配修复
 
@@ -103,7 +103,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.6` 已打 tag（CI 产物待构建完成）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.7` 已打 tag（CI 产物待构建完成）。
 - [ ] MSI 安装器：当前用 Bern 原生 `setup.exe`（`installer = "exe"`）；MSI 此前在中文路径工作区因 makecab DDF 编码与 MSI 1631 失败，需在 ASCII 构建目录复查。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
