@@ -16,6 +16,14 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2026-12-29 Windows 工作流打包改为 MSI
+
+**新增功能**
+- [FEAT-037] Windows 发行安装包由单窗口 Direct2D `setup.exe` 改为标准每用户 MSI（`lilt/Bern.toml` `installer = "msi"`）→ Windows 工作流继续执行 `bern check --target windows` + `bern package --target windows`，改为检测并上传 `Sulafat-<version>-windows-x64.msi`（保留便携 ZIP），CI 发布说明同步改为 MSI 推荐 + ZIP 便携版；Bern 0.7.1 内置 `makecab`/`msi.lib` 构建无需 WiX，MSI 默认每用户安装（无需管理员/UAC）、含目录选择向导、文件关联与系统设置卸载（影响范围：`lilt/Bern.toml`、`.github/workflows/multiplatform-beta.yml`、`AGENTS.md`、`TODO.md`；验证口径：工作流 YAML 校验、Bern 0.7.1 源码 `msi_name`/`package` 路径核对；本机 ASCII 路径用 PowerShell 环境（避开 Git Bash PATH 引号问题）执行 `bern package --target windows` 成功产出 `Lilt-0.4.1-alpha.8-windows-x64.msi` 与同名 zip；**未安装测试该 MSI、未触发 CI，待下次 tag 或手动 workflow_dispatch 验证**）。
+
+**修复**
+- 无。
+
 ## 2026-12-29 发布 v0.4.1-alpha.8
 
 **新增功能**
@@ -203,7 +211,7 @@ Player/
 
 - `lilt-backend` 持有曲库/队列/播放/歌单/推荐/流缓存/Lua 运行时等全部可变状态；`lilt-core` 只做 Bern 协议适配。持久化仍是 Backend 独占写入的 `state.json`，**没有 SQLite**。
 - `lilt-protocol` 的状态类型为 `#[state] Snapshot`，含 `backend_revision: i64`；适配层在命令或 `wake` 后拉取新快照并生成 `BackendEvent::SnapshotPublished { revision }`。CLI `state` 外层 `revision` 是 Bern 自身快照发布计数；`values.backend_revision` 是共享后端的权威修订号（首次 `wake` 初始化持久化、音频 worker 与扫描计划，初始 `backend_revision` 可比 Bern 外层高一位）。前后端仍在同一原生进程内，事件是进程内日志。
-- **系统“打开方式”/外部文件（FEAT-016）**：`lilt/Bern.toml` 的 `[[app.opens]]` 声明 `.flac/.mp3/.wav/.ogg/.oga/.m4a/.aac`；Windows 由 `setup.exe` 写入 `OpenWithProgids`/`Capabilities\FileAssociations` 与右键菜单。引擎在 `LiltEngine::wake()` 调 `bern::files::take_opened()`，经 `bern::files::file_path()` 转本地路径后调 `Backend::open_files`（只接受 `AUDIO_EXTENSIONS` 中存在的文件，加入会话 `opened_tracks`、替换队列并播放、跳转正在播放页）；`file:` 之外的 URL（如 Android `content:`）被忽略。
+- **系统“打开方式”/外部文件（FEAT-016）**：`lilt/Bern.toml` 的 `[[app.opens]]` 声明 `.flac/.mp3/.wav/.ogg/.oga/.m4a/.aac`；Windows 由 MSI 安装包写入 `OpenWithProgids`/`Capabilities\FileAssociations` 与右键菜单。引擎在 `LiltEngine::wake()` 调 `bern::files::take_opened()`，经 `bern::files::file_path()` 转本地路径后调 `Backend::open_files`（只接受 `AUDIO_EXTENSIONS` 中存在的文件，加入会话 `opened_tracks`、替换队列并播放、跳转正在播放页）；`file:` 之外的 URL（如 Android `content:`）被忽略。
 
 ### 3.3 Lua 插件运行时（Lazer 风格子集）
 
@@ -261,7 +269,7 @@ Player/
 - **在线能力依赖外部插件**：应用默认不随包分发任何在线插件；纯本地模式不发起在线请求；本地与在线结果未做统一来源去重；写入类操作（歌单/收藏/评论/推荐等）未接 UI，界面只接公开搜索、歌词、取流与登录。
 - **登录与凭据**：真实二维码扫码端到端登录与会话识别未做完整联网实测；VIP/SVIP 音质提升仅由插件层联网探针验证，应用内下载/播放页未重新点击复查；短信/密码/导出 Cookie 未接界面。
 - **流缓存与在线播放**：FEAT-032 的 `stream_cache` 仅单测与编译验证，**未在原生窗口/真实在线音源实测**首播、缓存秒开、切歌取消、配额驱逐、租约释放删除时序与 Android `statvfs`/文件句柄；未重跑 `bern check` 与 release 打包；FIX-056 将 `streams`/`spool`/`streams/saf` 迁至平台缓存目录并清理旧目录，FIX-057 拆分持久准入 48 MiB/传输硬上限 512 MiB、FIX-058 补齐 ETag/Last-Modified/`If-Range` 续传校验，均未在真实长曲/断流注入或 Android 真机验证。在线曲目不跨重启续播、不参与本地搜索/持久歌单；seek 到未下载位置等待顺序下载（无 Range 续传）；降级音质需 resolve 后按 `(requested,actual,suffix)` 精确复用；快路径仅接受 `actual_quality==requested_quality`。
-- **外部文件打开（FEAT-016）**：需重新安装新版本 `setup.exe` 才会写入文件关联（便携 ZIP 不注册）；只消费 `file:` URL（Android `content:` 未接入）；外部文件仅会话保留；未做原生安装/点击实测。
+- **外部文件打开（FEAT-016）**：需重新安装新版本 MSI 才会写入文件关联（便携 ZIP 不注册）；只消费 `file:` URL（Android `content:` 未接入）；外部文件仅会话保留；未做原生安装/点击实测。
 - **歌词视觉状态（FEAT-029，预览已确认）**：仅单测、`cargo check`/双端 `bern check`、Windows release 构建与静态预览图 `vibe_images/sulafat-now-playing-lyrics-states-preview.png` 验证，**未在原生窗口/Android 真机实测滚动动画、暂停恢复与布局**。
 - **网络与平台**：`host.http` 直连为固定 IP + rustls（Windows 系统 ROOT 证书库 / Android `cacerts` / Linux 系统 CA bundle），Windows/Android 静态系统代理或 PAC 时走 WinHTTP/HttpURLConnection（代理端解析域名，属信任边界；Windows proxy bypass 仍可能导致平台直连）；Fake-IP 默认拒绝，需在设置→存储打开 198.18.0.0/15 或通过 `LILT_FAKE_IP_POLICY`/`LILT_FAKE_IP_RANGES` 显式配置；Linux 传输仅在 WSL 单测/live 与 Windows 本机 live 冒烟验证，**未在 Linux 桌面应用内构建与播放实测**，且 Linux 仍不支持 `HTTPS_PROXY`；Android 直连 rustls 与 JNI `ProxySelector` 检测只通过编译校验，**未真机实测**。
 - **Android / 真机未验证**：`bern check --target android` 与 Android Rust check 通过、无 `MANAGE_EXTERNAL_STORAGE`，但真机/模拟器安装、竖屏 compact 布局、系统返回手势、SAF 文件夹选择/持久授权/递归扫描/播放缓存/下载与日志导出（只有 `file://` 替身单测与编译校验）、音频输出流断开自动重建、在线 JNI/rustls 传输与登录同步均**未真机实跑**；Android `content:` URI 的外部打开未接入；「我喜欢」行布局修复、Fake-IP 开关、存储页新增控件与「重复歌曲」面板**待预览确认**；Android 去重仅支持检测与保留，移入回收站不支持。
@@ -270,7 +278,7 @@ Player/
 - **本轮新增边界**：本地缺失封面/歌词自动补全仅在播放该本地曲目时触发后台匹配（未做全库批量预取），匹配规则仍为启发式（无歌词内容校验），关闭 Lua 隐藏但不删除磁盘缓存；Windows 隔离实例已用真实 `sulafat.netease` 插件实测按需补全封面与歌词（FIX-055 分页/专辑查询回退），未在 Android/Linux 实机或 `sulafat.bilibili` 实测；在线喜欢翻页未用真实账号验证；插件商店校验的是 GitHub tree 的 git blob SHA-1（无 tag 签名或已知-good 列表）；流量下载/状态崩溃注入未实测；存储页 UI 新增控件与正在播放大按钮隐藏**待用户预览确认**。
 - **Lua 子集**：不是完整 Lazer：无 ZIP 安装器、socket/WebSocket/timer/player/UI/data 权限、`host.add_setting`、KRC；Luau 与 Lua 5.3 语义不等价；`scan_plugins` 同步执行无独立 worker/崩溃隔离。
 - **外观与 DPI**：浅色/深色/跟随系统已发布；Bern 0.7.1 无运行时 UI 缩放/字号缩放 API，系统 DPI 自动跟随；搜索框为原生小圆角；系统字体。
-- **发行**：Windows `setup.exe` 未签名（SmartScreen 可能提示）；无自动下载安装更新；Android 自 v0.3.2 release 签名，旧 debug 包升级需卸载重装。
+- **发行**：Windows MSI 安装包未签名（SmartScreen 可能提示）；无自动下载安装更新；Android 自 v0.3.2 release 签名，旧 debug 包升级需卸载重装。
 - **性能与 UI 限制**：首次扫描逐个解析标签，无曲库索引缓存与进度百分比；列表未虚拟化；本地无歌词歌曲在线歌词查找与插件商店未做全量真实联网回归；多个历史 UI 变更仅编译/模拟验证（见 `TODO.md`）。
 - **打包冒烟**：`artifacts/release/` 未入库可清理；打包脚本冒烟前需 `TEMP`/`TMP` 为短合法 Windows 路径且本机无运行中的 Sulafat 实例（Bern 单实例互斥锁全局 `Local\Bern.dev.lilt.player`）。
 
@@ -294,7 +302,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta
 - **Bern glue 版本锁定**：CLI 固定 0.7.1，glue Cargo.toml 的 `^0.7.1` 会被解析到 0.7.3（Bern 0.7.2 增加必填 `window_drag` 导致 Header 不匹配）；CI 用 cargo wrapper 把 `lilt/target/bern/**` glue 的 `^0.7.1` 改为 `=0.7.1`（不要改 `--manifest-path` 斜杠）；Linux 与 Android 的 wrapper 现统一调用 `scripts/linux-cargo-wrapper.sh`，其中 Linux GTK app 清单（含 `bern-gtk`）会追加 `[patch.crates-io] bern-gtk = { path = "<repo>/lilt/vendor/bern-gtk" }`（修复 FIX-054）；本地 Linux 构建需使用同一脚本作为 cargo shim 或设置 `LILT_REAL_CARGO`。Windows 在 `bern check/package` 前复制仓库内 `packaging/windows/{glue,tools}-Cargo.lock`（`bern* v0.7.1`）。升级 Bern 时 CLI、`BERN_VERSION`、glue 与 `lilt/vendor/bern-gtk` 一起改。
 - **release job 的 gh**：`cd upload` 后无 `.git`，需 `GH_REPO` 或 `gh release ... -R "$REPO"`。
 - 工具链：CI 从 `AimesSoft/Bern` v0.7.1 下载 CLI；Rust `1.100.1`；Gradle 9.5.0（AGP 9.3.3 要求，wrapper 9.4.0 失败）、JDK 21、Android SDK `platforms;android-37.0`、`build-tools;37.0.0`、`ndk;29.0.14206865`。
-- 产物：Windows x64 `setup.exe` + 便携 ZIP（`installer = "exe"`，每用户安装到 `%LOCALAPPDATA%\Programs\Lilt`，含卸载器与 HKCU 文件关联；CI 冒烟 CLI `--help` 与 GUI 体积）；Linux x86_64/arm64 `.tar.gz`/`.deb`/`.flatpak`（GTK 4.14 / libadwaita 1.5，依赖 `libsoup-3.0-dev`、`libdbus-1-dev`、gstreamer 等；Flatpak 基于 `packaging/flatpak/dev.lilt.player.yml` + GNOME 50 SDK，图标上限 512×512；默认命令 `sulafat` 指向 GUI，`lilt` 保留为 CLI）；Android arm64 APK。
+- 产物：Windows x64 MSI 安装包 + 便携 ZIP（`installer = "msi"`，Bern 0.7.1 默认每用户 Windows Installer 包，无需管理员/UAC，含目录选择向导、文件关联与系统设置卸载；CI 冒烟 CLI `--help` 与 GUI 体积）；Linux x86_64/arm64 `.tar.gz`/`.deb`/`.flatpak`（GTK 4.14 / libadwaita 1.5，依赖 `libsoup-3.0-dev`、`libdbus-1-dev`、gstreamer 等；Flatpak 基于 `packaging/flatpak/dev.lilt.player.yml` + GNOME 50 SDK，图标上限 512×512；默认命令 `sulafat` 指向 GUI，`lilt` 保留为 CLI）；Android arm64 APK。
 - **Android release 签名（v0.3.2 起）**：密钥库 `C:\Users\houmu\sulafat-keystore\sulafat-release.p12`（alias `sulafat-release`，RSA-2048，证书 SHA-256 `7abfdce0e78404cea98aba776a1610979231d2b39b7da3b1d0bbeb059d6ae1a4`），**绝不提交**；GitHub secrets `ANDROID_KEYSTORE_B64`/`ANDROID_KEYSTORE_PASSWORD`/`ANDROID_KEY_ALIAS`/`ANDROID_KEY_PASSWORD`；CI 用 `apksigner verify --print-certs` 比对指纹，不符即失败；secret 缺失回退 debug。**keystore 或密码丢失 = 无法再发可覆盖升级更新，必须离线备份**。
 
 ### 6.2 手工调试命令
@@ -335,7 +343,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 ### 6.3 当前发行产物（v0.4.1-alpha.8）
 
 - 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.1-alpha.8>（prerelease）；验收与限制见 `docs/BETA-RELEASE.md`。
-- 资产：Windows x64 `setup.exe` 与便携 ZIP；Linux x86_64/arm64 `.deb`/`.flatpak`/`.tar.gz`；Android arm64 APK；每个文件附 `.sha256` 与 `SHA256SUMS.txt`。
+- 资产：Windows x64 MSI 与便携 ZIP；Linux x86_64/arm64 `.deb`/`.flatpak`/`.tar.gz`；Android arm64 APK；每个文件附 `.sha256` 与 `SHA256SUMS.txt`。
 - 本地 `artifacts/release/` 只是临时暂存（未入库、可清理）；发行以 GitHub Release 与 CI 产物为准。
 
 ## 7. 测试与验证口径

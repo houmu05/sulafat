@@ -82,7 +82,7 @@ jobs:
           Copy-Item packaging/windows/glue-Cargo.lock lilt/target/bern/windows/glue/Cargo.lock
           Copy-Item packaging/windows/tools-Cargo.lock lilt/target/bern/windows/tools/Cargo.lock
 
-      - name: Bern check, package setup.exe and smoke-test staged CLI
+      - name: Bern check, package MSI and smoke-test staged CLI
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -94,13 +94,13 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "bern package failed with exit code $LASTEXITCODE" }
           } finally { Pop-Location }
           $dist = 'lilt/target/bern/dist'
-          $setup = Get-ChildItem $dist -Filter '*-windows-*-setup.exe' -File | Select-Object -First 1
-          if (-not $setup -or $setup.Length -lt 1000000) { throw "setup.exe not produced in $dist" }
+          $installer = Get-ChildItem $dist -Filter '*-windows-*.msi' -File | Select-Object -First 1
+          if (-not $installer -or $installer.Length -lt 1000000) { throw "MSI not produced in $dist" }
           $zip = Get-ChildItem $dist -Filter '*.zip' -File | Select-Object -First 1
           $ver = '${{ needs.prepare.outputs.version }}'
           $out = 'release-dist'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item $setup.FullName (Join-Path $out "Sulafat-$ver-windows-x64-setup.exe")
+          Copy-Item $installer.FullName (Join-Path $out "Sulafat-$ver-windows-x64.msi")
           if ($zip) { Copy-Item $zip.FullName (Join-Path $out "Sulafat-$ver-windows-x64.zip") }
           $cli = Get-ChildItem 'lilt/target/bern/windows/package' -Recurse -Filter 'lilt.exe' -File | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
           if (-not $cli) { throw "staged CLI not found under package/" }
@@ -424,7 +424,7 @@ jobs:
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
-          echo "  - \`Sulafat-${VERSION}-windows-x64-setup.exe\`（推荐）：原生 WinUI 3 单窗口安装器，每用户安装到 \`%LOCALAPPDATA%\Programs\Lilt\`（免管理员权限），自带卸载器与开始菜单入口。未签名，SmartScreen 提示时选「仍要运行」。"
+          echo "  - \`Sulafat-${VERSION}-windows-x64.msi\`（推荐）：标准每用户 Windows Installer 安装包（无需管理员权限或 UAC），提供目录选择向导、开始菜单入口、文件关联与系统「设置 → 应用」卸载；未签名，SmartScreen 提示时选「仍要运行」。"
           echo "  - \`Sulafat-${VERSION}-windows-x64.zip\`：同内容便携版，完整解压后运行 \`lilt.exe\`。"
           echo "  - CI 构建含 Rust 单元测试、\`bern check\`、release 打包与随包 CLI \`--help\` 二进制冒烟。"
           echo "- **Linux x86_64 / arm64**（\`x86_64\` 对应 x86-64/AMD64，\`arm64\` 对应 ARM64/AArch64）："

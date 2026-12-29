@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-29 Windows 工作流打包改为 MSI
+
+- [~] **[FEAT-037] Windows 安装包改用 Bern 原生 MSI**：`lilt/Bern.toml` `installer = "msi"`；CI Windows job 检测/上传 `Sulafat-<version>-windows-x64.msi`（保留便携 ZIP），发布说明同步改为 MSI 推荐 + ZIP；MSI 无需管理员/UAC，含目录选择向导、文件关联与系统设置卸载。验证：工作流 YAML 校验、Bern 0.7.1 源码核对；本机 PowerShell 环境 `bern package --target windows` 成功产出 `Lilt-0.4.1-alpha.8-windows-x64.msi` 与 zip；未安装测试 MSI、未触发 CI，待下次 tag 或手动 workflow_dispatch 验证。
+
 ## 2026-12-29 发布 v0.4.1-alpha.8
 
 - [~] **发布 `v0.4.1-alpha.8`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.1-alpha.8`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.1-alpha.7` 起的 commit 生成（仅列本版「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FIX-056`–`FIX-059`。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，新附注标签创建于升版提交，CI 产物待 tag 推送后构建。
@@ -117,7 +121,7 @@
 ### D. 发行工程
 
 - [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.1-alpha.8` 已打 tag（CI 产物待构建完成）。
-- [ ] MSI 安装器：当前用 Bern 原生 `setup.exe`（`installer = "exe"`）；MSI 此前在中文路径工作区因 makecab DDF 编码与 MSI 1631 失败，需在 ASCII 构建目录复查。
+- [~] MSI 安装器：`lilt/Bern.toml` 已改用 `installer = "msi"`，Windows 工作流改为产出/上传 `Sulafat-<version>-windows-x64.msi` 并保留便携 ZIP（FEAT-037）；本机已成功构建 `Lilt-0.4.1-alpha.8-windows-x64.msi`，待安装测试与 CI 验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
 - [ ] 将页面/冒烟测试进一步自动化；若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
