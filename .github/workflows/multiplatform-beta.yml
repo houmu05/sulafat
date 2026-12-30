@@ -337,10 +337,16 @@ jobs:
           BERN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          export PATH="$RUNNER_TEMP/bern-pin-bin:$PATH"
+          if [ "$(command -v cargo)" != "$RUNNER_TEMP/bern-pin-bin/cargo" ]; then
+            echo "error: cargo shim is not first on PATH: $(command -v cargo)"
+            exit 1
+          fi
           cd lilt
           rustup target add aarch64-linux-android
           bern check --target android
           bern package --target android
+          grep -q '// lilt: reuse existing export folder' target/bern/android/project/app/src/main/kotlin/dev/bern/runtime/BernRuntime.kt
           mkdir -p "$GITHUB_WORKSPACE/release-dist"
           apk=$(ls target/bern/dist/*-android*.apk | head -n 1)
           cp "$apk" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"

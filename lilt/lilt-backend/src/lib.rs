@@ -63,6 +63,8 @@ const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
 const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
 const ONLINE_FAVORITES_PAGE_DELAY_MS: u64 = 400;
+const DOWNLOAD_FOLDER_NAME: &str = "Sulafat Downloads";
+const DOWNLOAD_COVER_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
@@ -293,6 +295,18 @@ struct OnlinePlayAudio {
 struct OnlineDownloadOutcome {
     path: PathBuf,
     label: String,
+    warning: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DownloadTags {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    album_artist: Option<String>,
+    year: Option<u32>,
+    lyrics: Option<String>,
+    cover_url: Option<String>,
 }
 
 enum DownloadTarget {
@@ -319,7 +333,7 @@ fn download_target_for(folder: &str, download_folder: Option<&str>) -> DownloadT
             staging_root: data_dir().join("downloads"),
         }
     } else {
-        DownloadTarget::Folder(PathBuf::from(folder).join("Sulafat Downloads"))
+        DownloadTarget::Folder(PathBuf::from(folder).join(DOWNLOAD_FOLDER_NAME))
     }
 }
 
@@ -5345,7 +5359,12 @@ impl Backend {
                 self.state.download_busy = false;
                 match outcome {
                     Ok(outcome) => {
-                        let note = format!("已下载到 {}", outcome.label);
+                        let note = match outcome.warning.as_deref() {
+                            Some(warning) => {
+                                format!("已下载到 {}（{warning}）", outcome.label)
+                            }
+                            None => format!("已下载到 {}", outcome.label),
+                        };
                         self.state.feedback = note.clone();
                         if self.state.current_id == track_id {
                             self.state.download_note = note;
@@ -8052,6 +8071,311 @@ fn unique_download_path(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
     candidate
 }
 
+fn clean_download_tag_text(value: Option<&str>, unknown: &[&str]) -> Option<String> {
+    let text = value?.trim();
+    if text.is_empty() || unknown.contains(&text) {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn download_tags_from_song(song: &OnlineSong) -> DownloadTags {
+    DownloadTags {
+        title: clean_download_tag_text(Some(&song.title), &["未知歌曲"]),
+        artist: clean_download_tag_text(Some(&song.artist), &["未知艺术家"]),
+        album: clean_download_tag_text(Some(&song.album), &["未知专辑"]),
+        album_artist: clean_download_tag_text(Some(&song.artist), &["未知艺术家"]),
+        cover_url: song
+            .cover_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn apply_download_song_value(tags: &mut DownloadTags, value: &serde_json::Value) -> Option<String> {
+    if let Some(title) = clean_download_tag_text(
+        value.get("title").and_then(serde_json::Value::as_str),
+        &["未知歌曲"],
+    ) {
+        tags.title = Some(title);
+    }
+    let artists = Backend::artist_names(&value["artists"]);
+    if artists != "未知艺术家" {
+        tags.artist = Some(artists.clone());
+        tags.album_artist = Some(artists);
+    }
+    if let Some(album) = clean_download_tag_text(
+        value.get("albumName").and_then(serde_json::Value::as_str),
+        &["未知专辑"],
+    ) {
+        tags.album = Some(album);
+    }
+    if let Some(url) = value
+        .get("coverUrl")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://"))
+    {
+        tags.cover_url = Some(url.to_string());
+    }
+    value
+        .get("albumId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+fn download_lyrics_text(value: &serde_json::Value) -> Option<String> {
+    let has_lyrics = |entry: &&serde_json::Value| {
+        entry.get("lrc").is_some() || entry.get("wordByWord").is_some()
+    };
+    let entry = if has_lyrics(&value) {
+        Some(value)
+    } else {
+        value.as_array().and_then(|items| {
+            items
+                .iter()
+                .find(|item| {
+                    item.get("synced").and_then(serde_json::Value::as_bool) == Some(true)
+                        && has_lyrics(item)
+                })
+                .or_else(|| items.iter().find(has_lyrics))
+        })
+    }?;
+    let lrc = entry
+        .get("lrc")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !lrc.is_empty() {
+        return Some(lrc.to_string());
+    }
+    let lines = parse_online_lyrics_value(entry);
+    if lines.is_empty() {
+        return None;
+    }
+    let text = lines
+        .iter()
+        .map(|line| {
+            if line.time_ms > 0 {
+                format!(
+                    "{}{}",
+                    format_lrc_timestamp(line.time_ms),
+                    line.text.trim_end()
+                )
+            } else {
+                line.text.trim().to_string()
+            }
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn gateway_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|item| {
+        item.as_u64()
+            .or_else(|| item.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
+    })
+}
+
+fn fetch_download_tags(runtime: &mut PluginRuntime, song: &OnlineSong) -> (DownloadTags, bool) {
+    let mut tags = download_tags_from_song(song);
+    let song_ok = match retry_gateway_call(
+        || runtime.call("song", serde_json::json!({"id": song.remote_id})),
+        thread::sleep,
+    ) {
+        Ok(value) => {
+            if let Some(album_id) = apply_download_song_value(&mut tags, &value)
+                && let Ok(album) = retry_gateway_call(
+                    || runtime.call("album", serde_json::json!({"id": album_id})),
+                    thread::sleep,
+                )
+            {
+                if let Some(year) =
+                    gateway_u64(&album, "year").filter(|year| (1000..=9999).contains(year))
+                {
+                    tags.year = Some(year as u32);
+                }
+                if tags.album.is_none() {
+                    tags.album = clean_download_tag_text(
+                        album.get("title").and_then(serde_json::Value::as_str),
+                        &["未知专辑"],
+                    );
+                }
+                if tags.cover_url.is_none() {
+                    tags.cover_url = album
+                        .get("coverUrl")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|url| url.starts_with("https://"))
+                        .map(str::to_string);
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if let Ok(value) = retry_gateway_call(
+        || runtime.lyrics(&song.provider, &song.remote_id),
+        thread::sleep,
+    ) {
+        tags.lyrics = download_lyrics_text(&value);
+    }
+    (tags, song_ok)
+}
+
+fn detect_cover_mime(data: &[u8]) -> Option<lofty::picture::MimeType> {
+    use lofty::picture::MimeType;
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(MimeType::Jpeg)
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some(MimeType::Png)
+    } else if data.starts_with(b"GIF8") {
+        Some(MimeType::Gif)
+    } else if data.starts_with(b"BM") {
+        Some(MimeType::Bmp)
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some(MimeType::Unknown("image/webp".into()))
+    } else {
+        None
+    }
+}
+
+fn write_download_tags(
+    path: &Path,
+    tags: &DownloadTags,
+    cover: Option<(&[u8], lofty::picture::MimeType)>,
+) -> Result<(), String> {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::{Picture, PictureType};
+    use lofty::probe::Probe;
+    use lofty::tag::{Accessor, ItemKey, Tag, TagExt};
+
+    let tagged = Probe::open(path)
+        .map_err(|error| format!("打开音频文件失败：{error}"))?
+        .guess_file_type()
+        .map_err(|error| format!("识别音频格式失败：{error}"))?
+        .read()
+        .map_err(|error| format!("读取音频标签失败：{error}"))?;
+    let tag_type = tagged.primary_tag_type();
+    let mut tag = tagged
+        .primary_tag()
+        .cloned()
+        .unwrap_or_else(|| Tag::new(tag_type));
+    if let Some(title) = tags.title.as_deref() {
+        tag.set_title(title.to_string());
+    }
+    if let Some(artist) = tags.artist.as_deref() {
+        tag.set_artist(artist.to_string());
+    }
+    if let Some(album) = tags.album.as_deref() {
+        tag.set_album(album.to_string());
+    }
+    if let Some(album_artist) = tags.album_artist.as_deref() {
+        tag.insert_text(ItemKey::AlbumArtist, album_artist.to_string());
+    }
+    if let Some(year) = tags.year {
+        tag.set_year(year);
+    }
+    if let Some(lyrics) = tags
+        .lyrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tag.insert_text(ItemKey::Lyrics, lyrics.to_string());
+    }
+    if let Some((data, mime)) = cover
+        && !data.is_empty()
+    {
+        tag.remove_picture_type(PictureType::CoverFront);
+        tag.push_picture(Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(mime),
+            None,
+            data.to_vec(),
+        ));
+    }
+    let mut write_options = WriteOptions::new();
+    write_options.use_id3v23(true);
+    tag.save_to_path(path, write_options)
+        .map_err(|error| format!("写入音频标签失败：{error}"))
+}
+
+fn enrich_download_file(
+    runtime: &mut PluginRuntime,
+    path: &Path,
+    song: &OnlineSong,
+) -> Option<String> {
+    let (tags, song_ok) = fetch_download_tags(runtime, song);
+    let cover = tags.cover_url.as_deref().and_then(|url| {
+        let bytes = runtime
+            .download_media(url, BTreeMap::new(), DOWNLOAD_COVER_MAX_BYTES)
+            .ok()?;
+        let mime = detect_cover_mime(&bytes)?;
+        Some((bytes, mime))
+    });
+    let mut warnings = Vec::new();
+    if !song_ok {
+        warnings.push("在线元数据获取失败".to_string());
+    }
+    if tags.cover_url.is_some() && cover.is_none() {
+        warnings.push("封面获取失败".to_string());
+    }
+    let cover_ref = cover
+        .as_ref()
+        .map(|(bytes, mime)| (bytes.as_slice(), mime.clone()));
+    if let Err(error) = write_download_tags(path, &tags, cover_ref) {
+        warnings.push(format!("标签写入失败：{error}"));
+    }
+    (!warnings.is_empty()).then(|| warnings.join("；"))
+}
+
+fn saf_exported_file_number(candidate: &str, wanted: &str) -> Option<u32> {
+    if candidate == wanted {
+        return Some(0);
+    }
+    let (stem, suffix) = wanted.rsplit_once('.')?;
+    let prefix = format!("{stem} (");
+    let suffix = format!(").{suffix}");
+    candidate
+        .strip_prefix(&prefix)?
+        .strip_suffix(&suffix)?
+        .parse::<u32>()
+        .ok()
+        .filter(|number| *number >= 2)
+}
+
+fn exported_saf_file(folder_uri: &str, file_name: &str) -> (String, String) {
+    let mut best: Option<(u32, String, String)> = None;
+    if let Ok(entries) = bern::files::list(folder_uri) {
+        for entry in entries {
+            if entry.folder {
+                continue;
+            }
+            if let Some(number) = saf_exported_file_number(&entry.name, file_name)
+                && best
+                    .as_ref()
+                    .is_none_or(|(current, _, _)| number >= *current)
+            {
+                best = Some((number, entry.url, entry.name));
+            }
+        }
+    }
+    match best {
+        Some((_, uri, name)) => (uri, name),
+        None => (folder_uri.to_string(), file_name.to_string()),
+    }
+}
+
 fn run_online_download_worker(
     source: &PluginSource,
     options: RuntimeOptions,
@@ -8074,12 +8398,17 @@ fn run_online_download_worker(
             let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
             let temp = dir.join(format!(".{stem}.tmp-{nonce}"));
             stream_online_to_file(&permissions, &resolved, &temp)?;
+            let warning = enrich_download_file(&mut runtime, &temp, song);
             if stream_cache::atomic_replace(&temp, &path).is_err() {
                 let _ = fs::remove_file(&temp);
                 return Err("无法保存下载文件".into());
             }
             let label = path.display().to_string();
-            Ok(OnlineDownloadOutcome { path, label })
+            Ok(OnlineDownloadOutcome {
+                path,
+                label,
+                warning,
+            })
         }
         DownloadTarget::SafTree {
             tree_uri,
@@ -8089,33 +8418,36 @@ fn run_online_download_worker(
                 .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
             let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
             let staging = staging_root.join(format!("stage-{}-{nonce}", std::process::id()));
-            let written = (|| -> Result<(PathBuf, String), String> {
-                fs::create_dir_all(&staging)
+            let written = (|| -> Result<(PathBuf, String, Option<String>), String> {
+                let export_dir = staging.join(DOWNLOAD_FOLDER_NAME);
+                fs::create_dir_all(&export_dir)
                     .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
-                let staged = unique_download_path(&staging, stem, &suffix);
                 let temp = staging.join(format!(".{stem}.part"));
                 stream_online_to_file(&permissions, &resolved, &temp)?;
+                let warning = enrich_download_file(&mut runtime, &temp, song);
+                let file_name = format!("{stem}.{suffix}");
+                let staged = export_dir.join(&file_name);
                 if stream_cache::atomic_replace(&temp, &staged).is_err() {
                     return Err("无法写入下载暂存文件".into());
                 }
-                let file_name = staged
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(stem)
-                    .to_string();
-                let uri = bern::platform::export_path(&staged, tree_uri)
+                let folder_uri = bern::platform::export_path(&export_dir, tree_uri)
                     .map_err(|error| format!("无法写入媒体库文件夹：{}", error.message))?;
-                let exported = folder_label(&uri);
-                let label = if exported.contains('/') {
-                    exported
+                let (exported_uri, exported_name) = exported_saf_file(&folder_uri, &file_name);
+                let exported_label = folder_label(&exported_uri);
+                let label = if exported_label.contains('/') {
+                    exported_label
                 } else {
-                    format!("{}/{}", folder_label(tree_uri), file_name)
+                    format!("{}/{}", folder_label(&folder_uri), exported_name)
                 };
-                Ok((PathBuf::from(uri), label))
+                Ok((PathBuf::from(exported_uri), label, warning))
             })();
             let _ = fs::remove_dir_all(&staging);
-            let (path, label) = written?;
-            Ok(OnlineDownloadOutcome { path, label })
+            let (path, label, warning) = written?;
+            Ok(OnlineDownloadOutcome {
+                path,
+                label,
+                warning,
+            })
         }
     }
 }
@@ -15096,6 +15428,164 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.auth, vec!["qr", "cookie", "sms"]);
+    }
+
+    fn write_test_flac(path: &Path) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"fLaC");
+        bytes.push(0x00);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x22]);
+        bytes.extend_from_slice(&4096u16.to_be_bytes());
+        bytes.extend_from_slice(&4096u16.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let packed: u64 = (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 44_100u64;
+        bytes.extend_from_slice(&packed.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.push(0x81);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x40]);
+        bytes.extend_from_slice(&[0u8; 64]);
+        bytes.extend_from_slice(&[0u8; 64]);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn download_tags_use_gateway_song_album_and_prefer_synced_lyrics() {
+        let song = OnlineSong {
+            id: "sulafat.netease:song:1".into(),
+            remote_id: "1".into(),
+            plugin_id: "sulafat.netease".into(),
+            provider: "netease".into(),
+            source_name: "网易云音乐".into(),
+            title: "p a r a d 0 x 1 c".into(),
+            artist: "STARSET".into(),
+            album: "未知专辑".into(),
+            duration_ms: 2500,
+            cover_url: Some("https://p1.music.126.net/cover.jpg".into()),
+        };
+        let mut tags = download_tags_from_song(&song);
+        assert_eq!(tags.title.as_deref(), Some("p a r a d 0 x 1 c"));
+        assert_eq!(tags.artist.as_deref(), Some("STARSET"));
+        assert_eq!(tags.album, None);
+        assert_eq!(tags.album_artist.as_deref(), Some("STARSET"));
+
+        let album_id = apply_download_song_value(
+            &mut tags,
+            &serde_json::json!({
+                "title": "p a r a d 0 x 1 c",
+                "artists": [{"id": "1", "name": "STARSET"}],
+                "albumName": "HORIZONS",
+                "albumId": "123",
+                "coverUrl": "https://p1.music.126.net/hd.jpg"
+            }),
+        );
+        assert_eq!(album_id.as_deref(), Some("123"));
+        assert_eq!(tags.album.as_deref(), Some("HORIZONS"));
+        assert_eq!(
+            tags.cover_url.as_deref(),
+            Some("https://p1.music.126.net/hd.jpg")
+        );
+        assert_eq!(
+            gateway_u64(&serde_json::json!({"year": 2021}), "year"),
+            Some(2021)
+        );
+        let lyrics = download_lyrics_text(&serde_json::json!([
+            {"synced": false, "lrc": "[00:01.00]plain"},
+            {"synced": true, "lrc": "[00:01.00]synced", "translation": "[00:01.00]翻译"}
+        ]));
+        assert_eq!(lyrics.as_deref(), Some("[00:01.00]synced"));
+        let yrc_only = download_lyrics_text(&serde_json::json!([{
+            "synced": true,
+            "wordByWord": "[1000,2000](1000,500,0)Hello (1500,500,0)world"
+        }]));
+        assert_eq!(yrc_only.as_deref(), Some("[00:01.000]Hello world"));
+    }
+
+    #[test]
+    fn download_tag_writer_embeds_metadata_and_cover_into_flac() {
+        use lofty::file::TaggedFileExt;
+        use lofty::probe::Probe;
+        use lofty::tag::Accessor;
+
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-download-tags-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("STARSET - p a r a d 0 x 1 c.flac.part");
+        write_test_flac(&path);
+        let tags = DownloadTags {
+            title: Some("p a r a d 0 x 1 c".into()),
+            artist: Some("STARSET".into()),
+            album: Some("HORIZONS".into()),
+            album_artist: Some("STARSET".into()),
+            year: Some(2021),
+            lyrics: Some("[00:01.00]synced".into()),
+            cover_url: None,
+        };
+        let cover = b"\x89PNG\r\n\x1a\ncover-bytes";
+        write_download_tags(
+            &path,
+            &tags,
+            Some((cover.as_slice(), lofty::picture::MimeType::Png)),
+        )
+        .unwrap();
+
+        let tagged = Probe::open(&path)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .read()
+            .unwrap();
+        let tag = tagged.primary_tag().expect("FLAC vorbis comments");
+        assert_eq!(tag.title().as_deref(), Some("p a r a d 0 x 1 c"));
+        assert_eq!(tag.artist().as_deref(), Some("STARSET"));
+        assert_eq!(tag.album().as_deref(), Some("HORIZONS"));
+        assert_eq!(tag.year(), Some(2021));
+        assert_eq!(
+            tag.get_string(&lofty::tag::ItemKey::AlbumArtist),
+            Some("STARSET")
+        );
+        assert_eq!(
+            tag.get_string(&lofty::tag::ItemKey::Lyrics),
+            Some("[00:01.00]synced")
+        );
+        let pictures = tag.pictures();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(
+            pictures[0].pic_type(),
+            lofty::picture::PictureType::CoverFront
+        );
+        assert_eq!(pictures[0].data(), cover.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saf_exported_file_matches_numbered_duplicate_names() {
+        assert_eq!(
+            saf_exported_file_number("Artist - Song.flac", "Artist - Song.flac"),
+            Some(0)
+        );
+        assert_eq!(
+            saf_exported_file_number("Artist - Song (2).flac", "Artist - Song.flac"),
+            Some(2)
+        );
+        assert_eq!(
+            saf_exported_file_number("Artist - Song (10).flac", "Artist - Song.flac"),
+            Some(10)
+        );
+        assert_eq!(
+            saf_exported_file_number("Artist - Song (1).flac", "Artist - Song.flac"),
+            None
+        );
+        assert_eq!(
+            saf_exported_file_number("Artist - Song (2).mp3", "Artist - Song.flac"),
+            None
+        );
+        assert_eq!(
+            saf_exported_file_number("Other.flac", "Artist - Song.flac"),
+            None
+        );
     }
 
     #[test]

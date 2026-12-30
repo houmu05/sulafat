@@ -46,6 +46,33 @@ has_bern_gtk() {
   grep -Eq '^(\[dependencies\.bern-gtk\]|bern-gtk[[:space:]]*=)' "$1"
 }
 
+patch_android_runtime() {
+  local manifest="$1"
+  case "${manifest//\\//}" in
+    *target/bern/android/glue/Cargo.toml) ;;
+    *) return 0 ;;
+  esac
+  local glue_dir project_dir runtime python
+  glue_dir="$(cd "$(dirname "$manifest")" && pwd)"
+  project_dir="$glue_dir/../project"
+  runtime="$project_dir/app/src/main/kotlin/dev/bern/runtime/BernRuntime.kt"
+  if [ ! -f "$runtime" ]; then
+    return 0
+  fi
+  python=""
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      python="$candidate"
+      break
+    fi
+  done
+  if [ -z "$python" ]; then
+    echo "error: python is required to patch the generated Android runtime" >&2
+    exit 1
+  fi
+  "$python" "$REPO_ROOT/scripts/patch-android-runtime.py" "$runtime"
+}
+
 case "$MANIFEST" in
   */target/bern/*|target/bern/*)
     if [ -f "$MANIFEST" ]; then
@@ -57,6 +84,7 @@ case "$MANIFEST" in
         fi
         printf '\n[patch.crates-io]\nbern-gtk = { path = "%s" }\n' "$VENDOR" >> "$MANIFEST"
       fi
+      patch_android_runtime "$MANIFEST"
     fi
     ;;
 esac

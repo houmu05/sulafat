@@ -4,6 +4,11 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-30 在线下载写入网关元数据/封面并修复 Android 导出目录
+
+- [~] **[FEAT-048] 在线下载写入网关元数据、封面与歌词**：下载临时文件上调用网关 `song`/`album`/`lyrics` 取标题/歌手/专辑/专辑艺术家/年份/歌词/封面 URL，经 `download_media`（≤4 MiB）取封面，使用 `lofty` 写 FLAC/OGG Vorbis Comments + PICTURE、MP3/WAV/AAC ID3v2.3、M4A MP4 ilst；元数据或标签失败不阻断保存但提示警告。验证：新增 2 个单测（含无扩展名临时文件），并用本机真实 STARSET FLAC 副本临时探针回读标签/封面；离线 **173 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check`、Android `cargo check` 通过；**未真实联网下载复测、未验证 MP3/M4A 实文件、未 Android 真机确认**。
+- [~] **[FIX-068] Android SAF 下载创建并复用 `Sulafat Downloads` 目录**：SAF 下载先构建 `Sulafat Downloads/<歌手 - 歌名>.<ext>` 暂存目录再调用 `export_path` 导出整目录，并用 `bern::files::list` 定位新文件 URI；`scripts/linux-cargo-wrapper.sh` 在 Android glue cargo 调用时运行 `scripts/patch-android-runtime.py` 修补生成的 `BernRuntime.kt` `exportPath` 复用已有目录，CI Android 步骤显式 shim 优先并断言补丁标记。验证：新增 `saf_exported_file_matches_numbered_duplicate_names` 单测、补丁脚本本地副本与 wrapper 集成两次幂等、`bash -n`、Python 语法、Android `cargo check` 通过；**未构建 APK、未 Android 真机验证**。
+
 ## 2026-12-30 修复 Linux GTK 崩溃补丁未注入 CI 构建
 
 - [x] **[FIX-063] Linux/Flatpak 实际未用 vendored `bern-gtk`（FIX-054 补丁从未生效）**：Bern `modules::configure` 把生成的 `app/Cargo.toml` 重写为 `[dependencies.bern-gtk]` 分表格式，wrapper 的 `grep '^bern-gtk'` 永不命中，CI 从 crates.io 编译未修补 `bern-gtk v0.7.1`，故 `0.4.2-alpha.1` Flatpak 仍有 `Finalizing BernLazyGrid ... children left` 警告；wrapper 同时匹配两种清单布局并支持 `--manifest-path=`，Linux 构建步骤显式把 cargo shim 放 `PATH` 最前并断言 `[dependencies.bern-gtk]`、`lilt/vendor/bern-gtk` 与 `[patch.crates-io]` 存在。验证：`bash -n`、YAML 解析、本地两种清单模拟注入/幂等通过，CI 0.4.2-alpha.1 日志确认此前未注入；WSL Debian 实测 CI 流程构建成功，`Compiling bern-gtk v0.7.1 (.../lilt/vendor/bern-gtk)`、清单含 `=0.7.1` 与 `[patch.crates-io]`，vendored `bern-gtk` `on_a_display` 回归测试（WSLg）`1 passed`；WSLg 运行应用多轮页面/设置切换 + 正常关窗 `Finalizing`/`CRITICAL` 均为 0，去掉修补的对照构建复现 3 次 `Finalizing BernLazyGrid` 并段错误；**已发布 Flatpak 仍含未修补 bern-gtk，未在 WSL 实际构建 Flatpak bundle，需下次 CI 构建/发版确认**。
@@ -163,5 +168,5 @@
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **169 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **173 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
 - 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。
