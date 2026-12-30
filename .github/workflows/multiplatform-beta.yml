@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.2-alpha.1)
+        description: Release version label (for example 0.4.2-alpha.3)
         required: true
-        default: 0.4.2-alpha.1
+        default: 0.4.2-alpha.3
         type: string
   push:
     tags:
@@ -432,11 +432,11 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 无"
+          echo "- 在线下载歌曲完成后通过已启用的 Lua 网关补全标题、歌手、专辑、年份、歌词与封面并写入音频标签（FLAC/OGG/Opus 写 Vorbis Comments + PICTURE，MP3/WAV/AAC 写 ID3v2.3，M4A 写 MP4 ilst），元数据或写标签失败不阻断下载。"
           echo "### Bug 修复"
           echo
-          echo "- 本地曲目在线歌词查找仅请求歌曲类搜索，遇 405/429/5xx/空响应做有限退避重试，区分“无歌词”与限流/上游失败。"
-          echo "- 启动时不再自动同步在线喜欢，改为打开“我喜欢”页时按需同步并限制分页请求节奏。"
+          echo "- Android SAF 下载改为导出 \`Sulafat Downloads/\` 目录并在构建期修补 Bern Android runtime 复用已有目录，不再把文件直接写入选定目录根部。"
+          echo "- Linux/Flatpak 构建重新注入 vendored \`bern-gtk\` 补丁，修复 LazyGrid/LazyRow 销毁时的崩溃。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："

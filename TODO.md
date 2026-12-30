@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-30 发布 v0.4.2-alpha.3
+
+- [~] **发布 `v0.4.2-alpha.3`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-alpha.3`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.2-alpha.1` 起的 commit 生成（仅列「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FIX-063`、`FEAT-048`、`FIX-068`；已撤回的 `v0.4.2-alpha.2` 不在发行序列内。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，新附注标签创建于升版提交，CI 产物待 tag 推送后构建。
+
 ## 2026-12-30 在线下载写入网关元数据/封面并修复 Android 导出目录
 
 - [~] **[FEAT-048] 在线下载写入网关元数据、封面与歌词**：下载临时文件上调用网关 `song`/`album`/`lyrics` 取标题/歌手/专辑/专辑艺术家/年份/歌词/封面 URL，经 `download_media`（≤4 MiB）取封面，使用 `lofty` 写 FLAC/OGG Vorbis Comments + PICTURE、MP3/WAV/AAC ID3v2.3、M4A MP4 ilst；元数据或标签失败不阻断保存但提示警告。验证：新增 2 个单测（含无扩展名临时文件），并用本机真实 STARSET FLAC 副本临时探针回读标签/封面；离线 **173 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check`、Android `cargo check` 通过；**未真实联网下载复测、未验证 MP3/M4A 实文件、未 Android 真机确认**。
@@ -142,7 +146,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-alpha.1` 已打 tag（CI 产物待构建完成）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-alpha.3` 已打 tag（CI 产物待构建完成）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
