@@ -64,7 +64,21 @@ const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
 const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
 const ONLINE_FAVORITES_PAGE_DELAY_MS: u64 = 400;
 const DOWNLOAD_FOLDER_NAME: &str = "Sulafat Downloads";
+const SAF_DOWNLOAD_FOLDER_NAME: &str = "Sulafat Download";
+#[cfg(any(target_os = "android", test))]
+const SAF_LOG_FOLDER_NAME: &str = "Logs";
+#[cfg(any(target_os = "android", test))]
+const SAF_LOCAL_MUSIC_FOLDER_NAME: &str = "Local Music";
+const SAF_LYRICS_FOLDER_NAME: &str = "Lyrics";
+#[cfg(any(target_os = "android", test))]
+const SAF_LAYOUT_DIRS: [&str; 4] = [
+    SAF_LOG_FOLDER_NAME,
+    SAF_DOWNLOAD_FOLDER_NAME,
+    SAF_LOCAL_MUSIC_FOLDER_NAME,
+    SAF_LYRICS_FOLDER_NAME,
+];
 const DOWNLOAD_COVER_MAX_BYTES: usize = 4 * 1024 * 1024;
+static SAF_EXPORT_LOCK: Mutex<()> = Mutex::new(());
 
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
@@ -307,6 +321,11 @@ struct DownloadTags {
     year: Option<u32>,
     lyrics: Option<String>,
     cover_url: Option<String>,
+}
+
+struct DownloadEnrichment {
+    warning: Option<String>,
+    lyrics: Option<String>,
 }
 
 enum DownloadTarget {
@@ -2520,6 +2539,22 @@ impl Backend {
             .as_deref()
             .map(folder_label)
             .unwrap_or_default();
+        #[cfg(target_os = "android")]
+        {
+            let mut trees = Vec::new();
+            if is_saf_url(&self.state.folder) {
+                trees.push(self.state.folder.clone());
+            }
+            if let Some(folder) = self
+                .persist
+                .download_folder
+                .as_deref()
+                .filter(|folder| is_saf_url(folder))
+            {
+                trees.push(folder.to_string());
+            }
+            spawn_saf_layout_setup(trees);
+        }
         self.state.allow_fake_ip = self.persist.allow_fake_ip;
         lilt_lua::set_fake_ip_allow_198_18(self.persist.allow_fake_ip);
         self.refresh_cache_state();
@@ -2586,22 +2621,20 @@ impl Backend {
                 .and_then(|name| name.to_str())
                 .unwrap_or("sulafat-diagnostic.log")
                 .to_string();
-            match bern::platform::export_path(&path, &tree_uri) {
-                Ok(uri) => {
-                    let exported = folder_label(&uri);
-                    let label = if exported.contains('/') {
-                        exported
-                    } else {
-                        format!("{}/{}", folder_label(&tree_uri), file_name)
-                    };
+            let exported = fs::read(&path)
+                .map_err(|error| format!("无法读取日志文件：{error}"))
+                .and_then(|bytes| {
+                    export_saf_file_into_folder(&tree_uri, SAF_LOG_FOLDER_NAME, &file_name, &bytes)
+                });
+            match exported {
+                Ok((_file_uri, label)) => {
                     let _ = fs::remove_file(&path);
                     self.state.log_export_note = format!("已导出错误日志（已脱敏）：{label}");
                     return;
                 }
-                Err(error) => {
+                Err(message) => {
                     self.state.log_export_note = format!(
-                        "无法写入 SAF 文件夹（{}），日志已保存在应用目录：{}",
-                        error.message,
+                        "无法写入 SAF 文件夹（{message}），日志已保存在应用目录：{}",
                         path.display()
                     );
                     return;
@@ -2848,7 +2881,11 @@ impl Backend {
             .spawn(move || {
                 let result = match path {
                     Some(path) => scan_folder(&path),
-                    None => scan_saf_folder(&scan_url),
+                    None => {
+                        #[cfg(target_os = "android")]
+                        let _ = ensure_saf_layout(&scan_url);
+                        scan_saf_folder(&scan_url)
+                    }
                 };
                 let _ = tx.send(result);
                 if let Some(wake) = wake {
@@ -4514,6 +4551,8 @@ impl Backend {
         let duration_ms = track.duration_ms;
         let track_id = track.id.clone();
         let cache_key = local_media_cache_key(track);
+        let saf_tree = (is_saf_url(&self.state.folder) && is_saf_url(&track.id))
+            .then(|| self.state.folder.clone());
         let generation = self.lyric_lookup_generation;
         let tx = self.lyric_tx.clone();
         let wake = self.wake.clone();
@@ -4532,6 +4571,7 @@ impl Backend {
                     need_cover,
                     need_lyrics,
                     &cache_key,
+                    saf_tree.as_deref(),
                 );
                 let _ = tx.send(LyricLookupResult {
                     track_id,
@@ -7277,6 +7317,7 @@ fn lookup_local_media_worker(
     need_cover: bool,
     need_lyrics: bool,
     cache_key: &str,
+    saf_tree: Option<&str>,
 ) -> LocalMediaOutcome {
     let mut outcome = LocalMediaOutcome {
         cover: None,
@@ -7368,6 +7409,11 @@ fn lookup_local_media_worker(
         })();
         if let Ok(lyric) = &result {
             save_local_online_lyric(cache_key, lyric);
+            if let Some(tree_uri) = saf_tree {
+                let lrc = lyric_entries_to_lrc(&lyric.lines);
+                let lrc_name = local_lyric_file_name(title, artist);
+                let _ = export_saf_lyrics(tree_uri, &lrc_name, &lrc);
+            }
         }
         outcome.lyric = Some(result);
     }
@@ -8071,6 +8117,18 @@ fn unique_download_path(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
     candidate
 }
 
+fn write_download_lyric_sidecar(audio_path: &Path, lyrics: &str) -> Result<(), String> {
+    let path = audio_path.with_extension("lrc");
+    let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("lrc.tmp-{nonce}"));
+    fs::write(&temp, lyrics.as_bytes()).map_err(|error| format!("写入歌词文件失败：{error}"))?;
+    if stream_cache::atomic_replace(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err("保存歌词文件失败".into());
+    }
+    Ok(())
+}
+
 fn clean_download_tag_text(value: Option<&str>, unknown: &[&str]) -> Option<String> {
     let text = value?.trim();
     if text.is_empty() || unknown.contains(&text) {
@@ -8314,7 +8372,7 @@ fn enrich_download_file(
     runtime: &mut PluginRuntime,
     path: &Path,
     song: &OnlineSong,
-) -> Option<String> {
+) -> DownloadEnrichment {
     let (tags, song_ok) = fetch_download_tags(runtime, song);
     let cover = tags.cover_url.as_deref().and_then(|url| {
         let bytes = runtime
@@ -8336,7 +8394,49 @@ fn enrich_download_file(
     if let Err(error) = write_download_tags(path, &tags, cover_ref) {
         warnings.push(format!("标签写入失败：{error}"));
     }
-    (!warnings.is_empty()).then(|| warnings.join("；"))
+    let lyrics = tags
+        .lyrics
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    DownloadEnrichment {
+        warning: (!warnings.is_empty()).then(|| warnings.join("；")),
+        lyrics,
+    }
+}
+
+fn lyric_entries_to_lrc(lines: &[LyricEntry]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let text = line.text.trim_end();
+        if text.trim().is_empty() {
+            continue;
+        }
+        if line.time_ms > 0 {
+            out.push_str(&format_lrc_timestamp(line.time_ms));
+            out.push_str(text);
+        } else {
+            out.push_str(text.trim());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn local_lyric_file_name(title: &str, artist: &str) -> String {
+    let title = sanitize_download_component(title);
+    let artist = sanitize_download_component(artist);
+    let artist = if artist.is_empty() || artist == "未知艺术家" {
+        String::new()
+    } else {
+        artist
+    };
+    let stem = match (artist.is_empty(), title.is_empty()) {
+        (false, false) => format!("{artist} - {title}"),
+        (true, false) => title,
+        (false, true) => artist,
+        (true, true) => "sulafat-lyrics".into(),
+    };
+    format!("{stem}.lrc")
 }
 
 fn saf_exported_file_number(candidate: &str, wanted: &str) -> Option<u32> {
@@ -8376,6 +8476,146 @@ fn exported_saf_file(folder_uri: &str, file_name: &str) -> (String, String) {
     }
 }
 
+fn saf_export_label(folder_uri: &str, file_uri: &str, file_name: &str) -> String {
+    let exported_label = folder_label(file_uri);
+    if exported_label.contains('/') {
+        exported_label
+    } else {
+        format!("{}/{}", folder_label(folder_uri), file_name)
+    }
+}
+
+fn saf_folder_has_file(tree_uri: &str, folder_name: &str, file_name: &str) -> bool {
+    let Ok(entries) = bern::files::list(tree_uri) else {
+        return false;
+    };
+    let Some(folder) = entries
+        .into_iter()
+        .find(|entry| entry.folder && entry.name == folder_name)
+    else {
+        return false;
+    };
+    let Ok(files) = bern::files::list(&folder.url) else {
+        return false;
+    };
+    files.iter().any(|entry| {
+        !entry.folder
+            && (entry.name == file_name
+                || saf_exported_file_number(&entry.name, file_name).is_some())
+    })
+}
+
+fn export_saf_file_into_folder_unlocked(
+    tree_uri: &str,
+    folder_name: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    let staging_root = data_dir().join("downloads");
+    fs::create_dir_all(&staging_root)
+        .map_err(|error| format!("无法创建 SAF 导出暂存目录：{error}"))?;
+    let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+    let staging = staging_root.join(format!("export-{}-{nonce}", std::process::id()));
+    let written = (|| -> Result<(String, String), String> {
+        let export_dir = staging.join(folder_name);
+        fs::create_dir_all(&export_dir)
+            .map_err(|error| format!("无法创建 SAF 导出暂存目录：{error}"))?;
+        fs::write(export_dir.join(file_name), bytes)
+            .map_err(|error| format!("无法写入 SAF 导出暂存文件：{error}"))?;
+        let folder_uri = bern::platform::export_path(&export_dir, tree_uri)
+            .map_err(|error| format!("无法写入 SAF 文件夹：{}", error.message))?;
+        let (file_uri, exported_name) = exported_saf_file(&folder_uri, file_name);
+        let label = saf_export_label(&folder_uri, &file_uri, &exported_name);
+        Ok((file_uri, label))
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    written
+}
+
+#[cfg(target_os = "android")]
+fn export_saf_file_into_folder(
+    tree_uri: &str,
+    folder_name: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    let _guard = SAF_EXPORT_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    export_saf_file_into_folder_unlocked(tree_uri, folder_name, file_name, bytes)
+}
+
+fn export_saf_lyrics(tree_uri: &str, file_name: &str, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let _guard = SAF_EXPORT_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if saf_folder_has_file(tree_uri, SAF_LYRICS_FOLDER_NAME, file_name) {
+        return Ok(());
+    }
+    export_saf_file_into_folder_unlocked(
+        tree_uri,
+        SAF_LYRICS_FOLDER_NAME,
+        file_name,
+        text.as_bytes(),
+    )
+    .map(|_| ())
+}
+
+#[cfg(target_os = "android")]
+fn ensure_saf_layout(tree_uri: &str) -> Result<(), String> {
+    let _guard = SAF_EXPORT_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let staging_root = data_dir().join("downloads");
+    fs::create_dir_all(&staging_root)
+        .map_err(|error| format!("无法创建 SAF 布局暂存目录：{error}"))?;
+    let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+    let staging = staging_root.join(format!("layout-{}-{nonce}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        fs::create_dir_all(&staging)
+            .map_err(|error| format!("无法创建 SAF 布局暂存目录：{error}"))?;
+        for name in SAF_LAYOUT_DIRS {
+            let dir = staging.join(name);
+            fs::create_dir_all(&dir)
+                .map_err(|error| format!("无法创建 SAF 分类目录 {name}：{error}"))?;
+            bern::platform::export_path(&dir, tree_uri)
+                .map_err(|error| format!("无法在 SAF 创建目录 {name}：{}", error.message))?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+#[cfg(target_os = "android")]
+fn ensure_saf_layout_for_trees(trees: &[String]) {
+    let mut seen = HashSet::new();
+    for tree in trees {
+        let trimmed = tree.trim();
+        if is_saf_url(trimmed) && seen.insert(trimmed.to_string()) {
+            let _ = ensure_saf_layout(trimmed);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn spawn_saf_layout_setup(trees: Vec<String>) {
+    let trees: Vec<String> = trees
+        .into_iter()
+        .map(|tree| tree.trim().to_string())
+        .filter(|tree| is_saf_url(tree))
+        .collect();
+    if trees.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("lilt-saf-layout".into())
+        .spawn(move || ensure_saf_layout_for_trees(&trees));
+}
+
 fn run_online_download_worker(
     source: &PluginSource,
     options: RuntimeOptions,
@@ -8398,10 +8638,19 @@ fn run_online_download_worker(
             let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
             let temp = dir.join(format!(".{stem}.tmp-{nonce}"));
             stream_online_to_file(&permissions, &resolved, &temp)?;
-            let warning = enrich_download_file(&mut runtime, &temp, song);
+            let enrichment = enrich_download_file(&mut runtime, &temp, song);
             if stream_cache::atomic_replace(&temp, &path).is_err() {
                 let _ = fs::remove_file(&temp);
                 return Err("无法保存下载文件".into());
+            }
+            let mut warning = enrichment.warning;
+            if let Some(lyrics) = enrichment.lyrics.as_deref()
+                && let Err(error) = write_download_lyric_sidecar(&path, lyrics)
+            {
+                warning = Some(match warning {
+                    Some(existing) => format!("{existing}；{error}"),
+                    None => error,
+                });
             }
             let label = path.display().to_string();
             Ok(OnlineDownloadOutcome {
@@ -8419,26 +8668,37 @@ fn run_online_download_worker(
             let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
             let staging = staging_root.join(format!("stage-{}-{nonce}", std::process::id()));
             let written = (|| -> Result<(PathBuf, String, Option<String>), String> {
-                let export_dir = staging.join(DOWNLOAD_FOLDER_NAME);
+                let export_dir = staging.join(SAF_DOWNLOAD_FOLDER_NAME);
                 fs::create_dir_all(&export_dir)
                     .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
                 let temp = staging.join(format!(".{stem}.part"));
                 stream_online_to_file(&permissions, &resolved, &temp)?;
-                let warning = enrich_download_file(&mut runtime, &temp, song);
+                let enrichment = enrich_download_file(&mut runtime, &temp, song);
                 let file_name = format!("{stem}.{suffix}");
                 let staged = export_dir.join(&file_name);
                 if stream_cache::atomic_replace(&temp, &staged).is_err() {
                     return Err("无法写入下载暂存文件".into());
                 }
-                let folder_uri = bern::platform::export_path(&export_dir, tree_uri)
-                    .map_err(|error| format!("无法写入媒体库文件夹：{}", error.message))?;
-                let (exported_uri, exported_name) = exported_saf_file(&folder_uri, &file_name);
-                let exported_label = folder_label(&exported_uri);
-                let label = if exported_label.contains('/') {
-                    exported_label
-                } else {
-                    format!("{}/{}", folder_label(&folder_uri), exported_name)
+                let (folder_uri, exported_uri, exported_name) = {
+                    let _guard = SAF_EXPORT_LOCK
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let folder_uri = bern::platform::export_path(&export_dir, tree_uri)
+                        .map_err(|error| format!("无法写入媒体库文件夹：{}", error.message))?;
+                    let (exported_uri, exported_name) = exported_saf_file(&folder_uri, &file_name);
+                    (folder_uri, exported_uri, exported_name)
                 };
+                let label = saf_export_label(&folder_uri, &exported_uri, &exported_name);
+                let mut warning = enrichment.warning;
+                if let Some(lyrics) = enrichment.lyrics.as_deref() {
+                    let lyrics_name = format!("{stem}.lrc");
+                    if export_saf_lyrics(tree_uri, &lyrics_name, lyrics).is_err() {
+                        warning = Some(match warning {
+                            Some(existing) => format!("{existing}；歌词文件导出失败"),
+                            None => "歌词文件导出失败".into(),
+                        });
+                    }
+                }
                 Ok((PathBuf::from(exported_uri), label, warning))
             })();
             let _ = fs::remove_dir_all(&staging);
@@ -10390,8 +10650,10 @@ impl lilt::Commands for Backend {
                 "下载文件夹需要使用 SAF 授权",
             ));
         }
-        self.persist.download_folder = Some(url);
+        self.persist.download_folder = Some(url.clone());
         self.save_persist();
+        #[cfg(target_os = "android")]
+        spawn_saf_layout_setup(vec![url]);
         self.state.download_folder_label = self
             .persist
             .download_folder
@@ -15097,6 +15359,43 @@ mod tests {
     }
 
     #[test]
+    fn saf_layout_and_lyric_sidecar_helpers_match_expected_names() {
+        assert_eq!(
+            SAF_LAYOUT_DIRS,
+            ["Logs", "Sulafat Download", "Local Music", "Lyrics"]
+        );
+        assert_eq!(
+            local_lyric_file_name("p a r a d 0 x 1 c", "STARSET"),
+            "STARSET - p a r a d 0 x 1 c.lrc"
+        );
+        assert_eq!(local_lyric_file_name("Song", "未知艺术家"), "Song.lrc");
+        let lrc = lyric_entries_to_lrc(&[
+            LyricEntry {
+                time_ms: 1000,
+                end_ms: 0,
+                text: "Hello".into(),
+                translation: None,
+                words: Vec::new(),
+            },
+            LyricEntry {
+                time_ms: 0,
+                end_ms: 0,
+                text: "plain".into(),
+                translation: None,
+                words: Vec::new(),
+            },
+            LyricEntry {
+                time_ms: 2500,
+                end_ms: 0,
+                text: "World".into(),
+                translation: None,
+                words: Vec::new(),
+            },
+        ]);
+        assert_eq!(lrc, "[00:01.000]Hello\nplain\n[00:02.500]World\n");
+    }
+
+    #[test]
     fn yrc_words_and_translation_are_parsed() {
         let value = serde_json::json!([{
             "lrc": "[00:01.00]Hello world",
@@ -15621,6 +15920,34 @@ mod tests {
         fs::write(&first, b"bytes").unwrap();
         let second = unique_download_path(&dir, "Artist - Song", "flac");
         assert_eq!(second.file_name().unwrap(), "Artist - Song (2).flac");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_lyric_sidecar_matches_audio_stem_and_numbered_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-download-lyrics-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let first = unique_download_path(&dir, "STARSET - p a r a d 0 x 1 c", "flac");
+        write_download_lyric_sidecar(&first, "[00:01.00]synced").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("STARSET - p a r a d 0 x 1 c.lrc")).unwrap(),
+            "[00:01.00]synced"
+        );
+        fs::write(&first, b"bytes").unwrap();
+        let second = unique_download_path(&dir, "STARSET - p a r a d 0 x 1 c", "flac");
+        assert_eq!(
+            second.file_name().unwrap(),
+            "STARSET - p a r a d 0 x 1 c (2).flac"
+        );
+        write_download_lyric_sidecar(&second, "[00:01.00]updated").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("STARSET - p a r a d 0 x 1 c (2).lrc")).unwrap(),
+            "[00:01.00]updated"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

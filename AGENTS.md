@@ -16,6 +16,22 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2026-12-30 桌面在线下载附带同名歌词文件
+
+**新增功能**
+- [FEAT-050] 桌面端通过 Lua 网关（如 `sulafat.netease`）下载在线歌曲时只把歌词写入音频标签，下载目录不留独立歌词文件 → 本地文件夹下载在保存音频后，若网关 `lyrics` 返回非空歌词，就把同一 LRC 文本原子写入与音频同目录同名的 `.lrc` 侧车文件（重名音频 `歌名 (2).flac` 对应 `歌名 (2).lrc`，与本地曲库扫描同名 `.lrc` 的规则一致），写入失败不阻断音频保存、只在下载提示追加“写入歌词文件失败/保存歌词文件失败”；Android SAF 下载仍走 `FEAT-049` 的 `Lyrics/<歌手 - 歌名>.lrc` 导出（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `download_lyric_sidecar_matches_audio_stem_and_numbered_names` 单测，离线 `cargo test --locked --offline --workspace` **175 passed / 4 ignored**（backend 104）、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`）通过；**未在真实联网下载中复测桌面 `.lrc` 落盘与同名曲库扫描，未在 Android/Linux 实测**）。
+
+**修复**
+- 无。
+
+## 2026-12-30 Android SAF 根目录分类目录（Logs/Sulafat Download/Local Music/Lyrics）
+
+**新增功能**
+- [FEAT-049] Android 导出日志/下载歌曲/歌词直接落在所选 SAF 根目录、与曲库混放 → 所选 SAF 根目录自动创建 `Logs/`、`Sulafat Download/`、`Local Music/`、`Lyrics/` 四个分类目录（初始化、设置下载文件夹、重新扫描 SAF 时后台确保，复用 Android runtime 目录复用补丁并加导出锁避免并发重复建目录）；日志导出写入 `Logs/`，在线下载写入 `Sulafat Download/`（原 `Sulafat Downloads/` 更名），下载附带歌词与本地曲目在线歌词补全同时写入 `Lyrics/<歌手 - 歌名>.lrc`（已有同名歌词跳过）；不自动移动已有 SAF 音乐，媒体库仍递归扫描所选 SAF 根目录（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `saf_layout_and_lyric_sidecar_helpers_match_expected_names` 单测，离线 `cargo test --locked --offline --workspace` **174 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、Android `cargo check` 通过；**未构建 APK、未在 Android 真机验证 SAF 目录创建与日志/歌词导出**）。
+
+**修复**
+- 无。
+
 ## 2026-12-30 发布 v0.4.2-alpha.3
 
 **新增功能**
@@ -397,7 +413,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 
 ## 7. 测试与验证口径
 
-- 当前基线（v0.4.2-alpha.3 / FIX-068 后）：离线 `cargo test --locked --offline --workspace` **173 passed / 4 ignored**（audio 5、backend 102、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）通过；Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）通过；Windows release 重构建并用真实网易云插件在隔离实例完成本地曲目补全实测（见 FIX-055）。双端 `bern check` 与 Windows live HTTPS 冒烟保持为历史验证记录，本轮未重跑。
+- 当前基线（v0.4.2-alpha.3 / FEAT-049 后）：离线 `cargo test --locked --offline --workspace` **174 passed / 4 ignored**（audio 5、backend 103、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因）通过；Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）通过；Windows release 重构建并用真实网易云插件在隔离实例完成本地曲目补全实测（见 FIX-055）。双端 `bern check` 与 Windows live HTTPS 冒烟保持为历史验证记录，本轮未重跑。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；`LILT_BILIBILI_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture`；网络/Schannel 需要正常权限进程。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要读取 Lazer 的 `lua_plugin_data`。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”；未验证项写进 `TODO.md` 与 §5。界面截图放 `artifacts/`（只保留最新批次或按需清理）；冒烟与测试使用独立临时数据目录和短 ASCII 路径。
 - 许可证核验口径：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`），`cargo metadata --no-deps` 中 7 个 workspace 包许可均为 `GPL-3.0-or-later`。历史验证细节见 `docs/HISTORY.md`。
@@ -405,7 +421,7 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 ## 8. 上下文重启后的第一件事
 
 1. 先读本文件、[`TODO.md`](TODO.md)、当前 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；需要时再读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/UI-UX-PLAN.md`](docs/UI-UX-PLAN.md)、[`docs/PLUGINS-NETEASE.md`](docs/PLUGINS-NETEASE.md)、[`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)。**不要默认读取 `docs/HISTORY.md`**（仅在需要追溯旧变更时检索）。
-2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 173 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（49 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.2-alpha.3`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
+2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 174 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（49 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.2-alpha.3`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
 3. 开发调试：按 §6.2；应用与 CLI 从短 ASCII 目录运行，启动用 `UseShellExecute=false`；TEMP/TMP 不要过长。不要删除 `.tools/`。
 4. **下一步**：源码主线仍是 `lilt/` Rust + Bern 原生单二进制（无 WebView/Chromium/Node）；不把 Lua 子集称为“完整 Lazer 兼容”，闭源插件源码严禁打进包。当前任务见 [`TODO.md`](TODO.md)（含等待用户决定外观 DPI 与播放引擎方向、Android 真机验证、真实账号联网回归等）。
 

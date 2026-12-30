@@ -4,6 +4,14 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-30 桌面在线下载附带同名歌词文件
+
+- [~] **[FEAT-050] 桌面在线下载写入同名 `.lrc` 歌词文件**：本地文件夹下载保存音频后，若网关 `lyrics` 返回非空歌词，原子写入同目录同名 `.lrc`（重名音频 `歌名 (2).flac` 对应 `歌名 (2).lrc`，与曲库同名 `.lrc` 扫描规则一致），失败只在下载提示追加警告；Android SAF 仍走 FEAT-049 的 `Lyrics/` 导出。验证：新增 `download_lyric_sidecar_matches_audio_stem_and_numbered_names` 单测，离线 **175 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check` 通过；**未真实联网下载复测桌面歌词落盘，未 Android/Linux 实测**。
+
+## 2026-12-30 Android SAF 根目录分类目录（Logs/Sulafat Download/Local Music/Lyrics）
+
+- [~] **[FEAT-049] Android SAF 根目录分类目录与日志/歌词导出**：所选 SAF 根目录自动创建 `Logs/`、`Sulafat Download/`、`Local Music/`、`Lyrics/`（启动/设置下载目录/扫描时后台确保，复用 runtime 目录复用补丁并串行化 SAF 导出）；日志导出写入 `Logs/`，在线下载写入 `Sulafat Download/`，下载歌词与本地在线歌词补全写入 `Lyrics/<歌手 - 歌名>.lrc`（同名跳过）；已有 SAF 音乐不移动，媒体库仍递归扫描根目录。验证：新增 `saf_layout_and_lyric_sidecar_helpers_match_expected_names` 单测，离线 **174 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check`、Android `cargo check` 通过；**未构建 APK、未在 Android 真机验证**。
+
 ## 2026-12-30 发布 v0.4.2-alpha.3
 
 - [~] **发布 `v0.4.2-alpha.3`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-alpha.3`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文仅保留本版变更；标签描述按自 `v0.4.2-alpha.1` 起的 commit 生成（仅列「功能更新」「Bug 修复」两板块，缺失板块写“无”，不带入旧版本描述），汇总 `FIX-063`、`FEAT-048`、`FIX-068`；已撤回的 `v0.4.2-alpha.2` 不在发行序列内。验证：升版仅版本/文档与发布说明更新，未重跑构建/测试，新附注标签创建于升版提交，CI 产物待 tag 推送后构建。
@@ -172,5 +180,5 @@
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **173 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **174 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
 - 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。
