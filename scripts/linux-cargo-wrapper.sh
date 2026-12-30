@@ -31,16 +31,26 @@ fi
 MANIFEST=""
 prev=""
 for arg in "$@"; do
+  case "$arg" in
+    --manifest-path=*) MANIFEST="${arg#--manifest-path=}" ;;
+  esac
   if [ "$prev" = "--manifest-path" ]; then MANIFEST="$arg"; fi
   prev="$arg"
 done
 if [ -z "$MANIFEST" ]; then MANIFEST="$PWD/Cargo.toml"; fi
 
+# Bern's modules::configure re-serializes every generated manifest with
+# toml::to_string_pretty, so bern-gtk appears as a [dependencies.bern-gtk]
+# table, not a `bern-gtk = ...` line. Match both layouts.
+has_bern_gtk() {
+  grep -Eq '^(\[dependencies\.bern-gtk\]|bern-gtk[[:space:]]*=)' "$1"
+}
+
 case "$MANIFEST" in
   */target/bern/*|target/bern/*)
     if [ -f "$MANIFEST" ]; then
       sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$MANIFEST"
-      if grep -q '^bern-gtk' "$MANIFEST" && ! grep -q '^\[patch\.crates-io\]' "$MANIFEST"; then
+      if has_bern_gtk "$MANIFEST" && ! grep -q '^\[patch\.crates-io\]' "$MANIFEST"; then
         if [ ! -f "$VENDOR/Cargo.toml" ]; then
           echo "error: vendored bern-gtk not found at $VENDOR" >&2
           exit 1

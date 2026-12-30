@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-30 修复 Linux GTK 崩溃补丁未注入 CI 构建
+
+- [x] **[FIX-063] Linux/Flatpak 实际未用 vendored `bern-gtk`（FIX-054 补丁从未生效）**：Bern `modules::configure` 把生成的 `app/Cargo.toml` 重写为 `[dependencies.bern-gtk]` 分表格式，wrapper 的 `grep '^bern-gtk'` 永不命中，CI 从 crates.io 编译未修补 `bern-gtk v0.7.1`，故 `0.4.2-alpha.1` Flatpak 仍有 `Finalizing BernLazyGrid ... children left` 警告；wrapper 同时匹配两种清单布局并支持 `--manifest-path=`，Linux 构建步骤显式把 cargo shim 放 `PATH` 最前并断言 `[dependencies.bern-gtk]`、`lilt/vendor/bern-gtk` 与 `[patch.crates-io]` 存在。验证：`bash -n`、YAML 解析、本地两种清单模拟注入/幂等通过，CI 0.4.2-alpha.1 日志确认此前未注入；WSL Debian 实测 CI 流程构建成功，`Compiling bern-gtk v0.7.1 (.../lilt/vendor/bern-gtk)`、清单含 `=0.7.1` 与 `[patch.crates-io]`，vendored `bern-gtk` `on_a_display` 回归测试（WSLg）`1 passed`；WSLg 运行应用多轮页面/设置切换 + 正常关窗 `Finalizing`/`CRITICAL` 均为 0，去掉修补的对照构建复现 3 次 `Finalizing BernLazyGrid` 并段错误；**已发布 Flatpak 仍含未修补 bern-gtk，未在 WSL 实际构建 Flatpak bundle，需下次 CI 构建/发版确认**。
+
 ## 2026-12-29 Windows 回滚为仅 setup.exe 安装包
 
 - [~] **[FIX-062] Windows 恢复仅 setup.exe 安装包（撤销 FEAT-037）**：`lilt/Bern.toml` 恢复 `installer = "exe"`；CI Windows job 恢复检测/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP，移除 MSI 打包、上传与发布说明条目。验证：工作流 YAML 解析与 `bern check --target windows` 通过；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`（6,018,048 字节）与同名 ZIP；**未触发 CI，未安装实测 setup.exe**。

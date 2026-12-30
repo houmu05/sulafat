@@ -186,10 +186,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export PATH="$RUNNER_TEMP/bern-pin-bin:$PATH"
+          if [ "$(command -v cargo)" != "$RUNNER_TEMP/bern-pin-bin/cargo" ]; then
+            echo "error: cargo shim is not first on PATH: $(command -v cargo)"
+            exit 1
+          fi
           cd lilt
           pkg-config --modversion gtk4 libadwaita-1 libsoup-3.0 alsa dbus-1
           bern check --target linux
           bern package --target linux
+          grep -q '^\[dependencies\.bern-gtk\]' target/bern/linux/app/Cargo.toml
+          grep -q 'lilt/vendor/bern-gtk' target/bern/linux/app/Cargo.toml
+          if ! grep -q '^\[patch\.crates-io\]' target/bern/linux/app/Cargo.toml; then
+            echo "error: vendored bern-gtk patch was not injected into target/bern/linux/app/Cargo.toml"
+            exit 1
+          fi
           mkdir -p "$GITHUB_WORKSPACE/release-dist"
           tar_pkg=$(ls target/bern/dist/*-linux-*.tar.gz | head -n 1)
           deb_pkg=$(ls target/bern/dist/*-linux-*.deb | head -n 1)
