@@ -418,6 +418,83 @@ impl PluginRuntime {
         )
     }
 
+    /// Call `search` asking the gateway for artist results only.
+    pub fn search_artists(
+        &mut self,
+        provider: &str,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "search",
+            json!({
+                "platform": provider,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+                "types": ["artists"],
+            }),
+        )
+    }
+
+    /// Call `artistSongs` for one paged slice of a remote artist's catalog.
+    pub fn artist_songs(
+        &mut self,
+        provider: &str,
+        id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "artistSongs",
+            json!({
+                "platform": provider,
+                "id": id,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
+    }
+
+    /// Call `artistAlbums` for one paged slice of a remote artist's albums.
+    pub fn artist_albums(
+        &mut self,
+        provider: &str,
+        id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "artistAlbums",
+            json!({
+                "platform": provider,
+                "id": id,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
+    }
+
+    /// Call `albumSongs` for one paged slice of a remote album's tracks.
+    pub fn album_songs(
+        &mut self,
+        provider: &str,
+        id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "albumSongs",
+            json!({
+                "platform": provider,
+                "id": id,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
+    }
+
     /// Call `lyrics` with `platform` and `id` args.
     pub fn lyrics(&mut self, provider: &str, id: &str) -> Result<Json, PluginError> {
         self.call("lyrics", json!({"platform": provider, "id": id}))

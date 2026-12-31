@@ -63,6 +63,12 @@ const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
 const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
 const ONLINE_FAVORITES_PAGE_DELAY_MS: u64 = 400;
+const ARTIST_ONLINE_PAGE_SIZE: usize = 100;
+const ARTIST_ONLINE_MAX_PAGES: usize = 10;
+#[cfg(not(test))]
+const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 200;
+#[cfg(test)]
+const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 0;
 const DOWNLOAD_FOLDER_NAME: &str = "Sulafat Downloads";
 const SAF_DOWNLOAD_FOLDER_NAME: &str = "Sulafat Download";
 #[cfg(any(target_os = "android", test))]
@@ -280,6 +286,7 @@ struct FavoriteItem {
 
 /// One background online job target: an isolated runtime built from the
 /// plugin package with the same effective permissions and storage directory.
+#[derive(Clone)]
 struct OnlineGateway {
     plugin_id: String,
     provider: String,
@@ -293,6 +300,30 @@ struct OnlineSearchOutcome {
     songs: Vec<OnlineSong>,
     providers: usize,
     problems: Vec<String>,
+}
+
+/// One album returned by an online gateway's `artistAlbums` operation.
+#[derive(Clone, Debug)]
+struct OnlineArtistAlbum {
+    /// Composite id (`<plugin>:album:<remote>`) shared with the snapshot card.
+    id: String,
+    remote_id: String,
+    plugin_id: String,
+    source_name: String,
+    title: String,
+    artist: String,
+    song_count: u64,
+}
+
+/// Result of resolving one artist across every search-capable Lua gateway.
+struct ArtistOnlineOutcome {
+    artist: String,
+    songs: Vec<OnlineSong>,
+    albums: Vec<OnlineArtistAlbum>,
+    providers: usize,
+    problems: Vec<String>,
+    /// True when a page cap stopped a catalog before it ended.
+    truncated: bool,
 }
 
 struct OnlinePlayAudio {
@@ -392,6 +423,15 @@ enum OnlineTaskResult {
     Search {
         generation: u64,
         outcome: Result<OnlineSearchOutcome, String>,
+    },
+    Artist {
+        generation: u64,
+        outcome: ArtistOnlineOutcome,
+    },
+    AlbumSongs {
+        generation: u64,
+        album_id: String,
+        outcome: Result<Vec<OnlineSong>, String>,
     },
     PlayAudio {
         generation: u64,
@@ -698,6 +738,17 @@ pub struct Backend {
     online_task_tx: Sender<OnlineTaskResult>,
     online_task_rx: Receiver<OnlineTaskResult>,
     online_search_generation: u64,
+    artist_online_generation: u64,
+    /// Artist key of the current (or last) online artist lookup.
+    artist_online_requested: String,
+    artist_online_songs: Vec<OnlineSong>,
+    artist_online_albums: Vec<OnlineArtistAlbum>,
+    online_album_generation: u64,
+    /// Composite id of the online album currently loaded in album detail.
+    online_album_requested: String,
+    /// Metadata of the online album selected in album detail.
+    online_album_info: Option<OnlineArtistAlbum>,
+    online_album_songs: Vec<OnlineSong>,
     online_play_generation: u64,
     online_session_generation: u64,
     online_track_cache: HashMap<String, OnlineTrackInfo>,
@@ -2132,6 +2183,15 @@ impl Default for Backend {
                 detail_has_cover: false,
                 artist_name: String::new(),
                 artist_meta: String::new(),
+                artist_online_status: String::new(),
+                has_artist_online_tracks: false,
+                artist_online_tracks: Vec::new(),
+                has_artist_online_albums: false,
+                artist_online_albums: Vec::new(),
+                detail_is_online: false,
+                detail_online_status: String::new(),
+                has_detail_online_tracks: false,
+                detail_online_tracks: Vec::new(),
                 playlist_id: String::new(),
                 playlist_name: String::new(),
                 playlist_description: String::new(),
@@ -2262,6 +2322,14 @@ impl Default for Backend {
             online_task_tx,
             online_task_rx,
             online_search_generation: 0,
+            artist_online_generation: 0,
+            artist_online_requested: String::new(),
+            artist_online_songs: Vec::new(),
+            artist_online_albums: Vec::new(),
+            online_album_generation: 0,
+            online_album_requested: String::new(),
+            online_album_info: None,
+            online_album_songs: Vec::new(),
             online_play_generation: 0,
             online_session_generation: 0,
             online_track_cache: HashMap::new(),
@@ -3294,6 +3362,8 @@ impl Backend {
                     count: format!("{} 首", indices.len()),
                     cover,
                     has_cover,
+                    online: false,
+                    source: String::new(),
                 };
                 entries.push((sort_key, indices, card));
             }
@@ -3979,63 +4049,122 @@ impl Backend {
         self.clear_list_state();
         self.filtered.clear();
         let entries = self.album_entries();
-        let Some((_, indices, card)) = entries
+        let local_entry = entries
             .iter()
             .find(|(_, _, card)| card.id == self.selected_album)
-            .cloned()
-        else {
-            self.state.detail_title.clear();
-            self.state.detail_id.clear();
-            self.state.status = "所选专辑不在当前曲库中。".into();
+            .cloned();
+        if let Some((_, indices, card)) = local_entry {
+            self.state.detail_is_online = false;
+            self.state.detail_online_status.clear();
+            self.state.detail_online_tracks.clear();
+            self.state.has_detail_online_tracks = false;
+            self.state.detail_id = card.id.clone();
+            self.state.detail_title = card.title.clone();
+            self.state.detail_artist = card.artist.clone();
+            self.state.detail_count = card.count.clone();
+            let detail_cover = indices
+                .iter()
+                .copied()
+                .find_map(|track| full_or_thumb_cover(&self.library[track], THUMB_DETAIL_SIDE));
+            self.state.detail_has_cover = detail_cover.is_some();
+            self.state.detail_cover = detail_cover
+                .map(|path| MediaSource::file(&path))
+                .unwrap_or_else(|| MediaSource::new(""));
+            let mut plan = ThumbPlan::new();
+            self.add_current_to_thumb_plan(&mut plan);
+            self.plan_indices_cover(&indices, THUMB_DETAIL_SIDE, 0, &mut plan);
+            let mut sorted = indices.clone();
+            sorted.sort_by(|&a, &b| {
+                let ia = &self.library[a];
+                let ib = &self.library[b];
+                (ia.track_no, ia.fields.title_sort.as_str())
+                    .cmp(&(ib.track_no, ib.fields.title_sort.as_str()))
+            });
+            let first = &self.library[sorted[0]];
+            let total_ms: u64 = sorted
+                .iter()
+                .map(|&i| self.library[i].track.duration_ms)
+                .sum();
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(year) = first.year {
+                meta_parts.push(format!("{year} 年"));
+            }
+            meta_parts.push(format!("{} 首", sorted.len()));
+            meta_parts.push(format_duration(total_ms));
+            if !first.meta.is_empty() {
+                meta_parts.push(first.meta.clone());
+            }
+            self.state.detail_meta = meta_parts.join(" · ");
+            self.filtered = sorted;
+            self.refresh_detail_rows();
+            self.state.status = format!("专辑 · {}", self.state.detail_title);
+            self.apply_thumb_plan(plan);
             return;
-        };
-        self.state.detail_id = card.id.clone();
-        self.state.detail_title = card.title.clone();
-        self.state.detail_artist = card.artist.clone();
-        self.state.detail_count = card.count.clone();
-        let detail_cover = indices
-            .iter()
-            .copied()
-            .find_map(|track| full_or_thumb_cover(&self.library[track], THUMB_DETAIL_SIDE));
-        self.state.detail_has_cover = detail_cover.is_some();
-        self.state.detail_cover = detail_cover
-            .map(|path| MediaSource::file(&path))
-            .unwrap_or_else(|| MediaSource::new(""));
-        let mut plan = ThumbPlan::new();
-        self.add_current_to_thumb_plan(&mut plan);
-        self.plan_indices_cover(&indices, THUMB_DETAIL_SIDE, 0, &mut plan);
-        let mut sorted = indices.clone();
-        sorted.sort_by(|&a, &b| {
-            let ia = &self.library[a];
-            let ib = &self.library[b];
-            (ia.track_no, ia.fields.title_sort.as_str())
-                .cmp(&(ib.track_no, ib.fields.title_sort.as_str()))
-        });
-        let first = &self.library[sorted[0]];
-        let total_ms: u64 = sorted
-            .iter()
-            .map(|&i| self.library[i].track.duration_ms)
-            .sum();
-        let mut meta_parts: Vec<String> = Vec::new();
-        if let Some(year) = first.year {
-            meta_parts.push(format!("{year} 年"));
         }
-        meta_parts.push(format!("{} 首", sorted.len()));
-        meta_parts.push(format_duration(total_ms));
-        if !first.meta.is_empty() {
-            meta_parts.push(first.meta.clone());
+        // Online albums opened from the artist page keep their metadata even
+        // when the gateway list is refreshed; the song list is fetched again
+        // through the selected gateway.
+        if let Some(album) = self
+            .online_album_info
+            .clone()
+            .filter(|album| album.id == self.selected_album)
+        {
+            self.state.detail_is_online = true;
+            self.state.detail_id = album.id.clone();
+            self.state.detail_title = album.title.clone();
+            self.state.detail_artist = album.artist.clone();
+            self.state.detail_has_cover = false;
+            self.state.detail_cover = MediaSource::new("");
+            self.state.detail_meta = format!("在线专辑 · {}", album.source_name);
+            self.ensure_online_album_songs(&album);
+            let loaded = self.online_album_songs.len() as u64;
+            let count = if loaded > 0 { loaded } else { album.song_count };
+            self.state.detail_count = if count > 0 {
+                format!("{count} 首")
+            } else {
+                String::new()
+            };
+            self.state.detail_online_tracks = online_track_rows(&self.online_album_songs);
+            self.state.has_detail_online_tracks = !self.state.detail_online_tracks.is_empty();
+            if !self.online_album_songs.is_empty() {
+                self.state.detail_online_status = format!(
+                    "在线专辑 · {} 首 · 点击播放（在线缓存）",
+                    self.online_album_songs.len()
+                );
+            }
+            self.state.status =
+                format!("专辑 · {} · {}", self.state.detail_title, album.source_name);
+            self.state.page_label = format!("共 {count} 首");
+            return;
         }
-        self.state.detail_meta = meta_parts.join(" · ");
-        self.filtered = sorted;
-        self.refresh_detail_rows();
-        self.state.status = format!("专辑 · {}", self.state.detail_title);
-        self.apply_thumb_plan(plan);
+        self.state.detail_title.clear();
+        self.state.detail_id.clear();
+        self.state.detail_artist.clear();
+        self.state.detail_count.clear();
+        self.state.detail_meta.clear();
+        self.state.detail_has_cover = false;
+        self.state.detail_cover = MediaSource::new("");
+        self.state.detail_is_online = false;
+        self.state.detail_online_status.clear();
+        self.state.detail_online_tracks.clear();
+        self.state.has_detail_online_tracks = false;
+        self.state.status = "所选专辑不在当前曲库中。".into();
     }
 
     fn build_artist_detail(&mut self) {
         self.clear_list_state();
         self.filtered.clear();
-        let selected_key = artist_group_key(&self.selected_artist);
+        let selected_name = self.selected_artist.trim().to_string();
+        if selected_name.is_empty() {
+            self.state.artist_name.clear();
+            self.state.artist_meta.clear();
+            self.state.status = "所选艺术家不在当前曲库中。".into();
+            return;
+        }
+        // Kick off the online lookup before composing the snapshot so the
+        // loading status and any cached results are shown immediately.
+        self.ensure_artist_online(&selected_name);
+        let selected_key = artist_group_key(&selected_name);
         let mut indices: Vec<usize> = self
             .library
             .iter()
@@ -4043,19 +4172,26 @@ impl Backend {
             .filter(|(_, item)| artist_group_key(item.track.display_artist()) == selected_key)
             .map(|(index, _)| index)
             .collect();
-        if indices.is_empty() {
-            self.state.artist_name.clear();
-            self.state.artist_meta.clear();
-            self.state.status = "所选艺术家不在当前曲库中。".into();
-            return;
-        }
         self.sort_indices(&mut indices, SortKey::Title);
         let mut albums: HashSet<&str> = HashSet::new();
         for &i in &indices {
             albums.insert(self.library[i].track.display_album());
         }
-        self.state.artist_name = self.selected_artist.clone();
-        self.state.artist_meta = format!("{} 首歌曲 · {} 张专辑", indices.len(), albums.len());
+        self.state.artist_name = selected_name;
+        let local_meta = if indices.is_empty() {
+            String::new()
+        } else {
+            format!("{} 首歌曲 · {} 张专辑", indices.len(), albums.len())
+        };
+        let online_songs = self.artist_online_songs.len();
+        let online_albums = self.artist_online_albums.len();
+        self.state.artist_meta = if online_songs == 0 && online_albums == 0 {
+            local_meta
+        } else if indices.is_empty() {
+            format!("在线 {online_songs} 首歌曲 · {online_albums} 张专辑")
+        } else {
+            format!("{local_meta} · 在线 {online_songs} 首歌曲 · {online_albums} 张专辑")
+        };
         // Albums by this artist, shown as cards above the songs.
         let album_entries: Vec<(Vec<usize>, AlbumCard)> = self
             .album_entries()
@@ -4821,6 +4957,171 @@ impl Backend {
         self.state.online_tracks.clear();
         self.state.has_online_tracks = false;
         self.state.online_status = "尚未搜索在线来源。".into();
+        // Artist and online-album results share the enabled gateway set, so
+        // they become stale together with the search results.
+        self.artist_online_generation = self.artist_online_generation.wrapping_add(1);
+        self.artist_online_requested.clear();
+        self.artist_online_songs.clear();
+        self.artist_online_albums.clear();
+        self.state.artist_online_tracks.clear();
+        self.state.has_artist_online_tracks = false;
+        self.state.artist_online_albums.clear();
+        self.state.has_artist_online_albums = false;
+        self.state.artist_online_status.clear();
+        self.online_album_generation = self.online_album_generation.wrapping_add(1);
+        self.online_album_requested.clear();
+        self.online_album_songs.clear();
+        self.state.detail_online_tracks.clear();
+        self.state.has_detail_online_tracks = false;
+        self.state.detail_is_online = false;
+        self.state.detail_online_status.clear();
+    }
+
+    /// Start (once per artist) the background online lookup for the artist
+    /// currently shown on the artist page.
+    fn ensure_artist_online(&mut self, artist: &str) {
+        let artist = artist.trim();
+        if artist.is_empty() || self.artist_online_requested == artist {
+            return;
+        }
+        self.artist_online_generation = self.artist_online_generation.wrapping_add(1);
+        self.artist_online_requested = artist.to_string();
+        self.artist_online_songs.clear();
+        self.artist_online_albums.clear();
+        self.state.artist_online_tracks.clear();
+        self.state.has_artist_online_tracks = false;
+        self.state.artist_online_albums.clear();
+        self.state.has_artist_online_albums = false;
+        if !self.lua_enabled {
+            self.state.artist_online_status = "Lua 插件已关闭，仅显示本地曲库。".into();
+            return;
+        }
+        let gateways = self.search_gateways();
+        if gateways.is_empty() {
+            self.state.artist_online_status = "未找到可用的在线插件。".into();
+            return;
+        }
+        let generation = self.artist_online_generation;
+        let artist = artist.to_string();
+        self.state.artist_online_status = "正在加载在线来源…".into();
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-artist-online".into())
+            .spawn(move || {
+                let outcome = run_artist_online_worker(gateways, artist);
+                let _ = tx.send(OnlineTaskResult::Artist {
+                    generation,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(error) = spawned {
+            self.state.artist_online_status = format!("在线来源加载未能启动：{error}");
+        }
+    }
+
+    fn apply_artist_online(&mut self, outcome: ArtistOnlineOutcome) {
+        self.state.artist_online_status = artist_online_status_text(&outcome);
+        self.artist_online_songs = outcome.songs;
+        self.artist_online_albums = outcome.albums;
+        self.state.artist_online_tracks = online_track_rows(&self.artist_online_songs);
+        self.state.has_artist_online_tracks = !self.state.artist_online_tracks.is_empty();
+        self.state.artist_online_albums = self
+            .artist_online_albums
+            .iter()
+            .map(online_album_card)
+            .collect();
+        self.state.has_artist_online_albums = !self.state.artist_online_albums.is_empty();
+        if self.state.page == Page::Artist {
+            self.rebuild_view();
+        }
+    }
+
+    /// Start fetching the songs of the online album selected in album detail.
+    fn ensure_online_album_songs(&mut self, album: &OnlineArtistAlbum) {
+        if self.online_album_requested == album.id {
+            return;
+        }
+        self.online_album_generation = self.online_album_generation.wrapping_add(1);
+        self.online_album_requested = album.id.clone();
+        self.online_album_songs.clear();
+        self.state.detail_online_tracks.clear();
+        self.state.has_detail_online_tracks = false;
+        if !self.lua_enabled {
+            self.state.detail_online_status = "Lua 插件已关闭，无法加载在线专辑。".into();
+            return;
+        }
+        let Some(index) = self
+            .plugin_runtimes
+            .iter()
+            .position(|runtime| runtime.manifest().id == album.plugin_id)
+        else {
+            self.state.detail_online_status =
+                format!("未找到可用的{} Lua 插件。", album.source_name);
+            return;
+        };
+        let Some(gateway) = self.gateway_at(index) else {
+            self.state.detail_online_status =
+                format!("未找到可用的{} Lua 插件。", album.source_name);
+            return;
+        };
+        let generation = self.online_album_generation;
+        let album_id = album.id.clone();
+        let remote_id = album.remote_id.clone();
+        self.state.detail_online_status = "正在加载在线专辑…".into();
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-online-album".into())
+            .spawn(move || {
+                let outcome = run_album_songs_worker(gateway, remote_id);
+                let _ = tx.send(OnlineTaskResult::AlbumSongs {
+                    generation,
+                    album_id,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(error) = spawned {
+            self.state.detail_online_status = format!("在线专辑加载未能启动：{error}");
+        }
+    }
+
+    fn apply_online_album_songs(
+        &mut self,
+        album_id: &str,
+        outcome: Result<Vec<OnlineSong>, String>,
+    ) {
+        if self.online_album_requested != album_id {
+            return;
+        }
+        match outcome {
+            Ok(songs) => {
+                let count = songs.len();
+                self.online_album_songs = songs;
+                self.state.detail_online_tracks = online_track_rows(&self.online_album_songs);
+                self.state.has_detail_online_tracks = !self.state.detail_online_tracks.is_empty();
+                self.state.detail_online_status = if count == 0 {
+                    "在线专辑没有可显示的曲目".into()
+                } else {
+                    format!("在线专辑 · {count} 首 · 点击播放（在线缓存）")
+                };
+            }
+            Err(error) => {
+                self.online_album_songs.clear();
+                self.state.detail_online_tracks.clear();
+                self.state.has_detail_online_tracks = false;
+                self.state.detail_online_status = format!("在线专辑加载失败：{error}");
+            }
+        }
+        if self.state.page == Page::Album {
+            self.rebuild_view();
+        }
     }
 
     fn hydrate_local_online_covers(&mut self) {
@@ -5339,20 +5640,7 @@ impl Backend {
 
     fn apply_online_search(&mut self, outcome: OnlineSearchOutcome) {
         let count = outcome.songs.len();
-        let rows: Vec<OnlineTrackRow> = outcome
-            .songs
-            .iter()
-            .enumerate()
-            .map(|(index, song)| OnlineTrackRow {
-                id: song.id.clone(),
-                index: format!("{:02}", index + 1),
-                title: song.title.clone(),
-                artist: song.artist.clone(),
-                album: song.album.clone(),
-                duration: format_duration(song.duration_ms),
-                source: song.source_name.clone(),
-            })
-            .collect();
+        let rows = online_track_rows(&outcome.songs);
         self.state.has_online_tracks = count > 0;
         self.state.online_tracks = rows;
         self.online_songs = outcome.songs;
@@ -5391,6 +5679,28 @@ impl Backend {
                         self.state.online_status = format!("在线搜索失败：{message}");
                     }
                 }
+            }
+            OnlineTaskResult::Artist {
+                generation,
+                outcome,
+            } => {
+                if generation != self.artist_online_generation
+                    || !self.lua_enabled
+                    || self.artist_online_requested != outcome.artist
+                {
+                    return;
+                }
+                self.apply_artist_online(outcome);
+            }
+            OnlineTaskResult::AlbumSongs {
+                generation,
+                album_id,
+                outcome,
+            } => {
+                if generation != self.online_album_generation || !self.lua_enabled {
+                    return;
+                }
+                self.apply_online_album_songs(&album_id, outcome);
             }
             OnlineTaskResult::PlayAudio {
                 generation,
@@ -5944,10 +6254,20 @@ impl Backend {
                 "先在设置中启用 Lua 插件并安装在线音乐插件，再播放在线歌曲",
             ));
         }
-        let Some(song) = self.online_songs.iter().find(|song| song.id == id).cloned() else {
+        // Online rows can come from search results, an artist page or an
+        // online album detail; each keeps its own list so a search does not
+        // invalidate what the artist page is showing.
+        let Some(song) = self
+            .online_songs
+            .iter()
+            .chain(self.artist_online_songs.iter())
+            .chain(self.online_album_songs.iter())
+            .find(|song| song.id == id)
+            .cloned()
+        else {
             return Err(CommandError::new(
                 "no_online_track",
-                "这首歌已不在在线结果中，请重新搜索",
+                "这首歌已不在当前在线列表中，请重新加载",
             ));
         };
         self.play_online_song(song, true, 0)
@@ -7498,6 +7818,469 @@ fn online_parse_account(value: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .or_else(|| account.get("id").and_then(serde_json::Value::as_str))
         .map(str::to_string)
+}
+
+fn online_track_rows(songs: &[OnlineSong]) -> Vec<OnlineTrackRow> {
+    songs
+        .iter()
+        .enumerate()
+        .map(|(index, song)| OnlineTrackRow {
+            id: song.id.clone(),
+            index: format!("{:02}", index + 1),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            duration: format_duration(song.duration_ms),
+            source: song.source_name.clone(),
+        })
+        .collect()
+}
+
+fn online_album_from_item(
+    item: &serde_json::Value,
+    plugin_id: &str,
+    source_name: &str,
+) -> Option<OnlineArtistAlbum> {
+    let remote_id = item.get("id").and_then(serde_json::Value::as_str)?;
+    if remote_id.trim().is_empty() {
+        return None;
+    }
+    let title = item
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("未知专辑")
+        .to_string();
+    let artist = Backend::artist_names(&item["artists"]);
+    let song_count = item
+        .get("songCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some(OnlineArtistAlbum {
+        id: format!("{plugin_id}:album:{remote_id}"),
+        remote_id: remote_id.to_string(),
+        plugin_id: plugin_id.to_string(),
+        source_name: source_name.to_string(),
+        title,
+        artist,
+        song_count,
+    })
+}
+
+fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
+    AlbumCard {
+        id: album.id.clone(),
+        title: album.title.clone(),
+        artist: album.artist.clone(),
+        count: if album.song_count > 0 {
+            format!("{} 首", album.song_count)
+        } else {
+            String::new()
+        },
+        cover: MediaSource::new(""),
+        has_cover: false,
+        online: true,
+        source: album.source_name.clone(),
+    }
+}
+
+/// Search phrases for an artist credit. The exact credit is tried first;
+/// explicit collaboration separators and parenthesised aliases then provide
+/// individual names. Whitespace alone never splits a name.
+fn artist_search_queries(artist: &str) -> Vec<String> {
+    let full = artist.trim();
+    let mut queries: Vec<String> = Vec::new();
+    let mut push = |text: &str| {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let normalized = lilt_domain::normalize(text);
+        if !queries
+            .iter()
+            .any(|existing| lilt_domain::normalize(existing) == normalized)
+        {
+            queries.push(text.to_string());
+        }
+    };
+    push(full);
+    let mut current = String::new();
+    let mut chars = full.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(
+            ch,
+            ',' | '，' | '、' | '/' | '／' | '&' | '＆' | ';' | '；' | '|' | '｜'
+        ) {
+            push(&current);
+            current.clear();
+        } else if matches!(ch, '(' | '（') {
+            push(&current);
+            current.clear();
+            for inner in chars.by_ref() {
+                if matches!(inner, ')' | '）') {
+                    break;
+                }
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    push(&current);
+    queries
+}
+
+fn artist_name_match_score(query: &str, candidate: &str) -> u8 {
+    let target = lilt_domain::normalize(query);
+    let name = lilt_domain::normalize(candidate);
+    if target.is_empty() || name.is_empty() {
+        return 0;
+    }
+    if target == name {
+        return 3;
+    }
+    let target_key = artist_group_key(query);
+    let name_key = artist_group_key(candidate);
+    if !target_key.is_empty() && target_key == name_key {
+        return 2;
+    }
+    if target.chars().count() >= 2 && contains_artist_name(&name, &target) {
+        return 1;
+    }
+    0
+}
+
+/// Whether `needle` occurs in `haystack` without continuing an adjacent word
+/// (so "sia" matches "Sia (Artist)" but not "Siao").
+fn contains_artist_name(haystack: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while start < haystack.len() {
+        let Some(position) = haystack[start..].find(needle) else {
+            return false;
+        };
+        let at = start + position;
+        let before_ok = haystack[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let after = at + needle.len();
+        let after_ok = haystack[after..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
+/// Pick the best artist result for one search phrase. Exact names win over
+/// reordered collaboration credits, which win over bounded containment.
+fn pick_online_artist_id(value: &serde_json::Value, query: &str) -> Option<String> {
+    let items = value.get("artists").and_then(serde_json::Value::as_array)?;
+    let mut best: Option<(u8, String)> = None;
+    for item in items {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let score = artist_name_match_score(query, name);
+        if score == 0 {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, id.to_string()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn gateway_call_failure_text(failure: GatewayCallFailure) -> String {
+    match failure {
+        GatewayCallFailure::Plugin(error) => network_error_text(&error.to_string()),
+        GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+    }
+}
+
+/// Paged gateway results are normally JSON arrays; tolerate an object wrapper
+/// (`{ "songs": [...] }` / `{ "albums": [...] }`) for other plugins.
+fn gateway_items<'a>(value: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    if let Some(items) = value.as_array() {
+        return items.as_slice();
+    }
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn fetch_artist_songs(
+    runtime: &mut PluginRuntime,
+    gateway: &OnlineGateway,
+    artist_id: &str,
+    out: &mut Vec<OnlineSong>,
+    truncated: &mut bool,
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        if pages >= ARTIST_ONLINE_MAX_PAGES {
+            *truncated = true;
+            return Ok(());
+        }
+        if pages > 0 {
+            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        }
+        let value = retry_gateway_call(
+            || {
+                runtime.artist_songs(
+                    &gateway.provider,
+                    artist_id,
+                    ARTIST_ONLINE_PAGE_SIZE,
+                    offset,
+                )
+            },
+            thread::sleep,
+        )
+        .map_err(gateway_call_failure_text)?;
+        let items = gateway_items(&value, "songs");
+        pages += 1;
+        for item in items {
+            if let Some(song) = online_song_from_item(
+                item,
+                &gateway.plugin_id,
+                &gateway.provider,
+                &gateway.plugin_name,
+            ) && !out.iter().any(|existing| existing.id == song.id)
+            {
+                out.push(song);
+            }
+        }
+        if items.len() < ARTIST_ONLINE_PAGE_SIZE {
+            return Ok(());
+        }
+        offset += ARTIST_ONLINE_PAGE_SIZE;
+    }
+}
+
+fn fetch_artist_albums(
+    runtime: &mut PluginRuntime,
+    gateway: &OnlineGateway,
+    artist_id: &str,
+    out: &mut Vec<OnlineArtistAlbum>,
+    truncated: &mut bool,
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        if pages >= ARTIST_ONLINE_MAX_PAGES {
+            *truncated = true;
+            return Ok(());
+        }
+        if pages > 0 {
+            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        }
+        let value = retry_gateway_call(
+            || {
+                runtime.artist_albums(
+                    &gateway.provider,
+                    artist_id,
+                    ARTIST_ONLINE_PAGE_SIZE,
+                    offset,
+                )
+            },
+            thread::sleep,
+        )
+        .map_err(gateway_call_failure_text)?;
+        let items = gateway_items(&value, "albums");
+        pages += 1;
+        for item in items {
+            if let Some(album) =
+                online_album_from_item(item, &gateway.plugin_id, &gateway.plugin_name)
+                && !out.iter().any(|existing| existing.id == album.id)
+            {
+                out.push(album);
+            }
+        }
+        if items.len() < ARTIST_ONLINE_PAGE_SIZE {
+            return Ok(());
+        }
+        offset += ARTIST_ONLINE_PAGE_SIZE;
+    }
+}
+
+fn fetch_album_songs(
+    runtime: &mut PluginRuntime,
+    gateway: &OnlineGateway,
+    album_remote_id: &str,
+    out: &mut Vec<OnlineSong>,
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        if pages >= ARTIST_ONLINE_MAX_PAGES {
+            return Ok(());
+        }
+        if pages > 0 {
+            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        }
+        let value = retry_gateway_call(
+            || {
+                runtime.album_songs(
+                    &gateway.provider,
+                    album_remote_id,
+                    ARTIST_ONLINE_PAGE_SIZE,
+                    offset,
+                )
+            },
+            thread::sleep,
+        )
+        .map_err(gateway_call_failure_text)?;
+        let items = gateway_items(&value, "songs");
+        pages += 1;
+        for item in items {
+            if let Some(song) = online_song_from_item(
+                item,
+                &gateway.plugin_id,
+                &gateway.provider,
+                &gateway.plugin_name,
+            ) && !out.iter().any(|existing| existing.id == song.id)
+            {
+                out.push(song);
+            }
+        }
+        if items.len() < ARTIST_ONLINE_PAGE_SIZE {
+            return Ok(());
+        }
+        offset += ARTIST_ONLINE_PAGE_SIZE;
+    }
+}
+
+fn run_album_songs_worker(
+    gateway: OnlineGateway,
+    album_remote_id: String,
+) -> Result<Vec<OnlineSong>, String> {
+    let mut runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    let mut songs = Vec::new();
+    fetch_album_songs(&mut runtime, &gateway, &album_remote_id, &mut songs)?;
+    Ok(songs)
+}
+
+/// Resolve one artist across every search-capable gateway: find matching
+/// artist ids by name, then page through their songs and albums.
+fn run_artist_online_worker(gateways: Vec<OnlineGateway>, artist: String) -> ArtistOnlineOutcome {
+    let queries = artist_search_queries(&artist);
+    let mut songs = Vec::new();
+    let mut albums = Vec::new();
+    let mut problems = Vec::new();
+    let mut providers = 0usize;
+    let mut truncated = false;
+    for gateway in gateways {
+        providers += 1;
+        let mut runtime =
+            match PluginRuntime::with_options(&gateway.source, gateway.options.clone()) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    problems.push(format!("{}：{error}", gateway.plugin_name));
+                    continue;
+                }
+            };
+        let mut artist_ids: Vec<String> = Vec::new();
+        let mut lookup_failed: Option<String> = None;
+        for (index, query) in queries.iter().enumerate() {
+            if index > 0 {
+                thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+            }
+            match retry_gateway_call(
+                || runtime.search_artists(&gateway.provider, query, 20, 0),
+                thread::sleep,
+            ) {
+                Ok(value) => {
+                    if let Some(id) = pick_online_artist_id(&value, query)
+                        && !artist_ids.contains(&id)
+                    {
+                        artist_ids.push(id);
+                    }
+                }
+                Err(failure) => lookup_failed = Some(gateway_call_failure_text(failure)),
+            }
+        }
+        if artist_ids.is_empty() {
+            problems.push(format!(
+                "{}：{}",
+                gateway.plugin_name,
+                lookup_failed.unwrap_or_else(|| "未找到匹配的艺术家".into())
+            ));
+            continue;
+        }
+        let mut failed = false;
+        for id in &artist_ids {
+            if let Err(error) =
+                fetch_artist_songs(&mut runtime, &gateway, id, &mut songs, &mut truncated)
+            {
+                problems.push(format!("{}：{error}", gateway.plugin_name));
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            continue;
+        }
+        for id in &artist_ids {
+            if let Err(error) =
+                fetch_artist_albums(&mut runtime, &gateway, id, &mut albums, &mut truncated)
+            {
+                problems.push(format!("{}：{error}", gateway.plugin_name));
+                break;
+            }
+        }
+    }
+    ArtistOnlineOutcome {
+        artist,
+        songs,
+        albums,
+        providers,
+        problems,
+        truncated,
+    }
+}
+
+fn artist_online_status_text(outcome: &ArtistOnlineOutcome) -> String {
+    let song_count = outcome.songs.len();
+    let album_count = outcome.albums.len();
+    let mut parts = Vec::new();
+    if outcome.providers == 0 {
+        parts.push("未找到可用的在线来源".to_string());
+    } else if song_count == 0 && album_count == 0 {
+        if outcome.problems.is_empty() {
+            parts.push(format!(
+                "{} 个在线来源没有找到这位艺术家的作品",
+                outcome.providers
+            ));
+        } else {
+            parts.push(format!(
+                "在线来源未返回作品：{}",
+                outcome.problems.join("；")
+            ));
+        }
+    } else {
+        let mut text = format!("在线来源返回 {song_count} 首歌曲 · {album_count} 张专辑");
+        if outcome.truncated {
+            text.push_str("（结果较多，仅显示前一部分）");
+        }
+        parts.push(text);
+        if !outcome.problems.is_empty() {
+            parts.push(format!("部分来源不可用：{}", outcome.problems.join("；")));
+        }
+    }
+    parts.join(" · ")
 }
 
 fn run_online_search_worker(gateways: Vec<OnlineGateway>, keyword: String) -> OnlineSearchOutcome {
@@ -11253,19 +12036,46 @@ impl lilt::Commands for Backend {
 
     fn open_album(&mut self, album: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let (album_id, _) = self.resolve_album(&album)?;
-        self.selected_album = album_id;
-        self.navigate(Page::Album);
-        self.page = 0;
-        self.rebuild_view();
-        if self.state.detail_title.is_empty() {
-            return Err(CommandError::new("unknown_album", "没有找到这张专辑"));
+        match self.resolve_album(&album) {
+            Ok((album_id, _)) => {
+                self.selected_album = album_id;
+                self.online_album_info = None;
+                self.navigate(Page::Album);
+                self.page = 0;
+                self.rebuild_view();
+                if self.state.detail_title.is_empty() {
+                    return Err(CommandError::new("unknown_album", "没有找到这张专辑"));
+                }
+                Ok(())
+            }
+            Err(local_error) => {
+                // An online album card from the artist page carries its
+                // composite id. Online album songs are fetched in the
+                // background by `build_album_detail`.
+                if let Some(online) = self
+                    .artist_online_albums
+                    .iter()
+                    .find(|candidate| candidate.id == album)
+                    .cloned()
+                {
+                    self.selected_album = online.id.clone();
+                    self.online_album_info = Some(online);
+                    self.navigate(Page::Album);
+                    self.page = 0;
+                    self.rebuild_view();
+                    return Ok(());
+                }
+                Err(local_error)
+            }
         }
-        Ok(())
     }
 
     fn open_artist(&mut self, artist: String) -> Result<(), CommandError> {
         self.ensure_initialized();
+        let artist = artist.trim().to_string();
+        if artist.is_empty() {
+            return Err(CommandError::new("unknown_artist", "没有找到这位艺术家"));
+        }
         self.selected_artist = artist;
         self.navigate(Page::Artist);
         self.page = 0;
@@ -15127,6 +15937,347 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Album One", "Album Two"]
         );
+    }
+
+    fn test_online_song(
+        plugin_id: &str,
+        source_name: &str,
+        remote_id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+    ) -> OnlineSong {
+        OnlineSong {
+            id: format!("{plugin_id}:song:{remote_id}"),
+            remote_id: remote_id.into(),
+            plugin_id: plugin_id.into(),
+            provider: "test".into(),
+            source_name: source_name.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration_ms: 200_000,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn artist_name_matching_and_queries_are_conservative() {
+        assert_eq!(artist_search_queries("Taylor Swift"), vec!["Taylor Swift"]);
+        assert_eq!(artist_search_queries("  周杰伦  "), vec!["周杰伦"]);
+        assert_eq!(
+            artist_search_queries("Avicii / Martin Garrix"),
+            vec!["Avicii / Martin Garrix", "Avicii", "Martin Garrix"]
+        );
+        assert_eq!(
+            artist_search_queries("BTS (방탄소년단)"),
+            vec!["BTS (방탄소년단)", "BTS"]
+        );
+        assert_eq!(
+            artist_search_queries("林俊杰 / 林俊杰"),
+            vec!["林俊杰 / 林俊杰", "林俊杰"]
+        );
+
+        assert_eq!(artist_name_match_score("周杰伦", "周杰伦"), 3);
+        assert_eq!(artist_name_match_score("周杰伦", "周杰伦 (Jay Chou)"), 1);
+        assert_eq!(artist_name_match_score("sia", "Sia (Artist)"), 1);
+        assert_eq!(artist_name_match_score("sia", "Siao"), 0);
+        assert_eq!(
+            artist_name_match_score("Avicii, Martin Garrix", "Martin Garrix / Avicii"),
+            2
+        );
+        assert_eq!(artist_name_match_score("林俊杰", "周杰伦"), 0);
+        assert_eq!(artist_name_match_score("未知艺术家", "未知艺术家"), 3);
+
+        let value = serde_json::json!({ "artists": [
+            { "id": "1", "name": "周杰伦翻唱" },
+            { "id": "2", "name": "周杰伦" },
+            { "id": "3", "name": "周杰伦 (Jay Chou)" }
+        ]});
+        assert_eq!(
+            pick_online_artist_id(&value, "周杰伦").as_deref(),
+            Some("2")
+        );
+        let unrelated = serde_json::json!({ "artists": [
+            { "id": "1", "name": "Someone Else" }
+        ]});
+        assert_eq!(pick_online_artist_id(&unrelated, "周杰伦"), None);
+        let missing = serde_json::json!({ "error": { "code": 70 } });
+        assert_eq!(pick_online_artist_id(&missing, "周杰伦"), None);
+    }
+
+    #[test]
+    fn artist_online_worker_aggregates_pages_and_album_tracks() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-artist-online-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("plugin-data")).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "id": "test.artist",
+                "name": "Artist test gateway",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "type": "gateway",
+                "provider": "test_artist",
+                "entry": "entry.lua",
+                "capabilities": ["search"],
+                "permissions": {
+                    "network": [],
+                    "media": [],
+                    "storage": false,
+                    "filesystem": false,
+                    "data": []
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.lua"),
+            r#"local function page(rows, offset, limit)
+    local out = {}
+    for index = offset + 1, math.min(#rows, offset + limit) do
+        out[#out + 1] = rows[index]
+    end
+    return out
+end
+
+return {
+    call = function(operation, args)
+        args = args or {}
+        if operation == "search" then
+            if type(args.types) ~= "table"
+                or #args.types ~= 1
+                or args.types[1] ~= "artists" then
+                return { error = { reason = "expected artist-only search" } }
+            end
+            if args.query == "林俊杰" then
+                return { artists = {
+                    { id = "111", name = "林俊杰翻唱" },
+                    { id = "111", name = "林俊杰" },
+                } }
+            end
+            if args.query == "JJ Lin" then
+                return { artists = { { id = "222", name = "JJ Lin" } } }
+            end
+            return { artists = {} }
+        elseif operation == "artistSongs" then
+            local offset = tonumber(args.offset) or 0
+            local limit = tonumber(args.limit) or 30
+            local rows = {}
+            for index = 1, 105 do
+                rows[#rows + 1] = {
+                    id = "s" .. tostring(index),
+                    title = "Song " .. tostring(index),
+                    artists = {{ id = args.id, name = "林俊杰" }},
+                    albumName = "Album " .. tostring(math.ceil(index / 20)),
+                    durationMs = 180000 + index,
+                }
+            end
+            return page(rows, offset, limit)
+        elseif operation == "artistAlbums" then
+            local offset = tonumber(args.offset) or 0
+            local limit = tonumber(args.limit) or 30
+            local rows = {}
+            for index = 1, 3 do
+                rows[#rows + 1] = {
+                    id = "a" .. tostring(index),
+                    title = "Album " .. tostring(index),
+                    artists = {{ id = args.id, name = "林俊杰" }},
+                    songCount = index * 10,
+                }
+            end
+            return page(rows, offset, limit)
+        elseif operation == "albumSongs" then
+            return {
+                { id = "as1", title = "Album Song 1", artists = {{ name = "林俊杰" }}, albumName = "Album 1", durationMs = 200000 },
+                { id = "as2", title = "Album Song 2", artists = {{ name = "林俊杰" }}, albumName = "Album 1", durationMs = 210000 },
+            }
+        end
+        error("unsupported operation: " .. tostring(operation))
+    end,
+}"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let gateway = OnlineGateway {
+            plugin_id: "test.artist".into(),
+            provider: "test_artist".into(),
+            plugin_name: "Artist test gateway".into(),
+            source,
+            options: RuntimeOptions {
+                data_dir: Some(dir.join("plugin-data")),
+                ..RuntimeOptions::default()
+            },
+        };
+
+        let outcome = run_artist_online_worker(vec![gateway.clone()], "林俊杰".into());
+        assert_eq!(outcome.artist, "林俊杰");
+        assert_eq!(outcome.songs.len(), 105);
+        assert_eq!(outcome.albums.len(), 3);
+        assert_eq!(outcome.providers, 1);
+        assert!(outcome.problems.is_empty());
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.songs[0].id, "test.artist:song:s1");
+        assert_eq!(outcome.songs[0].source_name, "Artist test gateway");
+        assert_eq!(outcome.songs[0].album, "Album 1");
+        assert_eq!(outcome.albums[0].id, "test.artist:album:a1");
+        assert_eq!(outcome.albums[0].song_count, 10);
+        assert_eq!(outcome.albums[0].source_name, "Artist test gateway");
+        let card = online_album_card(&outcome.albums[0]);
+        assert!(card.online);
+        assert_eq!(card.count, "10 首");
+        assert_eq!(card.source, "Artist test gateway");
+        assert!(!card.has_cover);
+        assert!(artist_online_status_text(&outcome).contains("105 首歌曲 · 3 张专辑"));
+
+        // A collaboration credit resolves each side and de-duplicates rows.
+        let both = run_artist_online_worker(vec![gateway.clone()], "林俊杰 / JJ Lin".into());
+        assert_eq!(both.songs.len(), 105);
+        assert_eq!(both.albums.len(), 3);
+        assert!(both.problems.is_empty());
+
+        // Unknown names become a source problem instead of failing the page.
+        let none = run_artist_online_worker(vec![gateway.clone()], "Nobody Here".into());
+        assert!(none.songs.is_empty() && none.albums.is_empty());
+        assert_eq!(none.problems.len(), 1);
+        assert!(none.problems[0].contains("未找到匹配的艺术家"));
+
+        let tracks = run_album_songs_worker(gateway, "a1".into()).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "test.artist:song:as1");
+        assert_eq!(tracks[1].title, "Album Song 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artist_page_shows_local_and_online_catalog_together() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        let mut local = test_track("local-1", "晴天");
+        local.artist = "周杰伦".into();
+        local.album = "叶惠美".into();
+        backend.library = vec![test_indexed(local)];
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        backend.selected_artist = "周杰伦".into();
+        // Pretend the background lookup for this artist already started so
+        // building the page does not spawn a real gateway thread.
+        backend.artist_online_requested = "周杰伦".into();
+        backend.state.page = Page::Artist;
+        backend.apply_artist_online(ArtistOnlineOutcome {
+            artist: "周杰伦".into(),
+            songs: vec![test_online_song(
+                "test.plugin",
+                "测试网关",
+                "o1",
+                "告白气球",
+                "周杰伦",
+                "周杰伦的床边故事",
+            )],
+            albums: vec![OnlineArtistAlbum {
+                id: "test.plugin:album:a1".into(),
+                remote_id: "a1".into(),
+                plugin_id: "test.plugin".into(),
+                source_name: "测试网关".into(),
+                title: "最伟大的作品".into(),
+                artist: "周杰伦".into(),
+                song_count: 12,
+            }],
+            providers: 1,
+            problems: Vec::new(),
+            truncated: false,
+        });
+
+        assert_eq!(backend.state.artist_name, "周杰伦");
+        assert!(backend.state.has_tracks);
+        assert_eq!(backend.filtered, vec![0]);
+        assert!(backend.state.has_albums);
+        assert!(backend.state.has_artist_online_tracks);
+        assert_eq!(backend.state.artist_online_tracks[0].title, "告白气球");
+        assert_eq!(backend.state.artist_online_tracks[0].source, "测试网关");
+        assert!(backend.state.has_artist_online_albums);
+        assert!(backend.state.artist_online_albums[0].online);
+        assert_eq!(backend.state.artist_online_albums[0].source, "测试网关");
+        assert_eq!(
+            backend.state.artist_meta,
+            "1 首歌曲 · 1 张专辑 · 在线 1 首歌曲 · 1 张专辑"
+        );
+        assert!(
+            backend
+                .state
+                .artist_online_status
+                .contains("1 首歌曲 · 1 张专辑")
+        );
+    }
+
+    #[test]
+    fn online_only_artist_and_album_pages_open_without_local_tracks() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        <Backend as lilt::Commands>::open_artist(&mut backend, "Only Online".into()).unwrap();
+        assert_eq!(backend.state.page, Page::Artist);
+        assert_eq!(backend.state.artist_name, "Only Online");
+        assert!(!backend.state.has_tracks);
+        assert!(backend.state.artist_online_status.contains("Lua"));
+
+        // An online album card resolves through open_album and lists remote
+        // tracks fetched by the background worker.
+        backend.lua_enabled = true;
+        let album = OnlineArtistAlbum {
+            id: "test.plugin:album:a1".into(),
+            remote_id: "a1".into(),
+            plugin_id: "test.plugin".into(),
+            source_name: "测试网关".into(),
+            title: "最伟大的作品".into(),
+            artist: "周杰伦".into(),
+            song_count: 2,
+        };
+        backend.artist_online_albums = vec![album.clone()];
+        <Backend as lilt::Commands>::open_album(&mut backend, album.id.clone()).unwrap();
+        assert_eq!(backend.state.page, Page::Album);
+        assert!(backend.state.detail_is_online);
+        assert_eq!(backend.state.detail_title, "最伟大的作品");
+        assert_eq!(backend.state.detail_artist, "周杰伦");
+        assert_eq!(backend.state.detail_meta, "在线专辑 · 测试网关");
+        assert_eq!(backend.state.detail_count, "2 首");
+        assert!(!backend.state.has_tracks);
+        // No runtime is installed in this test, so the fetch reports that.
+        assert!(backend.state.detail_online_status.contains("未找到可用"));
+
+        backend.online_album_requested = album.id.clone();
+        backend.online_album_songs = vec![
+            test_online_song(
+                "test.plugin",
+                "测试网关",
+                "as1",
+                "第一首",
+                "周杰伦",
+                "最伟大的作品",
+            ),
+            test_online_song(
+                "test.plugin",
+                "测试网关",
+                "as2",
+                "第二首",
+                "周杰伦",
+                "最伟大的作品",
+            ),
+        ];
+        backend.build_album_detail();
+        assert!(backend.state.has_detail_online_tracks);
+        assert_eq!(backend.state.detail_online_tracks.len(), 2);
+        assert_eq!(backend.state.detail_online_tracks[1].title, "第二首");
+        assert_eq!(backend.state.page_label, "共 2 首");
+        assert!(backend.state.detail_online_status.contains("2 首"));
     }
 
     #[test]

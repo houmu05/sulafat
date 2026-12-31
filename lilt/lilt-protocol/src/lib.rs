@@ -212,6 +212,11 @@ pub mod lilt {
         pub count: String,
         pub cover: MediaSource,
         pub has_cover: bool,
+        /// True for an album resolved through an online Lua gateway.
+        pub online: bool,
+        /// Gateway display name for online albums; empty for local albums.
+        #[content]
+        pub source: String,
     }
 
     /// One album in the deterministic daily recommendation section.
@@ -496,6 +501,26 @@ pub mod lilt {
         pub artist_name: String,
         #[content]
         pub artist_meta: String,
+        /// Status line for the artist page's online (Lua gateway) lookup.
+        #[content]
+        pub artist_online_status: String,
+        pub has_artist_online_tracks: bool,
+        /// Songs returned by the enabled Lua gateways for this artist.
+        #[keyed(id)]
+        pub artist_online_tracks: Vec<OnlineTrackRow>,
+        pub has_artist_online_albums: bool,
+        /// Albums returned by the enabled Lua gateways for this artist.
+        #[keyed(id)]
+        pub artist_online_albums: Vec<AlbumCard>,
+        /// True when the album detail page is showing an online album.
+        pub detail_is_online: bool,
+        /// Status line for the online album detail lookup.
+        #[content]
+        pub detail_online_status: String,
+        pub has_detail_online_tracks: bool,
+        /// Songs of the online album currently shown in album detail.
+        #[keyed(id)]
+        pub detail_online_tracks: Vec<OnlineTrackRow>,
         /// Selected playlist fields.
         #[content]
         pub playlist_id: String,

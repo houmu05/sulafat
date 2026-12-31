@@ -244,6 +244,17 @@ style! {
         hover: background(color(light: "#E9E1DA", dark: "#1A1A22")),
         pressed: background(color(light: "#DDD2CA", dark: "#262636")),
     }
+    // Inline artist link on the now-playing stage: translucent fill roles keep
+    // the stage visible while the accent text marks it as clickable.
+    Button.artistlink {
+        background: fill.subtle,
+        foreground: accent,
+        border: border(fill.subtle, width: 0),
+        corner: 8,
+        padding: 3,
+        hover: background(fill.strong),
+        pressed: background(fill.strong),
+    }
 
     // Portrait / phone chrome: a rounded floating dock that sits above the
     // shell and a card-style mini player. The selected tab expands into an
@@ -1488,7 +1499,11 @@ pub fn album_card(app: lilt::Client, album: lilt::AlbumCard) -> impl View {
                             Row(gap: 0, align: center) {
                                 Column(height: 196, align: center, gap: 6, padding_y: 56) {
                                     Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title, color: accent, font_size: 44)
-                                    Text(content: tr! { "zh-Hans" => "本地专辑", "en" => "Local album" }, style: caption, emphasis: secondary)
+                                    if album.online {
+                                        Text(content: album.source, style: caption, emphasis: secondary, lines: 1)
+                                    } else {
+                                        Text(content: tr! { "zh-Hans" => "本地专辑", "en" => "Local album" }, style: caption, emphasis: secondary)
+                                    }
                                 }
                                 Spacer
                             }
@@ -2182,9 +2197,11 @@ pub fn album_detail_page(app: lilt::Client) -> impl View {
                                 Text(content: app.detail_title, style: large_title, font_size: 40, bold: true, lines: 2)
                                 Text(content: app.detail_artist, style: headline)
                                 Text(content: app.detail_meta, style: caption, emphasis: secondary)
-                                Row(gap: 10, align: center, padding_y: 4) {
-                                    Button(id: detail_play, label: tr! { "zh-Hans" => "播放专辑", "en" => "Play album" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_album(app.detail_id)
-                                    Button(id: detail_play_all, label: tr! { "zh-Hans" => "播放全部", "en" => "Play all" }, icon: "music.note.list", enabled: app.has_tracks) => app.play_first()
+                                if !app.detail_is_online {
+                                    Row(gap: 10, align: center, padding_y: 4) {
+                                        Button(id: detail_play, label: tr! { "zh-Hans" => "播放专辑", "en" => "Play album" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_album(app.detail_id)
+                                        Button(id: detail_play_all, label: tr! { "zh-Hans" => "播放全部", "en" => "Play all" }, icon: "music.note.list", enabled: app.has_tracks) => app.play_first()
+                                    }
                                 }
                             }
                             Spacer
@@ -2210,10 +2227,12 @@ pub fn album_detail_page(app: lilt::Client) -> impl View {
                                     Text(content: app.detail_meta, style: caption, emphasis: secondary)
                                 }
                             }
-                            Row(gap: 10, align: center) {
-                                Button(id: detail_play, label: tr! { "zh-Hans" => "播放专辑", "en" => "Play album" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_album(app.detail_id)
-                                Button(id: detail_play_all, label: tr! { "zh-Hans" => "播放全部", "en" => "Play all" }, icon: "music.note.list", enabled: app.has_tracks) => app.play_first()
-                                Spacer
+                            if !app.detail_is_online {
+                                Row(gap: 10, align: center) {
+                                    Button(id: detail_play, label: tr! { "zh-Hans" => "播放专辑", "en" => "Play album" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_album(app.detail_id)
+                                    Button(id: detail_play_all, label: tr! { "zh-Hans" => "播放全部", "en" => "Play all" }, icon: "music.note.list", enabled: app.has_tracks) => app.play_first()
+                                    Spacer
+                                }
                             }
                         }
                     }
@@ -2224,8 +2243,23 @@ pub fn album_detail_page(app: lilt::Client) -> impl View {
                 Spacer
                 Text(content: app.page_label, style: caption, emphasis: secondary)
             }
+            if app.detail_is_online && app.detail_online_status != "" {
+                Text(content: app.detail_online_status, style: caption, emphasis: secondary, lines: 2)
+            }
             Stack(variant: panel) {
-                if app.has_tracks {
+                if app.detail_is_online {
+                    if app.has_detail_online_tracks {
+                        Column(gap: 0) {
+                            ForEach(items: app.detail_online_tracks, key: id) |track| {
+                                online_track_row(app: app, track: track)
+                            }
+                        }
+                    } else {
+                        Column(gap: 6, padding: 24) {
+                            Text(content: app.detail_online_status, style: body, emphasis: secondary, lines: 3)
+                        }
+                    }
+                } else if app.has_tracks {
                     Column(gap: 0) {
                         Row(gap: 12, padding_x: 16, padding_y: 10, align: center) {
                             Column(width: 34) {
@@ -2286,32 +2320,68 @@ pub fn artist_detail_page(app: lilt::Client) -> impl View {
                     Text(content: tr! { "zh-Hans" => "艺术家", "en" => "Artist" }, style: caption, color: accent)
                     Text(content: app.artist_name, style: title, bold: true)
                     Text(content: app.artist_meta, style: body, emphasis: secondary)
-                    Row(gap: 8, align: center) {
-                        Button(id: artist_play_all, label: tr! { "zh-Hans" => "播放这位艺术家的歌曲", "en" => "Play this artist" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_first()
+                    if app.has_tracks {
+                        Row(gap: 8, align: center) {
+                            Button(id: artist_play_all, label: tr! { "zh-Hans" => "播放本地歌曲", "en" => "Play local songs" }, icon: "play.fill", prominence: prominent, enabled: app.has_tracks) => app.play_first()
+                        }
                     }
                 }
                 Spacer
             }
-            if app.has_albums {
+            if app.has_albums || app.has_artist_online_albums {
                 Row(gap: 10, align: center) {
                     Text(content: tr! { "zh-Hans" => "专辑", "en" => "Albums" }, style: headline, bold: true)
                     Spacer
                 }
-                Grid(min_width: 190, gap: 16) {
-                    ForEach(items: app.albums, key: id) |album| {
-                        album_card(app: app, album: album)
+                ScrollView(axis: horizontal, indicators: mouse, wheel: cross) {
+                    Row(gap: 16, align: top) {
+                        ForEach(items: app.albums, key: id) |album| {
+                            Column(width: 190) {
+                                album_card(app: app, album: album)
+                            }
+                        }
+                        ForEach(items: app.artist_online_albums, key: id) |album| {
+                            Column(width: 190) {
+                                album_card(app: app, album: album)
+                            }
+                        }
+                    }
+                }
+            }
+            if app.has_tracks {
+                Row(gap: 10, align: center) {
+                    Text(content: tr! { "zh-Hans" => "本地歌曲", "en" => "Local songs" }, style: headline, bold: true)
+                    Spacer
+                    Text(content: app.page_label, style: caption, emphasis: secondary)
+                }
+                Stack(variant: panel) {
+                    Column(gap: 0) {
+                        ForEach(items: app.tracks, key: id) |track| {
+                            track_row(app: app, track: track)
+                        }
                     }
                 }
             }
             Row(gap: 10, align: center) {
-                Text(content: tr! { "zh-Hans" => "歌曲", "en" => "Songs" }, style: headline, bold: true)
+                Text(content: tr! { "zh-Hans" => "在线歌曲", "en" => "Online songs" }, style: headline, bold: true)
                 Spacer
-                Text(content: app.page_label, style: caption, emphasis: secondary)
+                if app.has_artist_online_tracks {
+                    Text(content: app.artist_online_status, style: caption, emphasis: secondary, lines: 2)
+                }
             }
-            Stack(variant: panel) {
-                Column(gap: 0) {
-                    ForEach(items: app.tracks, key: id) |track| {
-                        track_row(app: app, track: track)
+            if app.has_artist_online_tracks {
+                Stack(variant: panel) {
+                    Column(gap: 0) {
+                        ForEach(items: app.artist_online_tracks, key: id) |track| {
+                            online_track_row(app: app, track: track)
+                        }
+                    }
+                }
+            } else if app.artist_online_status != "" {
+                Stack(variant: note) {
+                    Column(gap: 4, padding: 14) {
+                        Text(content: app.artist_online_status, style: body, emphasis: secondary, lines: 3)
+                        Text(content: tr! { "zh-Hans" => "在线歌曲与专辑来自已启用的 Lua 插件网关；点击歌曲会缓存到本地后播放。", "en" => "Online songs and albums come from enabled Lua plugin gateways; playing a song caches its audio locally." }, style: caption, emphasis: secondary)
                     }
                 }
             }
@@ -2400,7 +2470,9 @@ pub fn now_info(app: lilt::Client) -> impl View {
     ui! {
         Column(gap: 6) {
             Text(content: app.current_title, style: title, font_size: 36, line_height: 44, bold: true, lines: 2)
-            Text(content: app.current_artist, style: headline, font_size: 19, lines: 1)
+            Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: artistlink) {
+                Text(content: app.current_artist, style: headline, font_size: 19, color: accent, lines: 1)
+            } => app.open_artist(app.current_artist)
             Text(content: app.current_album, style: body, font_size: 16, emphasis: secondary, lines: 1)
         }
     }
@@ -2411,7 +2483,9 @@ pub fn now_info_large(app: lilt::Client) -> impl View {
     ui! {
         Column(gap: 8) {
             Text(content: app.current_title, style: title, font_size: 50, line_height: 60, bold: true, lines: 2)
-            Text(content: app.current_artist, style: headline, font_size: 26, lines: 1)
+            Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: artistlink) {
+                Text(content: app.current_artist, style: headline, font_size: 26, color: accent, lines: 1)
+            } => app.open_artist(app.current_artist)
             Text(content: app.current_album, style: body, font_size: 20, emphasis: secondary, lines: 1)
         }
     }
@@ -2422,7 +2496,9 @@ pub fn now_info_compact(app: lilt::Client) -> impl View {
     ui! {
         Column(gap: 4) {
             Text(content: app.current_title, style: title, font_size: 28, line_height: 36, bold: true, lines: 2)
-            Text(content: app.current_artist, style: headline, font_size: 17, lines: 1)
+            Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: artistlink) {
+                Text(content: app.current_artist, style: headline, font_size: 17, color: accent, lines: 1)
+            } => app.open_artist(app.current_artist)
             Text(content: app.current_album, style: body, font_size: 15, emphasis: secondary, lines: 1)
         }
     }
@@ -2941,7 +3017,9 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                     }
                                     Column(gap: 1) {
                                         Text(content: app.current_title, style: body, bold: true, lines: 1)
-                                        Text(content: app.current_artist, style: caption, emphasis: secondary, lines: 1)
+                                        Button(id: now_open_artist_bar, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: artistlink) {
+                                            Text(content: app.current_artist, style: caption, color: accent, lines: 1)
+                                        } => app.open_artist(app.current_artist)
                                     }
                                     Spacer
                                     if app.current_favorite {

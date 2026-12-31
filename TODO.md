@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-31 播放页艺术家可点击并聚合本地与 Lua 在线作品
+
+- [~] **[FEAT-052] 播放页艺术家可点击 → 艺术家页展示本地 + 在线歌曲/专辑**：正在播放页艺术家行改为可点击链接（大/中/紧凑信息区与紧凑底栏）；艺术家页聚合本地曲库与所有已启用的 search-capable Lua 网关：`search`（`types:["artists"]`）按名匹配（归一化、合作分隔符与括号别名拆词）→ `artistSongs`/`artistAlbums` 分页（每页 100、每类最多 10 页，截断提示）并按“网关 + 远端 id”去重异步回填；在线专辑卡片可打开专辑详情经 `albumSongs` 加载曲目，在线歌曲行复用 `play_online_track` 且可从艺术家/在线专辑列表解析；艺术家页为横向滚动专辑条 + 本地/在线歌曲区，无本地作品的在线艺术家也可进入。验证：新增 4 个后端单测，离线 `cargo test --locked --offline --workspace` **180 passed / 4 ignored**（backend 109）、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`bern check --target windows`/`--target android`（49 components / 3 windows）、Android `cargo check`（backend/core/lua）通过；Windows release 构建 + 隔离实例加载真实 `sulafat.netease` 插件真实验证：播放页 `now_info.now_open_artist` 点击后显示本地 2 首/2 张 + 在线 589 首/49 张专辑，在线专辑《太阳之子》显示 13 首；预览 `vibe_images/sulafat-artist-link-now-playing-preview.png`、`vibe_images/sulafat-artist-page-local-online-preview.png`、`vibe_images/sulafat-online-album-detail-preview.png` **待用户确认**；**匿名账号在线取流返回“当前歌曲或音质不可用”，未验证已登录账号播放成功；未在 `sulafat.bilibili`/Android/Linux 实机验证**。
+
 ## 2026-12-31 大图封面使用原图、小展示位保留缩略图
 
 - [x] **[FEAT-051] 大图封面改用原图，小展示位保留缩略图**：`AlbumCard`/`RecommendedAlbumRow`/专辑详情使用 `effective_cover` 原图（缺失回退缩略图）；`Snapshot` 新增 `cover_full`/`has_cover_full`，260/300/400/540dp 正在播放大封面使用原图；迷你条 38/46dp、紧凑顶栏 42dp、设置 72dp、艺术家 52dp 与模糊背景继续使用 384/768px 缩略图；在线曲目封面下载后生成 768px 缩略图供小图。验证：新增 `large_cover_slots_prefer_the_original_file` 单测，离线 `cargo test --locked --offline --workspace` **176 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check`、`bern check` 双端通过；release 签名本地 APK（versionCode 403）在真机 `c51fcfa1` 实拍确认首页推荐拼图、本地专辑卡片、专辑详情、正在播放 260dp 封面均显示原图（首页拼图边缘梯度较修复前 tile1 +36%、tile2 +9%、tile3 +10%）；真机正在播放时 `ps` RSS **237,576 KB**、PSS **208,549 KB**，与专辑详情页 RSS 222,728 KB 接近。
