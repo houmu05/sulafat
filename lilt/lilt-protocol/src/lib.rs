@@ -463,6 +463,7 @@ pub mod lilt {
         pub has_queue: bool,
         pub has_current: bool,
         pub has_cover: bool,
+        pub has_cover_full: bool,
         pub has_hero_cover: bool,
         pub has_lyrics: bool,
         pub has_plugins: bool,
@@ -506,6 +507,8 @@ pub mod lilt {
         pub playlist_count: String,
         /// The artwork of the current track, when the files carry one.
         pub cover: MediaSource,
+        /// The original artwork file for large now-playing covers.
+        pub cover_full: MediaSource,
         pub hero_cover: MediaSource,
         pub current_id: String,
         #[content]

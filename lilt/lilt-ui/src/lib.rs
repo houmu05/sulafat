@@ -2326,7 +2326,9 @@ pub fn artist_detail_page(app: lilt::Client) -> impl View {
 #[component]
 pub fn now_cover(app: lilt::Client) -> impl View {
     ui! {
-        if app.has_cover {
+        if app.has_cover_full {
+            Image(source: app.cover_full, label: app.current_album, width: 400, height: 400, fit: cover, corner: 22)
+        } else if app.has_cover {
             Image(source: app.cover, label: app.current_album, width: 400, height: 400, fit: cover, corner: 22)
         } else {
             Stack(variant: cover_hero, width: 400, height: 400) {
@@ -2342,7 +2344,9 @@ pub fn now_cover(app: lilt::Client) -> impl View {
 #[component]
 pub fn now_cover_medium(app: lilt::Client) -> impl View {
     ui! {
-        if app.has_cover {
+        if app.has_cover_full {
+            Image(source: app.cover_full, label: app.current_album, width: 300, height: 300, fit: cover, corner: 20)
+        } else if app.has_cover {
             Image(source: app.cover, label: app.current_album, width: 300, height: 300, fit: cover, corner: 20)
         } else {
             Stack(variant: cover_hero, width: 300, height: 300) {
@@ -2358,7 +2362,9 @@ pub fn now_cover_medium(app: lilt::Client) -> impl View {
 #[component]
 pub fn now_cover_large(app: lilt::Client) -> impl View {
     ui! {
-        if app.has_cover {
+        if app.has_cover_full {
+            Image(source: app.cover_full, label: app.current_album, width: 540, height: 540, fit: cover, corner: 28)
+        } else if app.has_cover {
             Image(source: app.cover, label: app.current_album, width: 540, height: 540, fit: cover, corner: 28)
         } else {
             Stack(variant: cover_hero, width: 540, height: 540) {
@@ -2374,7 +2380,9 @@ pub fn now_cover_large(app: lilt::Client) -> impl View {
 #[component]
 pub fn now_cover_compact(app: lilt::Client) -> impl View {
     ui! {
-        if app.has_cover {
+        if app.has_cover_full {
+            Image(source: app.cover_full, label: app.current_album, width: 260, height: 260, fit: cover, corner: 22)
+        } else if app.has_cover {
             Image(source: app.cover, label: app.current_album, width: 260, height: 260, fit: cover, corner: 22)
         } else {
             Stack(variant: cover_hero, width: 260, height: 260) {

@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-31 大图封面使用原图、小展示位保留缩略图
+
+- [x] **[FEAT-051] 大图封面改用原图，小展示位保留缩略图**：`AlbumCard`/`RecommendedAlbumRow`/专辑详情使用 `effective_cover` 原图（缺失回退缩略图）；`Snapshot` 新增 `cover_full`/`has_cover_full`，260/300/400/540dp 正在播放大封面使用原图；迷你条 38/46dp、紧凑顶栏 42dp、设置 72dp、艺术家 52dp 与模糊背景继续使用 384/768px 缩略图；在线曲目封面下载后生成 768px 缩略图供小图。验证：新增 `large_cover_slots_prefer_the_original_file` 单测，离线 `cargo test --locked --offline --workspace` **176 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check`、`bern check` 双端通过；release 签名本地 APK（versionCode 403）在真机 `c51fcfa1` 实拍确认首页推荐拼图、本地专辑卡片、专辑详情、正在播放 260dp 封面均显示原图（首页拼图边缘梯度较修复前 tile1 +36%、tile2 +9%、tile3 +10%）；真机正在播放时 `ps` RSS **237,576 KB**、PSS **208,549 KB**，与专辑详情页 RSS 222,728 KB 接近。
+
 ## 2026-12-31 修复歌曲行红心大小错位
 
 - [x] **[FIX-069] 歌曲行红心统一且不再被标题压缩**：把 `ContextMenu` 从播放 `Button` 移到行外层 `Stack`，恢复播放按钮在 Row 中的 `weight(1f)`，长标题/副标题改由截断处理；`IconButton.fav` 补 `padding: 10`，让 24dp 红心在 44dp 列内正常渲染而不是被 Bern 默认 16dp 横向内边距挤成约 12dp。验证：`bern eject --target android` 生成 Kotlin 确认 `Modifier.weight(1f)`、`BernPointerEvents` 行外层、`iconButtonFav.padding = 10.0`；离线 `cargo test --locked --offline --workspace` **175 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`bern check --target windows`/`--target android` 通过；release 签名本地 APK（versionCode 403）在真机 `c51fcfa1` 升级安装并实拍确认长短标题行、实心/空心红心尺寸对齐，长按菜单与点心切换正常。

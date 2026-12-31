@@ -16,6 +16,14 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2026-12-31 大图封面使用原图、小展示位保留缩略图
+
+**新增功能**
+- [FEAT-051] 首页推荐拼图/专辑卡片/专辑详情/正在播放大封面在 560dpi 手机上发糊（原图 1200–4000px，但 UI 只拿 384/768px 缩略图；Now Playing 540dp 仅 768px） → `AlbumCard`/`RecommendedAlbumRow`/专辑详情改用 `effective_cover` 原图（原图缺失时回退现有缩略图），`Snapshot` 新增 `cover_full`/`has_cover_full` 供 260/300/400/540dp 正在播放大封面使用；小展示位（迷你条 38/46dp、紧凑顶栏 42dp、设置 72dp、艺术家 52dp、模糊背景）继续使用 384/768px 缩略图；在线曲目封面下载后生成 768px 缩略图供小图使用（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-backend/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`；验证口径：新增 `large_cover_slots_prefer_the_original_file` 单测；离线 `cargo test --locked --offline --workspace` **176 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`bern check --target windows`/`--target android`（49 components / 3 windows）通过；`bern eject` 生成 Kotlin 确认 `NowCover*` 使用 `hasCoverFull`/`coverFull`；release 签名本地 APK（versionCode 403）真机 `c51fcfa1` 实拍确认首页推荐拼图、本地专辑卡片、专辑详情、正在播放 260dp 封面均显示原图，首页拼图边缘梯度较修复前提升（tile1 +36%、tile2 +9%、tile3 +10%）；真机正在播放时 `ps` RSS **237,576 KB**、PSS **208,549 KB**，与专辑详情页 RSS 222,728 KB 接近）。
+
+**修复**
+- 无。
+
 ## 2026-12-31 修复歌曲行红心大小错位
 
 **新增功能**

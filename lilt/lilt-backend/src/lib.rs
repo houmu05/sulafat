@@ -2113,6 +2113,7 @@ impl Default for Backend {
                 has_queue: false,
                 has_current: false,
                 has_cover: false,
+                has_cover_full: false,
                 has_hero_cover: false,
                 has_lyrics: false,
                 has_plugins: false,
@@ -2136,6 +2137,7 @@ impl Default for Backend {
                 playlist_description: String::new(),
                 playlist_count: String::new(),
                 cover: MediaSource::new(""),
+                cover_full: MediaSource::new(""),
                 hero_cover: MediaSource::new(""),
                 current_id: String::new(),
                 current_title: String::new(),
@@ -3277,10 +3279,10 @@ impl Backend {
                 let cover_index = indices
                     .iter()
                     .copied()
-                    .find(|i| display_cover(&self.library[*i], THUMB_GRID_SIDE).is_some());
+                    .find(|i| full_or_thumb_cover(&self.library[*i], THUMB_GRID_SIDE).is_some());
                 let has_cover = cover_index.is_some();
                 let cover = cover_index
-                    .and_then(|i| display_cover(&self.library[i], THUMB_GRID_SIDE))
+                    .and_then(|i| full_or_thumb_cover(&self.library[i], THUMB_GRID_SIDE))
                     .map(|path| MediaSource::file(&path))
                     .unwrap_or_else(|| MediaSource::new(""));
                 let sort_key = format!("{} {}", first.fields.album_sort, first.fields.artist_sort);
@@ -3994,7 +3996,7 @@ impl Backend {
         let detail_cover = indices
             .iter()
             .copied()
-            .find_map(|track| display_cover(&self.library[track], THUMB_DETAIL_SIDE));
+            .find_map(|track| full_or_thumb_cover(&self.library[track], THUMB_DETAIL_SIDE));
         self.state.detail_has_cover = detail_cover.is_some();
         self.state.detail_cover = detail_cover
             .map(|path| MediaSource::file(&path))
@@ -4235,16 +4237,20 @@ impl Backend {
         let Some(index) = self.by_id.get(&self.state.current_id).copied() else {
             return;
         };
-        let cover = display_cover(&self.library[index], THUMB_DETAIL_SIDE).or_else(|| {
-            self.library[index]
-                .online_cover
-                .clone()
-                .filter(|path| path.is_file())
-        });
+        let item = &self.library[index];
+        let full = original_cover_path(item);
+        let cover = display_cover(item, THUMB_DETAIL_SIDE).or_else(|| full.clone());
         if let Some(path) = cover {
             self.state.has_cover = true;
             self.state.cover = MediaSource::file(&path);
             self.set_palette_for_cover(Some(&path));
+        }
+        if let Some(path) = full {
+            self.state.has_cover_full = true;
+            self.state.cover_full = MediaSource::file(&path);
+        } else {
+            self.state.has_cover_full = false;
+            self.state.cover_full = MediaSource::new("");
         }
     }
 
@@ -4349,6 +4355,8 @@ impl Backend {
         self.state.duration_label = format_duration(track.duration_ms);
         self.state.has_cover = false;
         self.state.cover = MediaSource::new("");
+        self.state.has_cover_full = false;
+        self.state.cover_full = MediaSource::new("");
         self.state.current_meta.clear();
         self.state.current_source.clear();
         self.state.current_quality.clear();
@@ -4380,12 +4388,19 @@ impl Backend {
         }
         if let Some(index) = self.by_id.get(&track.id).copied() {
             let item = &self.library[index];
-            let local_cover = display_cover(item, THUMB_DETAIL_SIDE)
-                .or_else(|| item.online_cover.clone().filter(|path| path.is_file()));
+            let full_cover = original_cover_path(item);
+            let local_cover = display_cover(item, THUMB_DETAIL_SIDE).or_else(|| full_cover.clone());
             if let Some(cover) = local_cover {
                 self.state.has_cover = true;
                 self.state.cover = MediaSource::file(&cover);
                 cover_path = Some(cover);
+            }
+            if let Some(cover) = full_cover {
+                self.state.has_cover_full = true;
+                self.state.cover_full = MediaSource::file(&cover);
+            } else {
+                self.state.has_cover_full = false;
+                self.state.cover_full = MediaSource::new("");
             }
             if let Some(cover) = effective_cover(item)
                 && let Some(key) = cover_hash(cover)
@@ -4402,9 +4417,12 @@ impl Backend {
             if let Some(cover) = &info.cover_path
                 && cover.is_file()
             {
+                let small = small_cover_for_original(cover);
                 self.state.has_cover = true;
-                self.state.cover = MediaSource::file(cover);
-                cover_path = Some(cover.clone());
+                self.state.cover = MediaSource::file(&small);
+                self.state.has_cover_full = true;
+                self.state.cover_full = MediaSource::file(cover);
+                cover_path = Some(small);
             }
             if !info.meta.is_empty() {
                 self.state.current_meta = info.meta.clone();
@@ -4457,8 +4475,11 @@ impl Backend {
                         .clone()
                         .filter(|path| path.is_file())
                 {
+                    let small = small_cover_for_original(&path);
                     self.state.has_cover = true;
-                    self.state.cover = MediaSource::file(&path);
+                    self.state.cover = MediaSource::file(&small);
+                    self.state.has_cover_full = true;
+                    self.state.cover_full = MediaSource::file(&path);
                     cover_path = Some(path);
                 }
             }
@@ -4832,6 +4853,8 @@ impl Backend {
             if item.cover.is_none() {
                 self.state.has_cover = false;
                 self.state.cover = MediaSource::new("");
+                self.state.has_cover_full = false;
+                self.state.cover_full = MediaSource::new("");
                 self.set_palette_for_cover(None);
             }
         }
@@ -5764,8 +5787,11 @@ impl Backend {
         if let Some(path) = &cover_path
             && path.is_file()
         {
+            let small = small_cover_for_original(path);
             self.state.has_cover = true;
-            self.state.cover = MediaSource::file(path);
+            self.state.cover = MediaSource::file(&small);
+            self.state.has_cover_full = true;
+            self.state.cover_full = MediaSource::file(path);
             self.set_palette_for_cover(Some(path));
         }
         match lyric {
@@ -9522,6 +9548,9 @@ fn online_fetch_media_worker(
             .collect();
         let path = cover_dir.join(format!("online_{safe_id}.jpg"));
         fs::write(&path, bytes).ok()?;
+        if let Some(key) = cover_hash(&path) {
+            let _ = generate_cover_thumb(&path, &key, THUMB_DETAIL_SIDE);
+        }
         Some(path.display().to_string())
     });
     let lyric = (|| -> Result<OnlineLyric, String> {
@@ -9712,6 +9741,27 @@ fn display_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
     let cover = effective_cover(item)?;
     let thumb = thumb_path_for(cover, side)?;
     thumb.is_file().then_some(thumb)
+}
+
+/// The original artwork file, used by large cover slots (homepage cards,
+/// album detail and the main now-playing cover). Small slots keep using the
+/// generated thumbnails so they do not decode a multi-megapixel source.
+fn original_cover_path(item: &IndexedTrack) -> Option<PathBuf> {
+    effective_cover(item)
+        .filter(|path| path.is_file())
+        .map(Path::to_path_buf)
+}
+
+fn full_or_thumb_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
+    original_cover_path(item).or_else(|| display_cover(item, side))
+}
+
+/// The thumbnail for a cover that is only known by its file path (online
+/// tracks); fall back to the original until the thumbnail is generated.
+fn small_cover_for_original(path: &Path) -> PathBuf {
+    thumb_path_for(path, THUMB_DETAIL_SIDE)
+        .filter(|thumb| thumb.is_file())
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 struct AlbumCluster {
@@ -10372,8 +10422,11 @@ impl lilt::Engine for Backend {
                 self.library[index].online_cover = Some(cover.clone());
                 local_media_changed = true;
                 if is_current && !self.state.has_cover {
+                    let small = small_cover_for_original(&cover);
                     self.state.has_cover = true;
-                    self.state.cover = MediaSource::file(&cover);
+                    self.state.cover = MediaSource::file(&small);
+                    self.state.has_cover_full = true;
+                    self.state.cover_full = MediaSource::file(&cover);
                     self.set_palette_for_cover(Some(&cover));
                 }
             }
@@ -14734,6 +14787,35 @@ mod tests {
             content_hash: String::new(),
             file_size: 0,
         }
+    }
+
+    #[test]
+    fn large_cover_slots_prefer_the_original_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-cover-full-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cover = dir.join("cover.jpg");
+        fs::write(&cover, b"jpeg").unwrap();
+        let mut item = test_indexed(test_track("cover-id", "Song"));
+        item.cover = Some(cover.clone());
+        assert_eq!(original_cover_path(&item), Some(cover.clone()));
+        assert_eq!(
+            full_or_thumb_cover(&item, THUMB_GRID_SIDE),
+            Some(cover.clone())
+        );
+        // An online-completed cover is an original too when the local file
+        // carries no embedded artwork.
+        item.cover = None;
+        item.online_cover = Some(cover.clone());
+        assert_eq!(original_cover_path(&item), Some(cover.clone()));
+        // A stale path must not be served; small slots can still fall back to
+        // the thumbnail.
+        item.online_cover = Some(dir.join("missing.jpg"));
+        assert_eq!(original_cover_path(&item), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
