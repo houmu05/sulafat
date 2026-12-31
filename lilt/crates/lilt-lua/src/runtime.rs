@@ -495,6 +495,43 @@ impl PluginRuntime {
         )
     }
 
+    /// Call `playlists` for one paged slice of the signed-in account's
+    /// playlists. Capabilities and payload fields stay gateway-defined.
+    pub fn playlists(
+        &mut self,
+        provider: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "playlists",
+            json!({
+                "platform": provider,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
+    }
+
+    /// Call `playlistSongs` for one paged slice of a remote playlist.
+    pub fn playlist_songs(
+        &mut self,
+        provider: &str,
+        id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "playlistSongs",
+            json!({
+                "platform": provider,
+                "id": id,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
+    }
+
     /// Call `lyrics` with `platform` and `id` args.
     pub fn lyrics(&mut self, provider: &str, id: &str) -> Result<Json, PluginError> {
         self.call("lyrics", json!({"platform": provider, "id": id}))

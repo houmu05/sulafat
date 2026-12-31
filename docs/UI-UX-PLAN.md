@@ -222,3 +222,84 @@ Adaptive(root_shell)
 - 已验证：`cargo fmt --all --check`；测试 **64 passed / 2 ignored**（backend 新增 `library_folder` 往返与 `platform_label` 两测）；`bern check` windows 与 android 均 **23 components / 1 window**（DSL 语法、id 唯一性、属性合法性在 check 期校验）。
 - **未验证**：本机无 adb 设备，compact 布局没有真机/模拟器实拍；Windows 端宽度恒 ≥1360，expanded 实拍只证明桌面路径无回归。APK 构建（`bern package --target android`）与 Windows release 本轮未重跑。tab 触达区域、BottomSheet 拖拽手感、系统返回关闭、授权跳转回流都待真机确认。
 
+## 10. Android 紧凑端统一视觉（2026-12-31，设计预览待确认）
+
+### 10.1 问题（用户真机截图）
+
+用户反馈“目前 Android 界面太割裂了”。对照两张 1080×2400 级真机截图与 `lilt-ui` 源码，割裂不是单点配色，而是**两套界面语言同时存在**：
+
+1. **正在播放页**是整屏专辑染色（封面模糊背景 + 0.82 画布遮罩 + 0.05 强调色染色），**其他页**是米白纸面；顶部的 `Sulafat · 天琴` 系统标题栏又是纯白，与两者都不一致。
+2. **底部 Chrome**：迷你播放条与标签栏是两张各自带阴影、各自圆角的悬浮卡片，压在页面内容上；而页面内的列表、设置、歌单又是另一种圆角描边卡片。
+3. **选中态语义混用**：标签栏选中是强调色实心胶囊且横向撑开（切换时整排位移），分类胶囊选中又是深色实心（与强调色无关），正在播放是整屏染色 + 强调色按钮。
+4. **手机宽度下的网格退化**：专辑网格 `min_width: 190` 在约 350dp 内容宽度下只能是 1 列，搜索结果里的专辑封面被拉到整屏宽；艺术家网格 `min_width: 260` 同样退化。首页推荐卡仍是桌面四联拼图卡，手机端被挤压。
+5. **信息重复**：正在播放页先有大封面 + 标题/歌手/专辑，下面又重复一行封面 + 曲名 + 红心；搜索页章节标题右侧显示一次“第 1 / 1 页”，翻页行再显示一次；多处有“滚动歌词与翻译可在右上角切换”“点选一行即可从这首歌开始播放”这类说明句。
+6. **控件堆叠**：正在播放紧凑端把音量图标塞进传输控制行（Android 有系统音量键）；“音质 / 下载 / 专辑”与“喜欢 / 播放控制 / 队列”是两套并行的操作行，主播放键不够突出。
+
+### 10.2 统一系统（预览已按此绘制）
+
+保留 Sulafat 既有的识别：暖瓷/深墨画布 + 专辑封面取色强调 + 原生控件。不引入新字体、不更换主色板。
+
+| 令牌 | 浅色 | 深色 | 用途 |
+| --- | --- | --- | --- |
+| canvas | `#F5F1EC` | `#111116` | 每页唯一画布 |
+| surface | `#FFFCF8` | `#17171F` | 卡片、列表、输入框、播放台 |
+| ink / muted / line | `#251F1D` / `#6D605B` / `#E6DDD3` | `#F3EDE7` / `#A9A3B4` / `#272732` | 正文 / 次级 / 1px 描边 |
+| accent / on_accent | 封面取色（截图样例 `#C61527`，无封面回退 `#F0646C`） | 封面取色（样例 `#F0646C`） | 唯一选中/播放色 |
+| well | `#F3E5E1`（文字 `#B43745`） | `#23161C`（文字 `#FFB3AF`） | 无封面占位 |
+
+- **形状层级**：卡片/列表 `16`；输入框、按钮、迷你封面 `14`/`10`；专辑封面 `14`（正在播放 `22`）；分类/标签胶囊 `999`（标签选中胶囊高 `29`、宽 `50`）。底栏不再有圆角与阴影。
+- **唯一选中色**：标签栏选中 = 实心强调色胶囊 + 强调色标签文字；分类胶囊选中 = 强调色实心；正在播放行 = 强调色 8.5% 浅底 + 强调色标题；当前进度/主播放键/红心 = 强调色。其余一律次级文字色。
+- **页头**：手机端只保留“页面标题 + 一行摘要（可无） + 右侧最多一个图标动作”；移除 `SULAFAT · LYRA`、`LIBRARY` 这类眉标；空状态文案缩为一句说明 + 一个下一步动作（沿用既有空状态原则）。
+- **播放台**：贴底、全宽、`surface` 底、顶部 1px 描边；上排迷你条（42dp 封面 + 曲名/歌手 + 播放键 + 下一首 + 队列，高 60dp），下排五等分标签（图标 + 文字，选中为强调色胶囊，高约 62dp），最下留给系统手势安全区。页面滚动区在播放台上方截止，不再浮在卡片下面。
+- **缩略图与网格**：手机端专辑 `Grid(min_width: 140)`、艺术家 `min_width: 160`；桌面维持 `190`/`260` 不变。每日推荐卡改为“顶部 4 联封面条 + 名称/一行说明 + 播放键”的紧凑卡，手机端 2 列。
+- **正在播放**：沿用同一画布，仅顶部保留极淡的强调色径向晕染（实现可用模糊封面 + 更重的画布遮罩近似）；页头：返回 + 歌词切换 + 歌曲信息；封面 320dp / 圆角 22；信息区只出现一次（标题 26/32 bold、歌手 16 强调色、专辑 13 次级）；工具行：音质胶囊、下载（仅在线）——右侧喜欢、查看专辑；进度条 + 时间；控制行：播放模式、上一首、主播放/暂停（64dp 强调色圆）、下一首、队列。移除紧凑端音量按钮、移除“滚动歌词与翻译可在右上角切换”提示与重复的曲目行。
+
+### 10.3 落地清单（确认后实施）
+
+1. **样式令牌**（`lilt/lilt-ui/src/lib.rs` `style!`）：`Stack.mobdock`/`Stack.mobmini` 合并为贴底播放台样式（去掉 shadow 与圆角、统一 surface/border）；`Button.tab`/`tab_on` 改为固定等分槽位 + 选中强调色胶囊（不再靠文字撑开）；`Button.mobchip_on` 从深色实心改为强调色实心；新增紧凑页头/工具行/迷你条的命名样式避免散落硬编码。
+2. **`mobile_shell` / `tab_bar` / `mini_bar`**：`mobile_shell` 内边距从 `18` 改 `20` 左右、去掉播放台的 `padding_x/padding_y` 悬浮；`mini_bar` 高度 60、封面 42、去阴影；`tab_bar` 五等分、固定图标胶囊；保留全部既有控件 id（`tab_home`/`tab_search_on`/`mini_pause` 等）与命令绑定，CTA 与自动化不受影响。
+3. **页头统一**：`search_page`、`home_page`、`library_page`、`playlists_page` 的 compact 分支改为“标题 + 一行摘要”；首页 `发现音乐` 改为 `首页` 或与标签统一；`library_page` 去掉表头行与“点选一行…”说明；`playlists_page` compact 分支收敛新建歌单卡与分组标题。
+4. **搜索页**：compact 搜索框改为软填充（或保留原生输入但收敛描边/圆角，具体取决于 Bern `TextInput` 可覆盖令牌）、搜索键为强调色方按钮；分类胶囊一行可横向滚动；`app.page_label` 只在 `has_prev || has_next` 时渲染翻页行，并从章节标题移除重复页码。
+5. **网格与卡片**：`AlbumCard` 调用点按 `window.compact` 分支使用 `min_width: 140`；艺术家使用 `min_width: 160`；首页推荐数组改为紧凑变体；列表行保持固定 44dp 红心列与 40dp 更多列（不重复 `FIX-069` 的问题）。
+6. **`now_page` 紧凑分支**：`now_stage` 背景收敛（模糊封面保留但遮罩更重 / 染色更淡，或直接画布 + 顶部染色近似）；重排 `now_actions_compact` 与 `now_controls_compact`；删除紧凑分支里的迷你曲目行与说明句；保留 `now_collapse`、`now_show_lyrics`/`now_show_cover`、`now_info_toggle`、`now_open_artist`、`now_quality_picker`、`now_download`、`now_open_album`、`now_favorite`/`now_unfavorite`、`now_seek`、`now_play`/`now_pause`、`now_prev`/`now_next`、`now_mode*`、`now_queue` 等既有 id 与命令（如去掉紧凑端 `now_volume`，仅移除该 compact 入口并同步测试脚本）。
+7. **Android 去掉白色 `Sulafat · 天琴` 系统标题栏**：拟仅 Android 使用 `chrome: unified`（Bern Compose 后端在 unified 窗口下不自动画 TopAppBar），桌面 `Window` 维持原 chrome；需 `bern check --target android` 与 `bern eject --target android` 核对生成 Kotlin 传入 `unified = true`，并实机/原生预览确认状态栏区域配色。若该路在 Android 上不可行，退路是接受系统标题栏但把页面内容与状态栏颜色对齐，不修改桌面窗口外观。
+
+### 10.4 预览与验证边界
+
+- 预览文件：`vibe_images/sulafat-android-unified-mockup.html`（可重复渲染的源）、`vibe_images/_shared/shinedown-threat.jpg`（从用户截图裁出的封面，仅作示意）、`vibe_images/sulafat-android-unified-light-preview.png`（首页/搜索/音乐库/歌单/正在播放）、`vibe_images/sulafat-android-unified-dark-preview.png`（首页/搜索/正在播放）、`vibe_images/sulafat-android-unified-search-preview.png`、`vibe_images/sulafat-android-unified-now-playing-preview.png`、`vibe_images/sulafat-android-unified-now-playing-dark-preview.png`。
+- 预览为 390×844 dp 静态 HTML 示意（用无头 Chrome 渲染），**不是 Android 实机截图**；示例曲目/歌单名仅作占位，库统计与歌单数量仅示意排版。实际控件文案、空状态与数据以 `lilt-ui` 实现为准。
+- 本轮**未改 `lilt-ui`、未跑构建/测试、未在真机验证**；用户确认方向后才进入实现与原生验证（`bern check --target windows`/`android`、Android `cargo check`、必要的 Windows release 构建与截图/真机 APK）。
+
+### 10.5 实现结果（2026-12-31，用户已确认；10.2/10.3 的细节以本节为准）
+
+按用户连续确认与追加意见落地，最终版本与 10.2/10.3 的差异如下：
+
+1. **正在播放紧凑页结构**（`now_layout` 的 compact 分支，最终）：
+   ```text
+   返回          …（更多）
+
+   大封面（280 dp）居中
+
+   歌词预览（最多 4 行：当前行 + 后 3 行；当前行强调色，其余次级色；
+             每行按开关附翻译 / 罗马音）
+
+   [剩余空间]
+
+   曲名 / 歌手链接 / 专辑
+   音质 ▾   下载（仅在线）            ♥    ▦
+   ───── 进度条 ───── 时间
+   模式   上一首   播放/暂停（强调色圆）   下一首   队列
+   ```
+   - 封面视图不再整屏染色：紧凑端不再绘制模糊封面与画布遮罩，直接用 `now_stage` 的统一画布（桌面大/中/展开布局保持原模糊封面氛围）。
+   - 删除紧凑端底部重复的“小封面 + 曲名 + 红心”行与音量按钮；曲目信息与工具行从封面下方下移到进度条上方，进度条与播放控件（含进度条）固定在页面底部，上半区（封面 + 歌词预览）可滚动。
+   - 无歌词时不渲染任何空歌词提示（删除“这里会显示逐行同步歌词 / 本地文件中没有找到逐行歌词 / 本地歌曲先读取内嵌歌词或同名 .lrc…”三段），只保留大封面与底部曲目信息。
+   - 歌词视图（完整逐行歌词）仍由菜单切换；在该视图只显示歌词滚动区与底部进度/播放控件，曲目信息与工具行隐藏。
+2. **`…` 更多菜单**：`now_more` 从原生 `Menu` 改为 `PopoverButton` + 自绘选项（`now_more_open` session 状态；`Watch` 监听封面/歌词、翻译、罗马音、歌曲信息状态变化后自动收起）。选项顺序：封面 / 歌词（勾选当前视图）→ 分隔 → 翻译（仅当 `has_lyrics_translation`）→ 罗马音（仅当 `has_lyrics_romanization`）→ 分隔 → 歌曲信息。label 使用“翻译”“罗马音”，不再使用“翻译显示”；没有对应歌词轨道时该项不渲染，而不是禁用。`now_show_cover` / `now_show_lyrics` / `now_lyrics_translation` / `now_lyrics_romanization` / `now_info_toggle` 仍保留为控件 id。
+3. **歌词预览与罗马音数据**：
+   - `lilt-protocol`：`LyricLine` 新增 `romanization: String`；`Snapshot` 新增 `lyric_preview: Vec<LyricLine>`、`has_lyrics_translation`、`has_lyrics_romanization`。
+   - `lilt-backend`：`LyricEntry` 新增 `romanization: Option<String>`（serde default）；`parse_online_lyrics_value` 支持 `romanization` / `romanLyric` / `romaji` / `rlyric` 字符串轨道并按时间戳差 ≤1 秒与原文行对齐；`sync_lyrics_inner` 按当前行截取最多 4 行生成 `lyric_preview`（第一行 `active=true`，其余 `active=false`），并刷新两个轨道可用性标记；无当前歌词时清空预览与标记。
+   - 显示开关：`Persist.lyrics_hide_translation`（默认 false，保持翻译默认显示）与 `Persist.lyrics_show_romanization`（默认 false）；`Backend` 初始化时写回状态；新增命令 `set_lyrics_translation(visible)` / `set_lyrics_romanization(visible)`（`lilt-protocol` ↔ `lilt-core` delegate ↔ `lilt-backend`）。翻译/罗马音开关同时作用于桌面三档歌词行、紧凑完整歌词行与 4 行预览。
+4. **其他页面最终落点**：搜索分类用自绘 `mobchip`/`mobchip_on`（强调色实心选中）；专辑/艺术家网格在 compact 下分别 `min_width: 140/160`（桌面保持 `190/260`）；艺术家卡片 compact 为竖排头像 + 名字 + 曲目数（避免双列横排截断）；首页推荐 compact 为 4 列小拼图 + 名字 + 播放键，仍按 `has_rec_*` 隐藏空组；单页结果在 compact 隐藏翻页条；音乐库 compact 去掉列表表头；歌单/设置页头隐藏眉标。`Stack.panel` 圆角改为 16。
+5. **Android 顶栏与底色**：`cfg` 属性不能加在 Bern 组件上（collector 限制），且无法用 `chrome: unified` 做仅 Android 条件；改为在 `scripts/patch-android-runtime.py` 追加构建期补丁：把 `BernRuntime.kt` 中自动顶栏条件 `val bar = !unified || sheet || …` 改为 `val bar = sheet || …`，使主窗口（无显式 title/back/toolbar）不绘制系统顶栏，同时 sheet、自带标题/返回/工具栏的窗口不受影响；该补丁只由 `scripts/linux-cargo-wrapper.sh` 在 Android glue 构建时注入，桌面代码不变。`lilt-backend::make_palette` 在 `cfg!(target_os = "android")` 分支追加 `surface.canvas`、`surface.panel`、`surface.raised`、`text.primary`、`text.secondary`、`control.border`、`selection.background`、`selection.foreground` 角色，让 Compose 的 Scaffold/状态栏区域使用画布色而非动态壁纸色。
+6. **验证记录**：`cargo fmt --all --check` 通过；离线 `cargo test --locked --offline --workspace` **186 passed / 4 ignored**（backend 115、lua 57 等；新增 `lyric_preview_keeps_current_and_next_line_with_source_flags`，扩展罗马音解析断言）；`cargo clippy --locked --offline --workspace -- -D warnings` 通过；`cargo deny --offline check` 为 `advisories ok, bans ok, licenses ok, sources ok`；`bern check --target windows` / `--target android` 均 **52 components / 3 windows**；Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua` 通过。Windows release 以临时 412 dp 窗口 / 紧凑断点构建隔离实例（8 张真实专辑 + 1 首带封面与 LRC 的 Shinedown 测试曲；构建后恢复 `Bern.toml` 与窗口尺寸），原生截图核对：首页四组推荐、搜索（含竖排艺术家卡）、音乐库、歌单、设置、正在播放 4 行歌词预览、翻译关闭后即时隐藏、无歌词只显示大封面、深色外观；`ui inspect` 核对弹出层在存在翻译时列出「翻译」、当前歌词无罗马音时不出现「罗马音」，并在关闭翻译后确认弹出层自动收起。**未做**：Android 真机/模拟器实拍（含运行时顶栏补丁、Android palette 角色在真实 Compose 构建与设备上的显示）、用真实在线插件验证罗马音轨展示（只有单测与解析级验证）、Linux 实测、Android APK 打包。
+7. **预览文件**：设计示意源 `vibe_images/sulafat-android-unified-mockup.html`（浅色 6 屏：首页/搜索/音乐库/歌单/正在播放/更多菜单；深色 3 屏）与 `vibe_images/sulafat-android-unified-{light,dark,search,now-playing,now-playing-menu}-preview.png`；原生紧凑布局截图合成 `vibe_images/sulafat-android-native-light-preview.png`（首页/搜索/音乐库/正在播放/歌词视图/无歌词）与 `vibe_images/sulafat-android-native-dark-preview.png`（首页/搜索/正在播放）。示例曲目、歌单名与库统计仅作排版示意；原生截图为 Windows WinUI 3 以 412 dp 宽度渲染的 compact 分支，**不是 Android 真机截图**。10.2/10.3 中关于“正在播放工具行仍在封面下”“只有菜单禁用态”“拟用 chrome: unified”的描述已被本节取代。

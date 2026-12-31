@@ -16,8 +16,9 @@ use lilt_lua::{PluginError, PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
     self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, CacheLimit, ConsoleTab,
     DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page, PlaybackMode,
-    PlaylistRow, PluginRow, QueueRow, RecommendedAlbumRow, SearchTab, SettingsSection, Snapshot,
-    SortKey, SourceRow, StorePluginRow, TrackRow,
+    PlaylistRow, PluginRow, QueueRow, RecommendedAlbumRow, RemotePlaylistRow,
+    RemotePlaylistSourceRow, SearchTab, SettingsSection, Snapshot, SortKey, SourceRow,
+    StorePluginRow, TrackRow,
 };
 use recommendation::{
     AlbumCandidate, QueueSignals, RecommendationCategory, RecommendationStore, artist_key,
@@ -63,6 +64,18 @@ const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
 const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
 const ONLINE_FAVORITES_PAGE_DELAY_MS: u64 = 400;
+const REMOTE_PLAYLIST_PAGE_SIZE: usize = 100;
+const REMOTE_PLAYLIST_MAX_PAGES: usize = 20;
+const REMOTE_PLAYLIST_SONG_MAX_PAGES: usize = 50;
+#[cfg(not(test))]
+const REMOTE_PLAYLIST_PAGE_DELAY_MS: u64 = 300;
+#[cfg(test)]
+const REMOTE_PLAYLIST_PAGE_DELAY_MS: u64 = 0;
+const REMOTE_PLAYLIST_REFRESH_SECS: u64 = 300;
+/// Capability extension for gateways whose favorites are ordinary playlist
+/// folders. The host keeps those folders in the remote playlist list and does
+/// not merge them into the separate "My Likes" view.
+const FAVORITES_AS_PLAYLISTS_CAPABILITY: &str = "favorites-as-playlists";
 const ARTIST_ONLINE_PAGE_SIZE: usize = 100;
 const ARTIST_ONLINE_MAX_PAGES: usize = 10;
 #[cfg(not(test))]
@@ -101,6 +114,9 @@ struct LyricEntry {
     end_ms: u64,
     text: String,
     translation: Option<String>,
+    /// Per-line romanization from an online lyrics source, when supplied.
+    #[serde(default)]
+    romanization: Option<String>,
     words: Vec<LyricWord>,
 }
 
@@ -155,6 +171,115 @@ struct PlaylistRecord {
     tracks: Vec<String>,
     #[serde(default)]
     created_at: u64,
+}
+
+/// A playlist mirrored from one enabled Lua gateway. Tracks are fetched on
+/// demand and cached here; the provider, remote id and gateway name are kept
+/// so no platform-specific code has to recognise the source.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct RemotePlaylistRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    remote_id: String,
+    #[serde(default)]
+    plugin_id: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    source_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    owner_name: String,
+    #[serde(default)]
+    song_count: u64,
+    #[serde(default)]
+    tracks: Vec<RemotePlaylistTrack>,
+    /// Unix seconds of the last successful song-page sync (zero = not loaded).
+    #[serde(default)]
+    tracks_synced_at: u64,
+    /// Unix seconds when the remote playlist list was last fetched.
+    #[serde(default)]
+    synced_at: u64,
+    /// Last song-page refresh failure, kept so the detail page can explain
+    /// that cached tracks are being shown.
+    #[serde(default)]
+    load_error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct RemotePlaylistTrack {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    remote_id: String,
+    #[serde(default)]
+    plugin_id: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    source_name: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    cover_url: Option<String>,
+}
+
+impl RemotePlaylistTrack {
+    fn from_song(song: &OnlineSong) -> Self {
+        Self {
+            id: song.id.clone(),
+            remote_id: song.remote_id.clone(),
+            plugin_id: song.plugin_id.clone(),
+            provider: song.provider.clone(),
+            source_name: song.source_name.clone(),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            duration_ms: song.duration_ms,
+            cover_url: song.cover_url.clone(),
+        }
+    }
+
+    fn to_song(&self) -> OnlineSong {
+        OnlineSong {
+            id: self.id.clone(),
+            remote_id: self.remote_id.clone(),
+            plugin_id: self.plugin_id.clone(),
+            provider: self.provider.clone(),
+            source_name: self.source_name.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration_ms: self.duration_ms,
+            cover_url: self.cover_url.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct RemotePlaylistSourceRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    plugin_id: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    last_synced_at: u64,
+    #[serde(default)]
+    last_error: String,
 }
 
 /// Internal metadata for one online result. The transient stream URL and its
@@ -402,6 +527,15 @@ struct OnlineFavoriteOutcome {
     desired: bool,
 }
 
+struct RemotePlaylistSourceOutcome {
+    source_id: String,
+    plugin_id: String,
+    provider: String,
+    source_name: String,
+    synced_at: u64,
+    outcome: Result<Vec<RemotePlaylistRecord>, String>,
+}
+
 enum QrEvent {
     Ticket(Result<PathBuf, String>),
     Check(i64),
@@ -453,6 +587,14 @@ enum OnlineTaskResult {
     FavoritesSync {
         outcome: Result<Vec<OnlineFavoriteRecord>, String>,
     },
+    RemotePlaylistsSync {
+        outcome: Result<Vec<RemotePlaylistSourceOutcome>, String>,
+    },
+    RemotePlaylistSongs {
+        generation: u64,
+        playlist_id: String,
+        outcome: Result<Vec<RemotePlaylistTrack>, String>,
+    },
     Qr {
         generation: u64,
         event: QrEvent,
@@ -483,6 +625,12 @@ struct Persist {
     recent: Vec<String>,
     #[serde(default)]
     playlists: Vec<PlaylistRecord>,
+    /// Remote playlists cached from enabled Lua gateways.
+    #[serde(default)]
+    remote_playlists: Vec<RemotePlaylistRecord>,
+    /// Per-gateway remote playlist sync metadata.
+    #[serde(default)]
+    remote_playlist_sources: Vec<RemotePlaylistSourceRecord>,
     #[serde(default)]
     next_playlist_id: u64,
     #[serde(default)]
@@ -541,6 +689,12 @@ struct Persist {
     /// Explicit opt-in for proxy fake-IP DNS answers (198.18.0.0/15).
     #[serde(default)]
     allow_fake_ip: bool,
+    /// Hide per-line lyric translations (missing means show them, as before).
+    #[serde(default)]
+    lyrics_hide_translation: bool,
+    /// Show per-line romanization when the online source supplies it.
+    #[serde(default)]
+    lyrics_show_romanization: bool,
     /// Content hashes of duplicate groups the user chose to keep.
     #[serde(default)]
     kept_duplicate_hashes: Vec<String>,
@@ -794,6 +948,12 @@ pub struct Backend {
     favorite_items: Vec<FavoriteItem>,
     favorites_sync_pending: bool,
     favorites_sync_last: Option<Instant>,
+    remote_playlists_sync_pending: bool,
+    remote_playlists_sync_last: Option<Instant>,
+    remote_playlist_generation: u64,
+    remote_playlist_loading_id: Option<String>,
+    /// Songs of the currently selected remote playlist, in gateway order.
+    remote_playlist_songs: Vec<RemotePlaylistTrack>,
     qr_login_generation: u64,
     qr_live_generation: Arc<AtomicU64>,
     lyric_clock_ms: u64,
@@ -818,6 +978,22 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn relative_time_label(timestamp: u64) -> String {
+    if timestamp == 0 {
+        return "尚未同步".into();
+    }
+    let elapsed = now_secs().saturating_sub(timestamp);
+    if elapsed < 60 {
+        "刚刚".into()
+    } else if elapsed < 3600 {
+        format!("{} 分钟前", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{} 小时前", elapsed / 3600)
+    } else {
+        format!("{} 天前", elapsed / 86_400)
+    }
 }
 
 fn now_secs_f64() -> f64 {
@@ -2133,9 +2309,14 @@ impl Default for Backend {
                 recommend_favorite: Vec::new(),
                 recommend_explore: Vec::new(),
                 playlists: Vec::new(),
+                remote_playlist_sources: Vec::new(),
+                has_remote_playlist_sources: false,
+                remote_playlists_syncing: false,
+                remote_playlists_status: String::new(),
                 queue_rows: Vec::new(),
                 sources: Vec::new(),
                 lyrics: Vec::new(),
+                lyric_preview: Vec::new(),
                 plugins: Vec::new(),
                 plugin_store: Vec::new(),
                 status: "尚未扫描音乐文件夹".into(),
@@ -2167,6 +2348,8 @@ impl Default for Backend {
                 has_cover_full: false,
                 has_hero_cover: false,
                 has_lyrics: false,
+                has_lyrics_translation: false,
+                has_lyrics_romanization: false,
                 has_plugins: false,
                 has_plugin_store: false,
                 current_favorite: false,
@@ -2196,6 +2379,12 @@ impl Default for Backend {
                 playlist_name: String::new(),
                 playlist_description: String::new(),
                 playlist_count: String::new(),
+                playlist_remote: false,
+                playlist_source_name: String::new(),
+                playlist_online_status: String::new(),
+                playlist_online_loading: false,
+                has_remote_playlist_tracks: false,
+                remote_playlist_tracks: Vec::new(),
                 cover: MediaSource::new(""),
                 cover_full: MediaSource::new(""),
                 hero_cover: MediaSource::new(""),
@@ -2240,6 +2429,8 @@ impl Default for Backend {
                 lyric_note: "本地文件中没有找到逐行歌词。".into(),
                 current_lyric_id: String::new(),
                 lyric_scroll_tick: 0,
+                lyrics_show_translation: true,
+                lyrics_show_romanization: false,
                 playlist_add_tick: 0,
                 palette: make_palette(BRAND_ACCENT),
                 progress: 0,
@@ -2371,6 +2562,11 @@ impl Default for Backend {
             favorite_items: Vec::new(),
             favorites_sync_pending: false,
             favorites_sync_last: None,
+            remote_playlists_sync_pending: false,
+            remote_playlists_sync_last: None,
+            remote_playlist_generation: 0,
+            remote_playlist_loading_id: None,
+            remote_playlist_songs: Vec::new(),
             qr_login_generation: 0,
             qr_live_generation: Arc::new(AtomicU64::new(0)),
             lyric_clock_ms: 0,
@@ -2627,6 +2823,8 @@ impl Backend {
         }
         self.state.allow_fake_ip = self.persist.allow_fake_ip;
         lilt_lua::set_fake_ip_allow_198_18(self.persist.allow_fake_ip);
+        self.state.lyrics_show_translation = !self.persist.lyrics_hide_translation;
+        self.state.lyrics_show_romanization = self.persist.lyrics_show_romanization;
         self.refresh_cache_state();
         self.start_thumb_workers();
         let (audio_tx, audio_events) = mpsc::channel();
@@ -3505,6 +3703,9 @@ impl Backend {
             Page::Library if self.state.library_tab == LibraryTab::Favorites => {
                 self.favorite_items.len().div_ceil(PAGE_SIZE).max(1)
             }
+            Page::PlaylistDetail if self.state.playlist_remote => {
+                self.remote_playlist_songs.len().div_ceil(PAGE_SIZE).max(1)
+            }
             _ => self.filtered.len().div_ceil(PAGE_SIZE).max(1),
         }
     }
@@ -3515,6 +3716,7 @@ impl Backend {
                 self.state.library_tab,
                 LibraryTab::Albums | LibraryTab::Artists | LibraryTab::Favorites
             )
+            || (self.state.page == Page::PlaylistDetail && self.state.playlist_remote)
         {
             self.rebuild_view();
         } else {
@@ -3565,6 +3767,8 @@ impl Backend {
 
     fn clear_list_state(&mut self) {
         self.state.tracks.clear();
+        self.state.remote_playlist_tracks.clear();
+        self.state.has_remote_playlist_tracks = false;
         self.favorite_items.clear();
         self.state.has_tracks = false;
         self.state.has_prev = false;
@@ -3578,6 +3782,7 @@ impl Backend {
     fn rebuild_view(&mut self) {
         self.thumb_scheduled = false;
         self.update_library_summary();
+        self.refresh_remote_playlist_rows();
         match self.state.page {
             Page::Home => self.build_home(),
             Page::Search => self.build_search(),
@@ -4242,15 +4447,51 @@ impl Backend {
         self.clear_list_state();
         self.filtered.clear();
         self.refresh_playlist_rows();
-        self.state.status = format!("歌单 · {} 个", self.persist.playlists.len());
+        let remote_count: usize = self
+            .state
+            .remote_playlist_sources
+            .iter()
+            .map(|source| source.playlists.len())
+            .sum();
+        self.state.status = format!(
+            "歌单 · 本地 {} 个 · 远程 {} 个",
+            self.persist.playlists.len(),
+            remote_count
+        );
     }
 
     fn build_playlist_detail(&mut self) {
         self.clear_list_state();
         self.filtered.clear();
-        let Some(record) = self
+        self.state.playlist_remote = false;
+        self.state.playlist_source_name.clear();
+        self.state.playlist_online_loading = false;
+        self.state.playlist_online_status.clear();
+        self.remote_playlist_songs.clear();
+        if let Some(record) = self
             .persist
             .playlists
+            .iter()
+            .find(|record| record.id == self.selected_playlist)
+            .cloned()
+        {
+            self.state.playlist_id = record.id.clone();
+            self.state.playlist_name = record.name.clone();
+            self.state.playlist_description = record.description.clone();
+            self.state.playlist_count = format!("{} 首", record.tracks.len());
+            let indices: Vec<usize> = record
+                .tracks
+                .iter()
+                .filter_map(|id| self.by_id.get(id).copied())
+                .collect();
+            self.filtered = indices;
+            self.refresh_rows_from_filtered();
+            self.state.status = format!("歌单 · {}", self.state.playlist_name);
+            return;
+        }
+        let Some(record) = self
+            .persist
+            .remote_playlists
             .iter()
             .find(|record| record.id == self.selected_playlist)
             .cloned()
@@ -4261,18 +4502,73 @@ impl Backend {
             self.state.playlist_count.clear();
             return;
         };
+        let source_name = self.provider_display_name(&record.plugin_id);
+        let mut detail_parts = Vec::new();
+        if !record.owner_name.is_empty() {
+            detail_parts.push(record.owner_name.clone());
+        }
+        if !record.description.is_empty() {
+            detail_parts.push(record.description.clone());
+        }
         self.state.playlist_id = record.id.clone();
         self.state.playlist_name = record.name.clone();
-        self.state.playlist_description = record.description.clone();
-        self.state.playlist_count = format!("{} 首", record.tracks.len());
-        let indices: Vec<usize> = record
-            .tracks
-            .iter()
-            .filter_map(|id| self.by_id.get(id).copied())
-            .collect();
-        self.filtered = indices;
-        self.refresh_rows_from_filtered();
+        self.state.playlist_description = detail_parts.join(" · ");
+        self.state.playlist_count = if record.tracks_synced_at > 0 {
+            format!("{} 首", record.tracks.len())
+        } else if record.song_count > 0 {
+            format!("{} 首", record.song_count)
+        } else {
+            "曲目待加载".into()
+        };
+        self.state.playlist_remote = true;
+        self.state.playlist_source_name = source_name;
+        self.state.playlist_online_loading =
+            self.remote_playlist_loading_id.as_deref() == Some(record.id.as_str());
+        self.state.playlist_online_status = if self.state.playlist_online_loading {
+            "正在刷新曲目…".into()
+        } else if !record.load_error.is_empty() {
+            format!("曲目刷新失败：{}（显示上次缓存）", record.load_error)
+        } else if record.tracks_synced_at > 0 {
+            format!(
+                "显示缓存曲目 · 上次同步 {}",
+                relative_time_label(record.tracks_synced_at)
+            )
+        } else {
+            "尚未加载曲目".into()
+        };
+        self.remote_playlist_songs = record.tracks;
+        self.refresh_remote_playlist_detail_rows();
         self.state.status = format!("歌单 · {}", self.state.playlist_name);
+    }
+
+    fn refresh_remote_playlist_detail_rows(&mut self) {
+        let total = self.remote_playlist_songs.len();
+        let pages = total.div_ceil(PAGE_SIZE).max(1);
+        self.page = self.page.min(pages - 1);
+        let start = self.page * PAGE_SIZE;
+        let end = (start + PAGE_SIZE).min(total);
+        let source_name = self.state.playlist_source_name.clone();
+        let rows: Vec<OnlineTrackRow> = self
+            .remote_playlist_songs
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|(index, track)| OnlineTrackRow {
+                id: track.id.clone(),
+                index: format!("{:02}", index + 1),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                duration: format_duration(track.duration_ms),
+                source: source_name.clone(),
+            })
+            .collect();
+        self.state.has_remote_playlist_tracks = !rows.is_empty();
+        self.state.remote_playlist_tracks = rows;
+        self.state.has_prev = self.page > 0;
+        self.state.has_next = self.page + 1 < pages;
+        self.state.page_label = format!("第 {} / {} 页", self.page + 1, pages);
     }
 
     fn refresh_queue_rows(&mut self) {
@@ -4505,6 +4801,9 @@ impl Backend {
         self.state.lyric_note.clear();
         self.state.has_lyrics = false;
         self.state.lyrics.clear();
+        self.state.lyric_preview.clear();
+        self.state.has_lyrics_translation = false;
+        self.state.has_lyrics_romanization = false;
         self.state.current_lyric_id.clear();
         self.state.current_favorite = self.is_favorite_for_track(&track.id);
         let online_info = self.online_track_cache.get(&track.id).cloned();
@@ -4582,6 +4881,7 @@ impl Backend {
             self.state.current_quality = "本地文件".into();
         }
         self.state.has_lyrics = !self.current_lyrics.is_empty();
+        self.refresh_lyric_flags();
         let is_online_track =
             online_info.is_some() || self.online_songs.iter().any(|song| song.id == track.id);
         if !is_online_track && self.lua_enabled {
@@ -4621,6 +4921,7 @@ impl Backend {
             }
         }
         self.state.has_lyrics = !self.current_lyrics.is_empty();
+        self.refresh_lyric_flags();
         let need_cover = !is_online_track
             && self.lua_enabled
             && !self.state.has_cover
@@ -4653,6 +4954,7 @@ impl Backend {
         self.current_lyrics = lyric.lines;
         self.lyric_cursor = -2;
         self.state.has_lyrics = true;
+        self.refresh_lyric_flags();
         self.state.lyric_source = lyric.source;
         self.state.lyric_note = lyric.note;
     }
@@ -4813,9 +5115,17 @@ impl Backend {
 
     fn sync_lyrics_inner(&mut self, position_ms: u64, force: bool) {
         if self.current_lyrics.is_empty() {
-            if !self.state.current_lyric_id.is_empty() || !self.state.lyrics.is_empty() {
+            if !self.state.current_lyric_id.is_empty()
+                || !self.state.lyrics.is_empty()
+                || !self.state.lyric_preview.is_empty()
+                || self.state.has_lyrics_translation
+                || self.state.has_lyrics_romanization
+            {
                 self.state.current_lyric_id.clear();
                 self.state.lyrics.clear();
+                self.state.lyric_preview.clear();
+                self.state.has_lyrics_translation = false;
+                self.state.has_lyrics_romanization = false;
                 self.lyric_cursor = -1;
             }
             return;
@@ -4871,6 +5181,7 @@ impl Backend {
                 id: format!("line-{i}"),
                 text: line.text.clone(),
                 translation: line.translation.clone().unwrap_or_default(),
+                romanization: line.romanization.clone().unwrap_or_default(),
                 active: is_active,
                 distance,
                 progress: lyric_permille(line.time_ms, duration),
@@ -4880,7 +5191,34 @@ impl Backend {
                 lit_since: if is_active { lit_since } else { 0.0 },
             });
         }
+        let preview_start = active.unwrap_or(0);
+        let preview = rows
+            .iter()
+            .skip(preview_start)
+            .take(4)
+            .enumerate()
+            .map(|(offset, row)| {
+                let mut row = row.clone();
+                row.id = format!("preview-{offset}");
+                row.active = offset == 0;
+                row.distance = offset as i64;
+                row
+            })
+            .collect();
         self.state.lyrics = rows;
+        self.state.lyric_preview = preview;
+        self.refresh_lyric_flags();
+    }
+
+    fn refresh_lyric_flags(&mut self) {
+        self.state.has_lyrics_translation = self
+            .current_lyrics
+            .iter()
+            .any(|line| !line.translation.as_deref().unwrap_or("").trim().is_empty());
+        self.state.has_lyrics_romanization = self
+            .current_lyrics
+            .iter()
+            .any(|line| !line.romanization.as_deref().unwrap_or("").trim().is_empty());
     }
 
     fn lyric_lit_path(&self, index: usize) -> String {
@@ -5163,7 +5501,10 @@ impl Backend {
             self.current_lyrics.clear();
             self.lyric_cursor = -2;
             self.state.lyrics.clear();
+            self.state.lyric_preview.clear();
             self.state.has_lyrics = false;
+            self.state.has_lyrics_translation = false;
+            self.state.has_lyrics_romanization = false;
             self.state.lyric_source.clear();
             self.state.current_lyric_id.clear();
             self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
@@ -5847,6 +6188,69 @@ impl Backend {
                     }
                 }
             }
+            OnlineTaskResult::RemotePlaylistsSync { outcome } => match outcome {
+                Ok(outcomes) => self.apply_remote_playlist_sync(outcomes),
+                Err(message) => {
+                    self.remote_playlists_sync_pending = false;
+                    self.state.remote_playlists_syncing = false;
+                    self.state.remote_playlists_status = format!("远程歌单同步失败：{message}");
+                    self.refresh_remote_playlist_rows();
+                    self.rebuild_view();
+                }
+            },
+            OnlineTaskResult::RemotePlaylistSongs {
+                generation,
+                playlist_id,
+                outcome,
+            } => {
+                if generation != self.remote_playlist_generation {
+                    return;
+                }
+                self.remote_playlist_loading_id = None;
+                if self.selected_playlist == playlist_id {
+                    self.state.playlist_online_loading = false;
+                }
+                match outcome {
+                    Ok(tracks) => {
+                        let now = now_secs();
+                        if let Some(record) = self
+                            .persist
+                            .remote_playlists
+                            .iter_mut()
+                            .find(|playlist| playlist.id == playlist_id)
+                        {
+                            record.tracks = tracks;
+                            record.tracks_synced_at = now;
+                            record.load_error.clear();
+                        }
+                        self.save_persist();
+                        if self.selected_playlist == playlist_id
+                            && self.state.page == Page::PlaylistDetail
+                        {
+                            self.state.feedback = "远程歌单曲目已刷新".into();
+                            self.rebuild_view();
+                        }
+                    }
+                    Err(message) => {
+                        let short: String = message.chars().take(160).collect();
+                        if let Some(record) = self
+                            .persist
+                            .remote_playlists
+                            .iter_mut()
+                            .find(|playlist| playlist.id == playlist_id)
+                        {
+                            record.load_error = short.clone();
+                        }
+                        self.save_persist();
+                        if self.selected_playlist == playlist_id
+                            && self.state.page == Page::PlaylistDetail
+                        {
+                            self.state.playlist_online_status = format!("曲目刷新失败：{short}");
+                        }
+                        self.state.feedback = format!("远程歌单曲目刷新失败：{short}");
+                    }
+                }
+            }
             OnlineTaskResult::Qr { generation, event } => {
                 if generation != self.qr_login_generation || !self.lua_enabled {
                     return;
@@ -6257,6 +6661,11 @@ impl Backend {
         // Online rows can come from search results, an artist page or an
         // online album detail; each keeps its own list so a search does not
         // invalidate what the artist page is showing.
+        let remote_song = self
+            .remote_playlist_songs
+            .iter()
+            .find(|track| track.id == id)
+            .map(RemotePlaylistTrack::to_song);
         let Some(song) = self
             .online_songs
             .iter()
@@ -6264,6 +6673,7 @@ impl Backend {
             .chain(self.online_album_songs.iter())
             .find(|song| song.id == id)
             .cloned()
+            .or(remote_song)
         else {
             return Err(CommandError::new(
                 "no_online_track",
@@ -6379,14 +6789,442 @@ impl Backend {
         if !capabilities.iter().any(|item| item == "favorites") {
             return Vec::new();
         }
+        if manifest.has_capability(FAVORITES_AS_PLAYLISTS_CAPABILITY) {
+            // This gateway's favorites are ordinary playlist folders (for
+            // example a default favorites folder). They belong to the remote
+            // playlist group, not the separate "My Likes" view.
+            return Vec::new();
+        }
         if need_search && !capabilities.iter().any(|item| item == "search") {
             return Vec::new();
         }
         self.gateway_at(index).into_iter().collect()
     }
 
+    fn remote_playlist_gateways(&self) -> Vec<OnlineGateway> {
+        if !self.lua_enabled {
+            return Vec::new();
+        }
+        self.plugin_runtimes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, runtime)| {
+                let manifest = runtime.manifest();
+                let has_provider = manifest
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| !provider.is_empty());
+                let can_read_playlists = manifest
+                    .normalized_capabilities()
+                    .iter()
+                    .any(|capability| capability == "playlists");
+                (has_provider && can_read_playlists)
+                    .then(|| self.gateway_at(index))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn remote_playlist_gateway(&self, plugin_id: &str, provider: &str) -> Option<OnlineGateway> {
+        if !self.lua_enabled {
+            return None;
+        }
+        let index = self.plugin_runtimes.iter().position(|runtime| {
+            let manifest = runtime.manifest();
+            manifest.id == plugin_id && manifest.provider.as_deref() == Some(provider)
+        })?;
+        let manifest = self.plugin_runtimes[index].manifest();
+        manifest
+            .normalized_capabilities()
+            .iter()
+            .any(|capability| capability == "playlists")
+            .then(|| self.gateway_at(index))
+            .flatten()
+    }
+
+    /// Refresh the remote playlist groups shown on the Playlists page. The
+    /// gateway list, names and capabilities all come from the loaded Lua
+    /// plugins; cached rows are hidden while their plugin is disabled.
+    fn refresh_remote_playlist_rows(&mut self) {
+        let mut groups = Vec::new();
+        if self.lua_enabled {
+            for index in 0..self.plugin_runtimes.len() {
+                let manifest = self.plugin_runtimes[index].manifest();
+                let Some(provider) = manifest
+                    .provider
+                    .clone()
+                    .filter(|provider| !provider.is_empty())
+                else {
+                    continue;
+                };
+                if !manifest
+                    .normalized_capabilities()
+                    .iter()
+                    .any(|capability| capability == "playlists")
+                {
+                    continue;
+                }
+                let plugin_id = manifest.id.clone();
+                let source_id = remote_playlist_source_id(&plugin_id, &provider);
+                let name = self.gateway_display_name(index);
+                let source_state = self
+                    .persist
+                    .remote_playlist_sources
+                    .iter()
+                    .find(|source| source.id == source_id);
+                let last_synced_at = source_state
+                    .map(|source| source.last_synced_at)
+                    .unwrap_or(0);
+                let last_error = source_state
+                    .map(|source| source.last_error.clone())
+                    .unwrap_or_default();
+                let playlists: Vec<RemotePlaylistRow> = self
+                    .persist
+                    .remote_playlists
+                    .iter()
+                    .filter(|playlist| {
+                        playlist.plugin_id == plugin_id && playlist.provider == provider
+                    })
+                    .map(|playlist| {
+                        let count = if playlist.tracks_synced_at > 0 {
+                            format!("{} 首", playlist.tracks.len())
+                        } else if playlist.song_count > 0 {
+                            format!("{} 首", playlist.song_count)
+                        } else {
+                            "曲目待加载".into()
+                        };
+                        let mut details = Vec::new();
+                        if !playlist.owner_name.is_empty() {
+                            details.push(playlist.owner_name.clone());
+                        }
+                        if !playlist.description.is_empty() {
+                            details.push(playlist.description.clone());
+                        }
+                        let description = if details.is_empty() {
+                            format!("来自 {name}")
+                        } else {
+                            details.join(" · ")
+                        };
+                        RemotePlaylistRow {
+                            id: playlist.id.clone(),
+                            name: playlist.name.clone(),
+                            description,
+                            count,
+                            source: name.clone(),
+                        }
+                    })
+                    .collect();
+                let status = if self.remote_playlists_sync_pending {
+                    "正在同步…".into()
+                } else if !last_error.is_empty() {
+                    format!("同步失败：{last_error}")
+                } else if last_synced_at == 0 {
+                    "尚未同步".into()
+                } else {
+                    format!("已同步 · {}", relative_time_label(last_synced_at))
+                };
+                let empty_note = if !last_error.is_empty() {
+                    "暂时无法读取这个来源的歌单，已保留上次结果。".into()
+                } else if last_synced_at == 0 {
+                    "尚未同步这个来源的歌单。".into()
+                } else {
+                    "这个来源还没有返回歌单。".into()
+                };
+                let detail = if last_synced_at == 0 {
+                    format!("{} 个歌单", playlists.len())
+                } else {
+                    format!(
+                        "{} 个歌单 · 上次同步 {}",
+                        playlists.len(),
+                        relative_time_label(last_synced_at)
+                    )
+                };
+                groups.push(RemotePlaylistSourceRow {
+                    id: source_id,
+                    name,
+                    detail,
+                    status,
+                    empty_note,
+                    has_playlists: !playlists.is_empty(),
+                    playlists,
+                });
+            }
+        }
+        self.state.remote_playlist_sources = groups;
+        self.state.has_remote_playlist_sources = !self.state.remote_playlist_sources.is_empty();
+        self.state.remote_playlists_syncing = self.remote_playlists_sync_pending;
+    }
+
+    fn start_remote_playlists_sync(&mut self) {
+        if !self.lua_enabled || self.remote_playlists_sync_pending {
+            return;
+        }
+        let gateways = self.remote_playlist_gateways();
+        if gateways.is_empty() {
+            self.state.remote_playlists_syncing = false;
+            self.state.remote_playlists_status = "没有支持远程歌单的 Lua 插件".into();
+            self.refresh_remote_playlist_rows();
+            return;
+        }
+        self.remote_playlists_sync_pending = true;
+        self.remote_playlists_sync_last = Some(Instant::now());
+        self.state.remote_playlists_syncing = true;
+        self.state.remote_playlists_status =
+            format!("正在同步 {} 个 Lua 源的歌单…", gateways.len());
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-remote-playlists".into())
+            .spawn(move || {
+                let outcome = Ok(run_remote_playlists_sync_worker(gateways));
+                let _ = tx.send(OnlineTaskResult::RemotePlaylistsSync { outcome });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if spawned.is_err() {
+            self.remote_playlists_sync_pending = false;
+            self.state.remote_playlists_syncing = false;
+            self.state.remote_playlists_status = "无法启动远程歌单同步".into();
+        }
+    }
+
+    fn maybe_start_remote_playlists_sync(&mut self) {
+        if !self.lua_enabled || self.remote_playlists_sync_pending {
+            return;
+        }
+        if self
+            .remote_playlists_sync_last
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        self.start_remote_playlists_sync();
+    }
+
+    fn apply_remote_playlist_sync(&mut self, outcomes: Vec<RemotePlaylistSourceOutcome>) {
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut total = 0usize;
+        for source in outcomes {
+            let short_error = source
+                .outcome
+                .as_ref()
+                .err()
+                .map(|error| error.chars().take(160).collect::<String>());
+            match source.outcome {
+                Ok(mut records) => {
+                    for record in &mut records {
+                        if let Some(old) = self
+                            .persist
+                            .remote_playlists
+                            .iter()
+                            .find(|old| old.id == record.id)
+                        {
+                            record.tracks = old.tracks.clone();
+                            record.tracks_synced_at = old.tracks_synced_at;
+                            record.load_error = old.load_error.clone();
+                        }
+                    }
+                    self.persist.remote_playlists.retain(|playlist| {
+                        playlist.plugin_id != source.plugin_id
+                            || playlist.provider != source.provider
+                    });
+                    total += records.len();
+                    self.persist.remote_playlists.extend(records);
+                    succeeded += 1;
+                    if let Some(state) = self
+                        .persist
+                        .remote_playlist_sources
+                        .iter_mut()
+                        .find(|state| state.id == source.source_id)
+                    {
+                        state.last_synced_at = source.synced_at;
+                        state.last_error.clear();
+                        state.name = source.source_name;
+                    } else {
+                        self.persist
+                            .remote_playlist_sources
+                            .push(RemotePlaylistSourceRecord {
+                                id: source.source_id,
+                                plugin_id: source.plugin_id,
+                                provider: source.provider,
+                                name: source.source_name,
+                                last_synced_at: source.synced_at,
+                                last_error: String::new(),
+                            });
+                    }
+                }
+                Err(_) => {
+                    failed += 1;
+                    let message = short_error.unwrap_or_default();
+                    if let Some(state) = self
+                        .persist
+                        .remote_playlist_sources
+                        .iter_mut()
+                        .find(|state| state.id == source.source_id)
+                    {
+                        state.last_error = message;
+                        state.name = source.source_name;
+                    } else {
+                        self.persist
+                            .remote_playlist_sources
+                            .push(RemotePlaylistSourceRecord {
+                                id: source.source_id,
+                                plugin_id: source.plugin_id,
+                                provider: source.provider,
+                                name: source.source_name,
+                                last_synced_at: 0,
+                                last_error: message,
+                            });
+                    }
+                }
+            }
+        }
+        self.save_persist();
+        self.remote_playlists_sync_pending = false;
+        self.state.remote_playlists_syncing = false;
+        self.state.remote_playlists_status = if failed > 0 {
+            format!("远程歌单已同步 {succeeded} 个来源，{failed} 个失败（保留上次缓存）")
+        } else {
+            format!("远程歌单已同步 · {succeeded} 个来源 · {total} 个歌单")
+        };
+        if self.state.page == Page::PlaylistDetail
+            && self.state.playlist_remote
+            && !self
+                .persist
+                .remote_playlists
+                .iter()
+                .any(|playlist| playlist.id == self.selected_playlist)
+        {
+            self.navigate_back(Page::Playlists);
+        }
+        self.refresh_remote_playlist_rows();
+        self.rebuild_view();
+    }
+
+    fn start_remote_playlist_refresh(&mut self, id: &str) {
+        let Some(record) = self
+            .persist
+            .remote_playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.lua_enabled {
+            self.set_remote_playlist_status(id, "启用 Lua 插件后才能刷新远程歌单曲目");
+            return;
+        }
+        let Some(gateway) = self.remote_playlist_gateway(&record.plugin_id, &record.provider)
+        else {
+            self.set_remote_playlist_status(id, "这个远程歌单对应的 Lua 插件当前不可用");
+            return;
+        };
+        if self.remote_playlist_loading_id.as_deref() == Some(id) {
+            return;
+        }
+        self.remote_playlist_generation = self.remote_playlist_generation.wrapping_add(1);
+        let generation = self.remote_playlist_generation;
+        self.remote_playlist_loading_id = Some(id.to_string());
+        if self.selected_playlist == id {
+            self.state.playlist_online_loading = true;
+            self.state.playlist_online_status = "正在刷新曲目…".into();
+        }
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let playlist_id = id.to_string();
+        let remote_id = record.remote_id.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-remote-playlist".into())
+            .spawn(move || {
+                let outcome = run_remote_playlist_songs_worker(&gateway, &remote_id);
+                let _ = tx.send(OnlineTaskResult::RemotePlaylistSongs {
+                    generation,
+                    playlist_id,
+                    outcome,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if spawned.is_err() {
+            self.remote_playlist_loading_id = None;
+            self.state.playlist_online_loading = false;
+            self.set_remote_playlist_status(id, "无法启动远程歌单曲目刷新");
+        }
+    }
+
+    fn set_remote_playlist_status(&mut self, id: &str, message: &str) {
+        if let Some(record) = self
+            .persist
+            .remote_playlists
+            .iter_mut()
+            .find(|playlist| playlist.id == id)
+        {
+            record.load_error = message.chars().take(160).collect();
+            self.save_persist();
+        }
+        if self.selected_playlist == id && self.state.page == Page::PlaylistDetail {
+            self.state.playlist_online_loading = false;
+            self.state.playlist_online_status = message.to_string();
+        }
+    }
+
+    fn maybe_start_remote_playlist_refresh(&mut self, id: &str) {
+        let Some(record) = self
+            .persist
+            .remote_playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+        else {
+            return;
+        };
+        if record.tracks_synced_at > 0
+            && now_secs().saturating_sub(record.tracks_synced_at) < REMOTE_PLAYLIST_REFRESH_SECS
+        {
+            return;
+        }
+        self.start_remote_playlist_refresh(id);
+    }
+
+    /// Drop cached online likes from gateways that no longer provide the
+    /// ordinary favorites view (disabled, capability removed, or favorites
+    /// represented as playlist folders). Local likes are untouched.
+    fn prune_online_favorites_sources(&mut self) -> bool {
+        let valid: HashSet<String> = self
+            .plugin_runtimes
+            .iter()
+            .filter_map(|runtime| {
+                let manifest = runtime.manifest();
+                let has_provider = manifest
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| !provider.is_empty());
+                let ordinary_favorites = manifest.has_capability("favorites")
+                    && !manifest.has_capability(FAVORITES_AS_PLAYLISTS_CAPABILITY);
+                (has_provider && ordinary_favorites).then(|| manifest.id.clone())
+            })
+            .collect();
+        let before = self.persist.online_favorites.len();
+        self.persist
+            .online_favorites
+            .retain(|record| valid.contains(&record.plugin_id));
+        let changed = self.persist.online_favorites.len() != before;
+        if changed {
+            self.save_persist();
+            self.state.current_favorite = self.is_favorite_for_track(&self.state.current_id);
+        }
+        changed
+    }
+
     fn start_online_favorites_sync(&mut self) {
-        if !self.lua_enabled || self.favorites_sync_pending {
+        if !self.lua_enabled {
+            return;
+        }
+        self.prune_online_favorites_sources();
+        if self.favorites_sync_pending {
             return;
         }
         let gateways = self.favorite_gateways(false);
@@ -9521,6 +10359,217 @@ fn run_online_download_worker(
     }
 }
 
+fn remote_playlist_source_id(plugin_id: &str, provider: &str) -> String {
+    format!("{plugin_id}:{provider}")
+}
+
+fn remote_playlist_id(plugin_id: &str, provider: &str, remote_id: &str) -> String {
+    format!("remote:{plugin_id}:{provider}:{remote_id}")
+}
+
+fn json_scalar_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn json_text_field(value: &serde_json::Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(json_scalar_text))
+        .unwrap_or_default()
+}
+
+fn json_u64_field(value: &serde_json::Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| {
+            let field = value.get(*key)?;
+            field
+                .as_u64()
+                .or_else(|| field.as_i64().and_then(|number| u64::try_from(number).ok()))
+                .or_else(|| field.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+fn json_owner_name(value: &serde_json::Value) -> String {
+    if let Some(owner) = value.get("owner") {
+        if let Some(text) = json_scalar_text(owner) {
+            // Some gateways put the raw account id in `owner` instead of a
+            // human name; never surface that id in the playlist subtitle.
+            return if text.chars().all(|ch| ch.is_ascii_digit()) {
+                String::new()
+            } else {
+                text
+            };
+        }
+        let name = json_text_field(owner, &["name", "nickname"]);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    json_text_field(value, &["ownerName", "nickname"])
+}
+
+fn remote_playlist_from_item(
+    item: &serde_json::Value,
+    gateway: &OnlineGateway,
+    synced_at: u64,
+) -> Option<RemotePlaylistRecord> {
+    let remote_id = json_text_field(item, &["id", "playlistId"]);
+    if remote_id.is_empty() {
+        return None;
+    }
+    let mut name = json_text_field(item, &["name", "title"]);
+    if name.is_empty() {
+        name = "未命名歌单".into();
+    }
+    let description = json_text_field(item, &["description", "copywriter", "updateFrequency"]);
+    Some(RemotePlaylistRecord {
+        id: remote_playlist_id(&gateway.plugin_id, &gateway.provider, &remote_id),
+        remote_id,
+        plugin_id: gateway.plugin_id.clone(),
+        provider: gateway.provider.clone(),
+        source_name: gateway.plugin_name.clone(),
+        name,
+        description,
+        owner_name: json_owner_name(item),
+        song_count: json_u64_field(item, &["songCount", "trackCount"]),
+        synced_at,
+        ..RemotePlaylistRecord::default()
+    })
+}
+
+fn remote_playlist_page_items(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    value
+        .as_array()
+        .or_else(|| value.get("playlists").and_then(serde_json::Value::as_array))
+}
+
+fn remote_playlist_song_items(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    value
+        .as_array()
+        .or_else(|| value.get("songs").and_then(serde_json::Value::as_array))
+}
+
+fn run_remote_playlists_worker(
+    gateway: &OnlineGateway,
+) -> Result<Vec<RemotePlaylistRecord>, String> {
+    let mut runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    let synced_at = now_secs();
+    let mut records = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0usize;
+    for page in 0..REMOTE_PLAYLIST_MAX_PAGES {
+        if page > 0 {
+            thread::sleep(Duration::from_millis(REMOTE_PLAYLIST_PAGE_DELAY_MS));
+        }
+        let value = retry_gateway_call(
+            || runtime.playlists(&gateway.provider, REMOTE_PLAYLIST_PAGE_SIZE, offset),
+            thread::sleep,
+        )
+        .map_err(|failure| match failure {
+            GatewayCallFailure::Plugin(error) => error.to_string(),
+            GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+        })?;
+        let items =
+            remote_playlist_page_items(&value).ok_or_else(|| "远程歌单列表格式无效".to_string())?;
+        if items.is_empty() {
+            break;
+        }
+        let page_len = items.len();
+        for item in items {
+            if let Some(record) = remote_playlist_from_item(item, gateway, synced_at)
+                && seen.insert(record.id.clone())
+            {
+                records.push(record);
+            }
+        }
+        offset = offset.saturating_add(page_len);
+        if page_len < REMOTE_PLAYLIST_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+fn run_remote_playlist_songs_worker(
+    gateway: &OnlineGateway,
+    remote_playlist_id: &str,
+) -> Result<Vec<RemotePlaylistTrack>, String> {
+    let mut runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    let mut records = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0usize;
+    for page in 0..REMOTE_PLAYLIST_SONG_MAX_PAGES {
+        if page > 0 {
+            thread::sleep(Duration::from_millis(REMOTE_PLAYLIST_PAGE_DELAY_MS));
+        }
+        let value = retry_gateway_call(
+            || {
+                runtime.playlist_songs(
+                    &gateway.provider,
+                    remote_playlist_id,
+                    REMOTE_PLAYLIST_PAGE_SIZE,
+                    offset,
+                )
+            },
+            thread::sleep,
+        )
+        .map_err(|failure| match failure {
+            GatewayCallFailure::Plugin(error) => error.to_string(),
+            GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+        })?;
+        let items =
+            remote_playlist_song_items(&value).ok_or_else(|| "远程歌单曲目格式无效".to_string())?;
+        if items.is_empty() {
+            break;
+        }
+        let page_len = items.len();
+        for item in items {
+            if let Some(song) = online_song_from_item(
+                item,
+                &gateway.plugin_id,
+                &gateway.provider,
+                &gateway.plugin_name,
+            ) && seen.insert(song.id.clone())
+            {
+                records.push(RemotePlaylistTrack::from_song(&song));
+            }
+        }
+        offset = offset.saturating_add(page_len);
+        if page_len < REMOTE_PLAYLIST_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+fn run_remote_playlists_sync_worker(
+    gateways: Vec<OnlineGateway>,
+) -> Vec<RemotePlaylistSourceOutcome> {
+    let mut outcomes = Vec::new();
+    for gateway in gateways {
+        let source_id = remote_playlist_source_id(&gateway.plugin_id, &gateway.provider);
+        let outcome = run_remote_playlists_worker(&gateway);
+        outcomes.push(RemotePlaylistSourceOutcome {
+            source_id,
+            plugin_id: gateway.plugin_id,
+            provider: gateway.provider,
+            source_name: gateway.plugin_name,
+            synced_at: now_secs(),
+            outcome,
+        });
+    }
+    outcomes
+}
+
 fn run_online_favorites_worker(
     source: &PluginSource,
     options: RuntimeOptions,
@@ -11264,6 +12313,9 @@ impl lilt::Commands for Backend {
         if self.state.page == Page::Library && self.state.library_tab == LibraryTab::Favorites {
             self.maybe_start_online_favorites_sync();
         }
+        if self.state.page == Page::Playlists {
+            self.maybe_start_remote_playlists_sync();
+        }
         self.rebuild_view();
         Ok(())
     }
@@ -11276,6 +12328,9 @@ impl lilt::Commands for Backend {
             if self.state.page != Page::NowPlaying {
                 self.reset_lyric_follow();
             }
+        }
+        if self.state.page == Page::Playlists {
+            self.maybe_start_remote_playlists_sync();
         }
         self.rebuild_view();
         Ok(())
@@ -11520,6 +12575,22 @@ impl lilt::Commands for Backend {
         } else {
             "已拒绝 Fake-IP 代理地址（默认）。".into()
         };
+        Ok(())
+    }
+
+    fn set_lyrics_translation(&mut self, visible: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.lyrics_hide_translation = !visible;
+        self.state.lyrics_show_translation = visible;
+        self.save_persist();
+        Ok(())
+    }
+
+    fn set_lyrics_romanization(&mut self, visible: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.lyrics_show_romanization = visible;
+        self.state.lyrics_show_romanization = visible;
+        self.save_persist();
         Ok(())
     }
 
@@ -11870,6 +12941,12 @@ impl lilt::Commands for Backend {
 
     fn play_first(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
+        if self.state.page == Page::PlaylistDetail
+            && self.state.playlist_remote
+            && let Some(track) = self.remote_playlist_songs.first().cloned()
+        {
+            return self.play_online_song(track.to_song(), true, 0);
+        }
         if self.state.page == Page::Library
             && self.state.library_tab == LibraryTab::Favorites
             && let Some(first) = self.favorite_items.first().cloned()
@@ -12111,14 +13188,85 @@ impl lilt::Commands for Backend {
 
     fn open_playlist(&mut self, id: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        self.selected_playlist = id;
+        self.selected_playlist = id.clone();
         self.navigate(Page::PlaylistDetail);
         self.page = 0;
         self.rebuild_view();
         if self.state.playlist_id.is_empty() {
             return Err(CommandError::new("unknown_playlist", "没有找到这个歌单"));
         }
+        if self.state.playlist_remote {
+            self.maybe_start_remote_playlist_refresh(&id);
+            self.rebuild_view();
+        }
         Ok(())
+    }
+
+    fn sync_remote_playlists(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.lua_enabled {
+            return Err(CommandError::new(
+                "lua_disabled",
+                "先在设置中启用 Lua 插件，再同步远程歌单",
+            ));
+        }
+        let gateways = self.remote_playlist_gateways();
+        if gateways.is_empty() {
+            self.state.remote_playlists_status = "没有支持远程歌单的 Lua 插件".into();
+            self.rebuild_view();
+            return Ok(());
+        }
+        if !self.remote_playlists_sync_pending {
+            self.remote_playlists_sync_last = None;
+            self.start_remote_playlists_sync();
+        }
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn refresh_remote_playlist(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self
+            .persist
+            .remote_playlists
+            .iter()
+            .any(|playlist| playlist.id == id)
+        {
+            return Err(CommandError::new(
+                "unknown_playlist",
+                "没有找到这个远程歌单",
+            ));
+        }
+        if !self.lua_enabled {
+            self.set_remote_playlist_status(&id, "启用 Lua 插件后才能刷新远程歌单曲目");
+            self.rebuild_view();
+            return Err(CommandError::new(
+                "lua_disabled",
+                "启用 Lua 插件后才能刷新远程歌单曲目",
+            ));
+        }
+        self.start_remote_playlist_refresh(&id);
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn play_remote_playlist(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let Some(track) = self
+            .persist
+            .remote_playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+            .and_then(|playlist| playlist.tracks.first())
+            .cloned()
+        else {
+            return Err(CommandError::new(
+                "playlist_empty",
+                "这个远程歌单还没有缓存的歌曲",
+            ));
+        };
+        let song = track.to_song();
+        self.play_online_song(song, true, 0)
     }
 
     fn rename_playlist(&mut self, id: String, name: String) -> Result<(), CommandError> {
@@ -13977,6 +15125,7 @@ fn parse_online_lyrics(text: &str) -> Vec<LyricEntry> {
             end_ms: 0,
             text: line.to_string(),
             translation: None,
+            romanization: None,
             words: Vec::new(),
         })
         .collect()
@@ -14013,6 +15162,11 @@ fn parse_online_lyrics_value(value: &serde_json::Value) -> Vec<LyricEntry> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .trim();
+    let romanization = ["romanization", "romanLyric", "romaji", "rlyric"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(serde_json::Value::as_str))
+        .unwrap_or("")
+        .trim();
     let mut lines = if yrc.trim().is_empty() {
         Vec::new()
     } else {
@@ -14023,6 +15177,9 @@ fn parse_online_lyrics_value(value: &serde_json::Value) -> Vec<LyricEntry> {
     }
     if !translation.is_empty() && !lines.is_empty() {
         apply_translation_lrc(&mut lines, translation);
+    }
+    if !romanization.is_empty() && !lines.is_empty() {
+        apply_romanization_lrc(&mut lines, romanization);
     }
     lines
 }
@@ -14043,6 +15200,29 @@ fn apply_translation_lrc(lines: &mut [LyricEntry], translation: &str) {
             && !best.text.trim().is_empty()
         {
             line.translation = Some(best.text.clone());
+        }
+    }
+}
+
+/// Attach a per-line romanization track (from `romanization`, `romanLyric`,
+/// `romaji` or `rlyric`) to the original lines by matching timestamps. The
+/// source provides an explicit track; we never guess romanization from text.
+fn apply_romanization_lrc(lines: &mut [LyricEntry], romanization: &str) {
+    let romanized = parse_lrc(romanization);
+    if romanized.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        if line.romanization.is_some() {
+            continue;
+        }
+        if let Some(best) = romanized
+            .iter()
+            .min_by_key(|item| item.time_ms.abs_diff(line.time_ms))
+            && best.time_ms.abs_diff(line.time_ms) <= 1_000
+            && !best.text.trim().is_empty()
+        {
+            line.romanization = Some(best.text.clone());
         }
     }
 }
@@ -14166,6 +15346,7 @@ fn parse_lrc(text: &str) -> Vec<LyricEntry> {
                 end_ms: 0,
                 text: content.clone(),
                 translation: None,
+                romanization: None,
                 words: words.clone(),
             });
         }
@@ -14226,6 +15407,7 @@ fn parse_yrc(text: &str) -> Vec<LyricEntry> {
                     end_ms: start_ms.saturating_add(duration_ms.max(1_000)),
                     text: plain,
                     translation: None,
+                    romanization: None,
                     words: Vec::new(),
                 });
             }
@@ -14246,6 +15428,7 @@ fn parse_yrc(text: &str) -> Vec<LyricEntry> {
             end_ms,
             text,
             translation: None,
+            romanization: None,
             words,
         });
     }
@@ -14375,12 +15558,29 @@ fn make_palette(accent: (u8, u8, u8)) -> String {
     let light = ensure_contrast(base, (0xF5, 0xF1, 0xEC), (0x08, 0x07, 0x08));
     let dark_on = on_accent(dark);
     let light_on = on_accent(light);
+    let light = rgb_hex(light);
+    let dark = rgb_hex(dark);
+    let light_on = rgb_hex(light_on);
+    let dark_on = rgb_hex(dark_on);
+    // Android's Material runtime maps these roles onto its theme. Without
+    // them the Scaffold (and the status bar strip above our canvas) uses
+    // the dynamic wallpaper colour, leaving a bright band on every page.
+    let extra = if cfg!(target_os = "android") {
+        concat!(
+            ",\"surface.canvas\":{\"light\":\"#F5F1EC\",\"dark\":\"#111116\"}",
+            ",\"surface.panel\":{\"light\":\"#FFFCF8\",\"dark\":\"#16161D\"}",
+            ",\"surface.raised\":{\"light\":\"#FFFCF8\",\"dark\":\"#1F1F2A\"}",
+            ",\"text.primary\":{\"light\":\"#251F1D\",\"dark\":\"#F3EDE7\"}",
+            ",\"text.secondary\":{\"light\":\"#6D605B\",\"dark\":\"#A9A3B4\"}",
+            ",\"control.border\":{\"light\":\"#E6DDD3\",\"dark\":\"#272732\"}",
+            ",\"selection.background\":{\"light\":\"#F5E1DE\",\"dark\":\"#2C1B23\"}",
+            ",\"selection.foreground\":{\"light\":\"#251F1D\",\"dark\":\"#F3EDE7\"}",
+        )
+    } else {
+        ""
+    };
     format!(
-        "{{\"accent\":{{\"light\":\"{light}\",\"dark\":\"{dark}\"}},\"on_accent\":{{\"light\":\"{light_on}\",\"dark\":\"{dark_on}\"}}}}",
-        light = rgb_hex(light),
-        dark = rgb_hex(dark),
-        light_on = rgb_hex(light_on),
-        dark_on = rgb_hex(dark_on),
+        "{{\"accent\":{{\"light\":\"{light}\",\"dark\":\"{dark}\"}},\"on_accent\":{{\"light\":\"{light_on}\",\"dark\":\"{dark_on}\"}}{extra}}}"
     )
 }
 
@@ -15178,10 +16378,21 @@ mod tests {
         assert_eq!(array_lines[0].text, "Hi");
         let object_lines = parse_online_lyrics_value(&serde_json::json!({
             "lrc": "[00:02.00]Obj",
-            "translation": "[00:02.00]对象"
+            "translation": "[00:02.00]对象",
+            "romaji": "[00:02.00]Obujekuto"
         }));
         assert_eq!(object_lines[0].text, "Obj");
         assert_eq!(object_lines[0].translation.as_deref(), Some("对象"));
+        assert_eq!(object_lines[0].romanization.as_deref(), Some("Obujekuto"));
+        let roman_lrc = parse_online_lyrics_value(&serde_json::json!({
+            "lrc": "[00:01.00]こんにちは",
+            "rlyric": "[00:01.00]konnichiwa"
+        }));
+        assert_eq!(roman_lrc[0].romanization.as_deref(), Some("konnichiwa"));
+        let no_roman = parse_online_lyrics_value(&serde_json::json!({
+            "lrc": "[00:01.00]Hello"
+        }));
+        assert!(no_roman[0].romanization.is_none());
         assert!(parse_online_lyrics_value(&serde_json::json!([])).is_empty());
         let plain = parse_online_lyrics("第一行\n\n第二行\n[ar:未知]\n");
         assert_eq!(plain.len(), 2);
@@ -16608,6 +17819,7 @@ return {
                 end_ms: 0,
                 text: "Hello".into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             },
             LyricEntry {
@@ -16615,6 +17827,7 @@ return {
                 end_ms: 0,
                 text: "plain".into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             },
             LyricEntry {
@@ -16622,6 +17835,7 @@ return {
                 end_ms: 0,
                 text: "World".into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             },
         ]);
@@ -16654,6 +17868,7 @@ return {
             end_ms: 3_000,
             text: "Hi 你好".into(),
             translation: Some("你好".into()),
+            romanization: None,
             words: vec![
                 LyricWord {
                     start_ms: 1_000,
@@ -16674,6 +17889,73 @@ return {
     }
 
     #[test]
+    fn lyric_preview_keeps_current_and_next_line_with_source_flags() {
+        let mut backend = Backend::default();
+        backend.current_duration_ms = 10_000;
+        backend.current_lyrics = vec![
+            LyricEntry {
+                time_ms: 1_000,
+                end_ms: 2_000,
+                text: "First".into(),
+                translation: Some("第一".into()),
+                romanization: Some("fa-suto".into()),
+                words: Vec::new(),
+            },
+            LyricEntry {
+                time_ms: 3_000,
+                end_ms: 4_000,
+                text: "Second".into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            },
+            LyricEntry {
+                time_ms: 5_000,
+                end_ms: 6_000,
+                text: "Third".into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            },
+            LyricEntry {
+                time_ms: 7_000,
+                end_ms: 8_000,
+                text: "Fourth".into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            },
+            LyricEntry {
+                time_ms: 9_000,
+                end_ms: 10_000,
+                text: "Fifth".into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            },
+        ];
+        backend.sync_lyrics_inner(3_500, true);
+        assert_eq!(backend.state.current_lyric_id, "line-1");
+        assert_eq!(backend.state.lyric_preview.len(), 4);
+        assert_eq!(backend.state.lyric_preview[0].text, "Second");
+        assert!(backend.state.lyric_preview[0].active);
+        assert_eq!(backend.state.lyric_preview[1].text, "Third");
+        assert!(!backend.state.lyric_preview[1].active);
+        assert_eq!(backend.state.lyric_preview[2].text, "Fourth");
+        assert!(!backend.state.lyric_preview[2].active);
+        assert_eq!(backend.state.lyric_preview[3].text, "Fifth");
+        assert!(!backend.state.lyric_preview[3].active);
+        assert!(backend.state.has_lyrics_translation);
+        assert!(backend.state.has_lyrics_romanization);
+
+        backend.current_lyrics.clear();
+        backend.sync_lyrics_inner(0, true);
+        assert!(backend.state.lyric_preview.is_empty());
+        assert!(!backend.state.has_lyrics_translation);
+        assert!(!backend.state.has_lyrics_romanization);
+    }
+
+    #[test]
     fn lyric_tiers_and_manual_scroll_follow_pause_resume() {
         let mut backend = Backend::default();
         backend.initialized = true;
@@ -16688,6 +17970,7 @@ return {
                 end_ms: (index as u64 + 1) * 1_000,
                 text: (*text).into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             })
             .collect();
@@ -17442,6 +18725,451 @@ return {
                 .join("netease")
                 .join("keep.mp3")
                 .is_file()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_playlist_workers_page_generic_gateway_payloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-remote-playlist-worker-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"test.gateway.remote","name":"Alpha Gateway","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"alpha","entry":"entry.lua","capabilities":["playlists"],"permissions":{"network":[],"storage":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.lua"),
+            r#"
+            local function page(rows, args)
+              local offset = tonumber(args.offset) or 0
+              local limit = tonumber(args.limit) or 100
+              local out = {}
+              for index = offset + 1, math.min(#rows, offset + limit) do
+                out[#out + 1] = rows[index]
+              end
+              return out
+            end
+
+            local playlists = {}
+            for index = 1, 101 do
+              playlists[index] = {
+                id = "list-" .. tostring(index),
+                name = "Playlist " .. tostring(index),
+                description = "Description " .. tostring(index),
+                songCount = 101,
+                owner = { name = "Owner" },
+              }
+            end
+
+            local songs = {}
+            for index = 1, 101 do
+              songs[index] = {
+                id = "song-" .. tostring(index),
+                title = "Song " .. tostring(index),
+                artists = { { name = "Artist" } },
+                albumName = "Album",
+                durationMs = 1000,
+              }
+            end
+
+            return {
+              call = function(operation, args)
+                if operation == "playlists" then
+                  return page(playlists, args)
+                elseif operation == "playlistSongs" then
+                  if args.id ~= "list-101" then return {} end
+                  return page(songs, args)
+                end
+                error("unsupported operation: " .. tostring(operation))
+              end,
+            }
+            "#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let gateway = OnlineGateway {
+            plugin_id: "test.gateway.remote".into(),
+            provider: "alpha".into(),
+            plugin_name: "Alpha Gateway".into(),
+            source,
+            options: RuntimeOptions::default(),
+        };
+
+        let playlists = run_remote_playlists_worker(&gateway).unwrap();
+        assert_eq!(playlists.len(), 101);
+        assert_eq!(playlists[0].name, "Playlist 1");
+        assert_eq!(playlists[0].description, "Description 1");
+        assert_eq!(playlists[0].owner_name, "Owner");
+        assert_eq!(playlists[0].song_count, 101);
+        assert_eq!(
+            playlists[0].id,
+            remote_playlist_id("test.gateway.remote", "alpha", "list-1")
+        );
+        assert_eq!(playlists[0].source_name, "Alpha Gateway");
+        assert_eq!(playlists[0].provider, "alpha");
+
+        let songs = run_remote_playlist_songs_worker(&gateway, "list-101").unwrap();
+        assert_eq!(songs.len(), 101);
+        assert_eq!(songs[0].title, "Song 1");
+        assert_eq!(songs[0].artist, "Artist");
+        assert_eq!(songs[0].album, "Album");
+        assert_eq!(songs[100].remote_id, "song-101");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_playlists_group_by_lua_source_and_keep_cache_on_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-remote-playlist-groups-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let descriptors = [
+            ("alpha", "test.remote.alpha", "Alpha Music"),
+            ("beta", "test.remote.beta", "Beta Audio"),
+        ];
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        for (provider, id, name) in descriptors {
+            let dir = root.join(provider);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("manifest.json"),
+                format!(
+                    r#"{{"id":"{id}","name":"{name}","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"{provider}","entry":"entry.lua","capabilities":["playlists"],"permissions":{{"network":[],"storage":false}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("entry.lua"),
+                format!(
+                    r#"return {{
+  call = function(operation)
+    if operation == "describe" then
+      return {{ providers = {{ {{ id = "{provider}", name = "{name}", capabilities = {{ "playlists" }} }} }} }}
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}}"#
+                ),
+            )
+            .unwrap();
+            let source = PluginSource::load_dir(&dir).unwrap();
+            let mut runtime = PluginRuntime::new(&source).unwrap();
+            let described = runtime.describe().unwrap();
+            if let Some(info) = parse_provider_describe(&described, Some(provider)) {
+                backend.plugin_provider_info.insert(id.to_string(), info);
+            }
+            backend.plugin_runtimes.push(runtime);
+        }
+        let alpha_source = remote_playlist_source_id("test.remote.alpha", "alpha");
+        let beta_source = remote_playlist_source_id("test.remote.beta", "beta");
+        let now = now_secs();
+        let mut alpha = RemotePlaylistRecord {
+            id: remote_playlist_id("test.remote.alpha", "alpha", "shared-name"),
+            remote_id: "shared-name".into(),
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            name: "Alpha favorites".into(),
+            owner_name: "Me".into(),
+            song_count: 1,
+            synced_at: now,
+            ..RemotePlaylistRecord::default()
+        };
+        alpha.tracks.push(RemotePlaylistTrack {
+            id: "online-alpha-1".into(),
+            remote_id: "song-1".into(),
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            title: "Cached song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 1000,
+            cover_url: None,
+        });
+        alpha.tracks_synced_at = now;
+        let beta = RemotePlaylistRecord {
+            id: remote_playlist_id("test.remote.beta", "beta", "shared-name"),
+            remote_id: "shared-name".into(),
+            plugin_id: "test.remote.beta".into(),
+            provider: "beta".into(),
+            source_name: "Beta Audio".into(),
+            name: "Beta favorites".into(),
+            synced_at: now,
+            ..RemotePlaylistRecord::default()
+        };
+        backend.persist.remote_playlists = vec![alpha.clone(), beta];
+        backend.persist.remote_playlist_sources = vec![
+            RemotePlaylistSourceRecord {
+                id: alpha_source.clone(),
+                plugin_id: "test.remote.alpha".into(),
+                provider: "alpha".into(),
+                name: "Alpha Music".into(),
+                last_synced_at: now,
+                last_error: String::new(),
+            },
+            RemotePlaylistSourceRecord {
+                id: beta_source.clone(),
+                plugin_id: "test.remote.beta".into(),
+                provider: "beta".into(),
+                name: "Beta Audio".into(),
+                last_synced_at: now,
+                last_error: String::new(),
+            },
+        ];
+
+        backend.refresh_remote_playlist_rows();
+        assert_eq!(backend.state.remote_playlist_sources.len(), 2);
+        assert_eq!(backend.state.remote_playlist_sources[0].name, "Alpha Music");
+        assert_eq!(backend.state.remote_playlist_sources[1].name, "Beta Audio");
+        assert_eq!(
+            backend.state.remote_playlist_sources[0].playlists[0].name,
+            "Alpha favorites"
+        );
+        assert_eq!(
+            backend.state.remote_playlist_sources[1].playlists[0].name,
+            "Beta favorites"
+        );
+
+        backend.apply_remote_playlist_sync(vec![RemotePlaylistSourceOutcome {
+            source_id: alpha_source.clone(),
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            synced_at: now,
+            outcome: Err("rate limited".into()),
+        }]);
+        assert_eq!(backend.persist.remote_playlists.len(), 2);
+        assert!(
+            backend
+                .state
+                .remote_playlist_sources
+                .iter()
+                .find(|source| source.id == alpha_source)
+                .is_some_and(|source| source.status.contains("同步失败"))
+        );
+        assert!(
+            backend
+                .persist
+                .remote_playlists
+                .iter()
+                .find(|playlist| playlist.id == alpha.id)
+                .is_some_and(|playlist| playlist.tracks.len() == 1)
+        );
+
+        let mut refreshed = alpha.clone();
+        refreshed.name = "Alpha favorites (updated)".into();
+        refreshed.tracks.clear();
+        refreshed.tracks_synced_at = 0;
+        refreshed.synced_at = now + 1;
+        let extra = RemotePlaylistRecord {
+            id: remote_playlist_id("test.remote.alpha", "alpha", "new-list"),
+            remote_id: "new-list".into(),
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            name: "New remote playlist".into(),
+            synced_at: now + 1,
+            ..RemotePlaylistRecord::default()
+        };
+        backend.apply_remote_playlist_sync(vec![RemotePlaylistSourceOutcome {
+            source_id: alpha_source,
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            synced_at: now + 1,
+            outcome: Ok(vec![refreshed, extra]),
+        }]);
+        let updated = backend
+            .persist
+            .remote_playlists
+            .iter()
+            .find(|playlist| playlist.id == alpha.id)
+            .unwrap();
+        assert_eq!(updated.name, "Alpha favorites (updated)");
+        assert_eq!(updated.tracks.len(), 1);
+        assert_eq!(updated.tracks_synced_at, now);
+        assert_eq!(
+            backend
+                .persist
+                .remote_playlists
+                .iter()
+                .filter(|playlist| playlist.plugin_id == "test.remote.alpha")
+                .count(),
+            2
+        );
+        assert_eq!(backend.persist.remote_playlists.len(), 3);
+
+        backend.lua_enabled = false;
+        backend.refresh_remote_playlist_rows();
+        assert!(!backend.state.has_remote_playlist_sources);
+        assert!(backend.state.remote_playlist_sources.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_playlist_detail_pages_cached_tracks_without_network() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let now = now_secs();
+        let playlist_id = remote_playlist_id("test.remote.alpha", "alpha", "long-list");
+        let mut playlist = RemotePlaylistRecord {
+            id: playlist_id.clone(),
+            remote_id: "long-list".into(),
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            name: "Long list".into(),
+            song_count: 51,
+            tracks_synced_at: now,
+            synced_at: now,
+            ..RemotePlaylistRecord::default()
+        };
+        for index in 0..51 {
+            playlist.tracks.push(RemotePlaylistTrack {
+                id: format!("online-{index}"),
+                remote_id: format!("song-{index}"),
+                plugin_id: "test.remote.alpha".into(),
+                provider: "alpha".into(),
+                source_name: "Alpha Music".into(),
+                title: format!("Song {index}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 1000,
+                cover_url: None,
+            });
+        }
+        backend.persist.remote_playlists.push(playlist);
+        <Backend as lilt::Commands>::open_playlist(&mut backend, playlist_id).unwrap();
+        assert!(backend.state.playlist_remote);
+        assert!(backend.state.has_remote_playlist_tracks);
+        assert_eq!(backend.state.remote_playlist_tracks.len(), PAGE_SIZE);
+        assert_eq!(backend.state.page_label, "第 1 / 2 页");
+        assert!(backend.state.has_next);
+        assert!(!backend.state.has_prev);
+
+        <Backend as lilt::Commands>::next_page(&mut backend).unwrap();
+        assert_eq!(backend.state.remote_playlist_tracks.len(), 1);
+        assert_eq!(backend.state.page_label, "第 2 / 2 页");
+        assert_eq!(backend.state.remote_playlist_tracks[0].title, "Song 50");
+        assert!(backend.state.has_prev);
+        assert!(!backend.state.has_next);
+        assert!(!backend.state.playlist_online_loading);
+    }
+
+    #[test]
+    fn remote_playlist_owner_names_skip_raw_numeric_account_ids() {
+        assert_eq!(json_owner_name(&serde_json::json!({"owner": "123456"})), "");
+        assert_eq!(
+            json_owner_name(&serde_json::json!({"owner": "小音"})),
+            "小音"
+        );
+        assert_eq!(
+            json_owner_name(&serde_json::json!({"owner": {"id": "123456", "name": "小音"}})),
+            "小音"
+        );
+        assert_eq!(
+            json_owner_name(&serde_json::json!({"ownerName": "编辑部"})),
+            "编辑部"
+        );
+    }
+
+    #[test]
+    fn favorites_as_playlists_gateways_stay_out_of_my_likes_sync() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-favorites-as-playlists-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let fixtures = [
+            (
+                "bili-style",
+                "test.like.bili",
+                r#"["favorites","favorites-as-playlists"]"#,
+                r#"{ "favorites", "favorites-as-playlists" }"#,
+            ),
+            (
+                "ordinary",
+                "test.like.normal",
+                r#"["favorites"]"#,
+                r#"{ "favorites" }"#,
+            ),
+        ];
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        for (folder, id, capabilities_json, capabilities_lua) in fixtures {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("manifest.json"),
+                format!(
+                    r#"{{"id":"{id}","name":"{id}","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"{folder}","entry":"entry.lua","capabilities":{capabilities_json},"auth":["cookie"],"permissions":{{"network":[],"storage":false}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("entry.lua"),
+                format!(
+                    r#"return {{
+  call = function(operation)
+    if operation == "describe" then
+      return {{ providers = {{ {{ id = "{folder}", name = "{id}", auth = {{ "cookie" }}, capabilities = {capabilities_lua} }} }} }}
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}}"#
+                ),
+            )
+            .unwrap();
+            let source = PluginSource::load_dir(&dir).unwrap();
+            let mut runtime = PluginRuntime::new(&source).unwrap();
+            let described = runtime.describe().unwrap();
+            if let Some(info) = parse_provider_describe(&described, Some(folder)) {
+                backend.plugin_provider_info.insert(id.to_string(), info);
+            }
+            backend.plugin_runtimes.push(runtime);
+        }
+
+        backend.persist.account_gateway = Some("test.like.bili".into());
+        assert!(
+            backend.favorite_gateways(false).is_empty(),
+            "a favorites-as-playlists gateway must not feed the My Likes view"
+        );
+        backend.persist.account_gateway = Some("test.like.normal".into());
+        let gateways = backend.favorite_gateways(false);
+        assert_eq!(gateways.len(), 1);
+        assert_eq!(gateways[0].plugin_id, "test.like.normal");
+
+        backend.persist.online_favorites = vec![
+            OnlineFavoriteRecord {
+                plugin_id: "test.like.bili".into(),
+                ..OnlineFavoriteRecord::default()
+            },
+            OnlineFavoriteRecord {
+                plugin_id: "test.like.normal".into(),
+                ..OnlineFavoriteRecord::default()
+            },
+        ];
+        assert!(backend.prune_online_favorites_sources());
+        assert_eq!(backend.persist.online_favorites.len(), 1);
+        assert_eq!(
+            backend.persist.online_favorites[0].plugin_id,
+            "test.like.normal"
+        );
+        assert!(
+            !backend.prune_online_favorites_sources(),
+            "pruning stale favorites must be idempotent"
         );
         let _ = fs::remove_dir_all(&root);
     }

@@ -313,6 +313,20 @@ fn describe_search_lyrics_and_stream_forward_platform_arguments() {
             "types": ["songs"],
         })
     );
+    let playlists = runtime.playlists("demo", 100, 20).unwrap();
+    assert_eq!(playlists["operation"], "playlists");
+    assert_eq!(
+        playlists["args"],
+        json!({"platform": "demo", "limit": 100, "offset": 20})
+    );
+    let playlist_songs = runtime
+        .playlist_songs("demo", "playlist-7", 50, 10)
+        .unwrap();
+    assert_eq!(playlist_songs["operation"], "playlistSongs");
+    assert_eq!(
+        playlist_songs["args"],
+        json!({"platform": "demo", "id": "playlist-7", "limit": 50, "offset": 10})
+    );
 
     let lyrics = runtime.lyrics("demo", "song-1").unwrap();
     assert_eq!(lyrics["args"], json!({"platform": "demo", "id": "song-1"}));

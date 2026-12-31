@@ -290,6 +290,39 @@ pub mod lilt {
         pub count: String,
     }
 
+    /// One playlist returned by an enabled Lua gateway.
+    #[value]
+    pub struct RemotePlaylistRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub description: String,
+        #[content]
+        pub count: String,
+        /// Human name of the Lua gateway that returned this playlist.
+        #[content]
+        pub source: String,
+    }
+
+    /// One Lua gateway group of remote playlists. The gateway name and
+    /// capabilities come from the plugin itself; the host never hard-codes a
+    /// platform name.
+    #[value]
+    pub struct RemotePlaylistSourceRow {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub detail: String,
+        #[content]
+        pub status: String,
+        #[content]
+        pub empty_note: String,
+        pub has_playlists: bool,
+        pub playlists: Vec<RemotePlaylistRow>,
+    }
+
     /// One entry of the playback queue.
     #[value]
     pub struct QueueRow {
@@ -315,6 +348,9 @@ pub mod lilt {
         pub text: String,
         #[content]
         pub translation: String,
+        /// Per-line romanization supplied by the online source, when any.
+        #[content]
+        pub romanization: String,
         pub active: bool,
         /// Distance from the active line: 0 current, -1 previous, 1 next,
         /// and >= 2 / <= -2 for all other lines. Drives the three-tier
@@ -416,12 +452,24 @@ pub mod lilt {
         pub recommend_explore: Vec<RecommendedAlbumRow>,
         #[keyed(id)]
         pub playlists: Vec<PlaylistRow>,
+        /// Remote playlists grouped by the Lua gateway that produced them.
+        #[keyed(id)]
+        pub remote_playlist_sources: Vec<RemotePlaylistSourceRow>,
+        pub has_remote_playlist_sources: bool,
+        pub remote_playlists_syncing: bool,
+        /// Short summary of the most recent remote playlist sync.
+        #[content]
+        pub remote_playlists_status: String,
         #[keyed(id)]
         pub queue_rows: Vec<QueueRow>,
         #[keyed(id)]
         pub sources: Vec<SourceRow>,
         #[keyed(id)]
         pub lyrics: Vec<LyricLine>,
+        /// Two-line preview (current line, next line) for the now-playing cover
+        /// view on phones. Empty when the track has no lyrics.
+        #[keyed(id)]
+        pub lyric_preview: Vec<LyricLine>,
         #[keyed(id)]
         pub plugins: Vec<PluginRow>,
         #[keyed(id)]
@@ -471,6 +519,8 @@ pub mod lilt {
         pub has_cover_full: bool,
         pub has_hero_cover: bool,
         pub has_lyrics: bool,
+        pub has_lyrics_translation: bool,
+        pub has_lyrics_romanization: bool,
         pub has_plugins: bool,
         pub has_plugin_store: bool,
         pub has_online_tracks: bool,
@@ -530,6 +580,18 @@ pub mod lilt {
         pub playlist_description: String,
         #[content]
         pub playlist_count: String,
+        /// True when the playlist detail page is showing a Lua gateway
+        /// playlist rather than a local playlist.
+        pub playlist_remote: bool,
+        #[content]
+        pub playlist_source_name: String,
+        /// Status line for refreshing the selected remote playlist's songs.
+        #[content]
+        pub playlist_online_status: String,
+        pub playlist_online_loading: bool,
+        pub has_remote_playlist_tracks: bool,
+        #[keyed(id)]
+        pub remote_playlist_tracks: Vec<OnlineTrackRow>,
         /// The artwork of the current track, when the files carry one.
         pub cover: MediaSource,
         /// The original artwork file for large now-playing covers.
@@ -621,6 +683,10 @@ pub mod lilt {
         pub current_lyric_id: String,
         /// Increments whenever the active lyric line changes.
         pub lyric_scroll_tick: i64,
+        /// Whether per-line translations are shown in the lyrics views.
+        pub lyrics_show_translation: bool,
+        /// Whether per-line romanization is shown when the source provides it.
+        pub lyrics_show_romanization: bool,
         /// Increments whenever a track is added to a playlist so an open
         /// picker can close.
         pub playlist_add_tick: i64,
@@ -804,6 +870,12 @@ pub mod lilt {
         fn open_artist(&mut self, artist: String) -> Result<(), CommandError>;
         fn create_playlist(&mut self, name: String) -> Result<(), CommandError>;
         fn open_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        /// Re-fetch every enabled Lua gateway's remote playlist list.
+        fn sync_remote_playlists(&mut self) -> Result<(), CommandError>;
+        /// Re-fetch the songs of one remote playlist into its cache.
+        fn refresh_remote_playlist(&mut self, id: String) -> Result<(), CommandError>;
+        /// Play the first cached song of the selected remote playlist.
+        fn play_remote_playlist(&mut self, id: String) -> Result<(), CommandError>;
         fn rename_playlist(&mut self, id: String, name: String) -> Result<(), CommandError>;
         fn delete_playlist(&mut self, id: String) -> Result<(), CommandError>;
         fn play_playlist(&mut self, id: String) -> Result<(), CommandError>;
@@ -851,6 +923,10 @@ pub mod lilt {
         fn set_lyrics_browsing(&mut self, browsing: bool) -> Result<(), CommandError>;
         /// Resume lyric auto-follow and re-centre the current lyric line.
         fn follow_lyrics(&mut self) -> Result<(), CommandError>;
+        /// Show or hide per-line translations in the lyrics views.
+        fn set_lyrics_translation(&mut self, visible: bool) -> Result<(), CommandError>;
+        /// Show or hide per-line romanization in the lyrics views.
+        fn set_lyrics_romanization(&mut self, visible: bool) -> Result<(), CommandError>;
         fn set_volume(&mut self, percent: i64) -> Result<(), CommandError>;
         /// Turn the local Luau plugin loader on or off.
         fn set_lua(&mut self, enabled: bool) -> Result<(), CommandError>;

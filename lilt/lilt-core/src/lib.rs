@@ -342,6 +342,9 @@ delegate_commands! {
     fn open_artist(artist: String);
     fn create_playlist(name: String);
     fn open_playlist(id: String);
+    fn sync_remote_playlists();
+    fn refresh_remote_playlist(id: String);
+    fn play_remote_playlist(id: String);
     fn rename_playlist(id: String, name: String);
     fn delete_playlist(id: String);
     fn play_playlist(id: String);
@@ -365,6 +368,8 @@ delegate_commands! {
     fn seek(permille: i64);
     fn set_lyrics_browsing(browsing: bool);
     fn follow_lyrics();
+    fn set_lyrics_translation(visible: bool);
+    fn set_lyrics_romanization(visible: bool);
     fn set_volume(percent: i64);
     fn set_lua(enabled: bool);
     fn reload_plugins();
