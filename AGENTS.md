@@ -16,6 +16,14 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2026-12-31 修复歌曲行红心大小错位
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-069] Android 歌曲列表行红心大小不一致/部分行缺失（长标题、长副标题行更明显） → 歌曲行长按上下文菜单从播放 Button 移到行外层 Stack，使播放按钮恢复在 Row 中的 `weight(1f)`，长文本由标题/副标题截断而不再压缩 44dp 红心列与 40dp 更多操作列；`IconButton.fav` 样式补 `padding: 10`，24dp 红心图标加左右各 10dp 正好落在 44dp 列内，不再被 Bern 默认 16dp 横向内边距挤到约 12dp（影响范围：`lilt/lilt-ui/src/lib.rs`；验证口径：`bern eject --target android` 生成 Kotlin 确认播放按钮为 `Modifier.weight(1f)`、上下文菜单为 `BernPointerEvents` 包在行外层、`iconButtonFav` 为 `padding = 10.0`；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`cargo test --locked --offline --workspace` **175 passed / 4 ignored**、`bern check --target windows`/`--target android`（49 components / 3 windows）通过；用项目 release keystore 签名构建 versionCode 403 的本地同包名 APK，在真机 `c51fcfa1` 就地升级并实拍确认长短标题行、实心/空心红心尺寸对齐，长按菜单正常、点心切换后可恢复原状态）。
+
 ## 2026-12-30 桌面在线下载附带同名歌词文件
 
 **新增功能**

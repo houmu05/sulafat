@@ -209,6 +209,7 @@ style! {
     IconButton.fav {
         foreground: accent,
         corner: 10,
+        padding: 10,
         hover: background(color(light: "#F7E3DF", dark: "#2C1B23")),
         pressed: background(color(light: "#F1D3CE", dark: "#35202A")),
     }
@@ -1851,14 +1852,6 @@ pub fn track_row(
                         }
                     }
                     DoubleTap => app.play_track(track.id)
-                    ContextMenu {
-                        MenuItem(id: row_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => app.play_track(track.id)
-                        MenuItem(id: row_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
-                        MenuItem(id: row_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
-                        Divider
-                        MenuItem(id: row_favorite_toggle, label: tr! { "zh-Hans" => "喜欢", "en" => "Liked" }, icon: "heart", checked: track.favorite) => app.toggle_favorite(track.id)
-                        MenuItem(id: row_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
-                    }
                 } => app.play_track(track.id)
                 if (window.expanded || window.large) && app.page == Page::Library && app.library_tab == LibraryTab::Favorites {
                     Column(width: 62) {
@@ -1896,6 +1889,14 @@ pub fn track_row(
                         MenuItem(id: track_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
                     }
                 }
+            }
+            ContextMenu {
+                MenuItem(id: row_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => app.play_track(track.id)
+                MenuItem(id: row_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
+                MenuItem(id: row_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
+                Divider
+                MenuItem(id: row_favorite_toggle, label: tr! { "zh-Hans" => "喜欢", "en" => "Liked" }, icon: "heart", checked: track.favorite) => app.toggle_favorite(track.id)
+                MenuItem(id: row_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
             }
         }
     }

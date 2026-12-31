@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2026-12-31 修复歌曲行红心大小错位
+
+- [x] **[FIX-069] 歌曲行红心统一且不再被标题压缩**：把 `ContextMenu` 从播放 `Button` 移到行外层 `Stack`，恢复播放按钮在 Row 中的 `weight(1f)`，长标题/副标题改由截断处理；`IconButton.fav` 补 `padding: 10`，让 24dp 红心在 44dp 列内正常渲染而不是被 Bern 默认 16dp 横向内边距挤成约 12dp。验证：`bern eject --target android` 生成 Kotlin 确认 `Modifier.weight(1f)`、`BernPointerEvents` 行外层、`iconButtonFav.padding = 10.0`；离线 `cargo test --locked --offline --workspace` **175 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`bern check --target windows`/`--target android` 通过；release 签名本地 APK（versionCode 403）在真机 `c51fcfa1` 升级安装并实拍确认长短标题行、实心/空心红心尺寸对齐，长按菜单与点心切换正常。
+
 ## 2026-12-30 桌面在线下载附带同名歌词文件
 
 - [~] **[FEAT-050] 桌面在线下载写入同名 `.lrc` 歌词文件**：本地文件夹下载保存音频后，若网关 `lyrics` 返回非空歌词，原子写入同目录同名 `.lrc`（重名音频 `歌名 (2).flac` 对应 `歌名 (2).lrc`，与曲库同名 `.lrc` 扫描规则一致），失败只在下载提示追加警告；Android SAF 仍走 FEAT-049 的 `Lyrics/` 导出。验证：新增 `download_lyric_sidecar_matches_audio_stem_and_numbered_names` 单测，离线 **175 passed / 4 ignored**、fmt/clippy/`cargo deny --offline check` 通过；**未真实联网下载复测桌面歌词落盘，未 Android/Linux 实测**。
