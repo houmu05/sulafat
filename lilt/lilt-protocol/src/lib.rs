@@ -253,6 +253,18 @@ pub mod lilt {
         pub has_cover: bool,
     }
 
+    /// One display segment of an artist credit: either a clickable artist name
+    /// or the separator shown between names.
+    #[value]
+    pub struct ArtistCreditPart {
+        pub id: String,
+        #[content]
+        pub text: String,
+        #[content]
+        pub artist: String,
+        pub clickable: bool,
+    }
+
     /// One member of a content-duplicate group in Settings > Storage.
     #[value]
     pub struct DuplicateRow {
@@ -540,6 +552,8 @@ pub mod lilt {
         pub detail_title: String,
         #[content]
         pub detail_artist: String,
+        #[keyed(id)]
+        pub detail_artist_parts: Vec<ArtistCreditPart>,
         #[content]
         pub detail_count: String,
         #[content]
@@ -606,6 +620,8 @@ pub mod lilt {
         pub current_title: String,
         #[content]
         pub current_artist: String,
+        #[keyed(id)]
+        pub current_artist_parts: Vec<ArtistCreditPart>,
         #[content]
         pub current_album: String,
         #[content]

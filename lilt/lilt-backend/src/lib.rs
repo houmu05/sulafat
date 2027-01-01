@@ -14,9 +14,9 @@ use lilt_domain::{
 };
 use lilt_lua::{PluginError, PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
-    self, AccountGatewayRow, AlbumCard, Appearance, ArtistRow, CacheLimit, ConsoleTab,
-    DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page, PlaybackMode,
-    PlaylistRow, PluginRow, QueueRow, RecommendedAlbumRow, RemotePlaylistRow,
+    self, AccountGatewayRow, AlbumCard, Appearance, ArtistCreditPart, ArtistRow, CacheLimit,
+    ConsoleTab, DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page,
+    PlaybackMode, PlaylistRow, PluginRow, QueueRow, RecommendedAlbumRow, RemotePlaylistRow,
     RemotePlaylistSourceRow, SearchTab, SettingsSection, Snapshot, SortKey, SourceRow,
     StorePluginRow, TrackRow,
 };
@@ -82,6 +82,7 @@ const ARTIST_ONLINE_MAX_PAGES: usize = 10;
 const ARTIST_LINK_HINTS_MAX: usize = 3;
 /// Maximum bytes downloaded for a cached artist avatar.
 const ARTIST_AVATAR_MAX_BYTES: usize = 4 * 1024 * 1024;
+const ARTIST_ALBUM_COVER_MAX_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(test))]
 const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 200;
 #[cfg(test)]
@@ -461,6 +462,10 @@ struct OnlineArtistAlbum {
     title: String,
     artist: String,
     song_count: u64,
+    /// Cover URL reported by the gateway (`coverUrl`).
+    cover_url: Option<String>,
+    /// Locally cached cover image, when known.
+    cover_path: Option<PathBuf>,
 }
 
 /// A local track's linked online song, used to recover the real artist credit
@@ -469,6 +474,14 @@ struct OnlineArtistAlbum {
 struct ArtistLinkHint {
     plugin_id: String,
     remote_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct ArtistAlbumCoverJob {
+    album_id: String,
+    plugin_id: String,
+    remote_id: String,
+    url: String,
 }
 
 /// Result of resolving one artist across every search-capable Lua gateway.
@@ -607,6 +620,10 @@ enum OnlineTaskResult {
     Artist {
         generation: u64,
         outcome: ArtistOnlineOutcome,
+    },
+    ArtistAlbumCovers {
+        generation: u64,
+        album_ids: Vec<String>,
     },
     AlbumSongs {
         generation: u64,
@@ -2438,6 +2455,7 @@ impl Default for Backend {
                 detail_id: String::new(),
                 detail_title: String::new(),
                 detail_artist: String::new(),
+                detail_artist_parts: Vec::new(),
                 detail_count: String::new(),
                 detail_meta: String::new(),
                 detail_cover: MediaSource::new(""),
@@ -2471,6 +2489,7 @@ impl Default for Backend {
                 current_id: String::new(),
                 current_title: String::new(),
                 current_artist: String::new(),
+                current_artist_parts: Vec::new(),
                 current_album: String::new(),
                 current_meta: String::new(),
                 current_source: String::new(),
@@ -4410,6 +4429,7 @@ impl Backend {
             self.state.detail_id = card.id.clone();
             self.state.detail_title = card.title.clone();
             self.state.detail_artist = card.artist.clone();
+            self.state.detail_artist_parts = artist_credit_parts(&self.state.detail_artist);
             self.state.detail_count = card.count.clone();
             let detail_cover = indices
                 .iter()
@@ -4462,8 +4482,16 @@ impl Backend {
             self.state.detail_id = album.id.clone();
             self.state.detail_title = album.title.clone();
             self.state.detail_artist = album.artist.clone();
-            self.state.detail_has_cover = false;
-            self.state.detail_cover = MediaSource::new("");
+            self.state.detail_artist_parts = artist_credit_parts(&self.state.detail_artist);
+            let cover = album
+                .cover_path
+                .clone()
+                .or_else(|| artist_album_cover_path(&album.plugin_id, &album.remote_id));
+            self.state.detail_has_cover = cover.is_some();
+            self.state.detail_cover = cover
+                .as_ref()
+                .map(MediaSource::file)
+                .unwrap_or_else(|| MediaSource::new(""));
             self.state.detail_meta = format!("在线专辑 · {}", album.source_name);
             self.ensure_online_album_songs(&album);
             let loaded = self.online_album_songs.len() as u64;
@@ -4493,6 +4521,7 @@ impl Backend {
         self.state.detail_title.clear();
         self.state.detail_id.clear();
         self.state.detail_artist.clear();
+        self.state.detail_artist_parts.clear();
         self.state.detail_count.clear();
         self.state.detail_meta.clear();
         self.state.detail_has_cover = false;
@@ -4517,12 +4546,11 @@ impl Backend {
         // Kick off the online lookup before composing the snapshot so the
         // loading status and any cached results are shown immediately.
         self.ensure_artist_online(&selected_name);
-        let selected_key = artist_group_key(&selected_name);
         let mut indices: Vec<usize> = self
             .library
             .iter()
             .enumerate()
-            .filter(|(_, item)| artist_group_key(item.track.display_artist()) == selected_key)
+            .filter(|(_, item)| artist_credit_matches(&selected_name, item.track.display_artist()))
             .map(|(index, _)| index)
             .collect();
         self.sort_indices(&mut indices, SortKey::Title);
@@ -4530,7 +4558,7 @@ impl Backend {
         for &i in &indices {
             albums.insert(self.library[i].track.display_album());
         }
-        self.state.artist_name = selected_name;
+        self.state.artist_name = selected_name.clone();
         let avatar_key = artist_avatar_cache_key(&self.state.artist_name);
         let online_avatar = self
             .lua_enabled
@@ -4565,12 +4593,12 @@ impl Backend {
             .album_entries()
             .into_iter()
             .filter(|(_, album_indices, card)| {
-                artist_group_key(&card.artist) == selected_key
+                artist_credit_matches(&selected_name, &card.artist)
                     || album_indices.iter().any(|&i| {
                         let item = &self.library[i];
-                        artist_group_key(item.track.display_artist()) == selected_key
+                        artist_credit_matches(&selected_name, item.track.display_artist())
                             || (!item.album_artist.trim().is_empty()
-                                && artist_group_key(&item.album_artist) == selected_key)
+                                && artist_credit_matches(&selected_name, &item.album_artist))
                     })
             })
             .take(MAX_ALBUM_CARDS)
@@ -5008,6 +5036,7 @@ impl Backend {
         self.state.current_id = track.id.clone();
         self.state.current_title = track.title.clone();
         self.state.current_artist = track.display_artist().to_string();
+        self.state.current_artist_parts = artist_credit_parts(&self.state.current_artist);
         self.state.current_album = track.display_album().to_string();
         self.state.playing = playing;
         self.state.progress = 0;
@@ -5712,10 +5741,9 @@ impl Backend {
         }
         let generation = self.artist_online_generation;
         let artist = artist.to_string();
-        let selected_key = artist_group_key(&artist);
         let mut link_hints: Vec<ArtistLinkHint> = Vec::new();
         for item in &self.library {
-            if artist_group_key(item.track.display_artist()) != selected_key {
+            if !artist_credit_matches(&artist, item.track.display_artist()) {
                 continue;
             }
             let Some(link) = self.persist.local_online_links.get(&item.track.id) else {
@@ -5739,16 +5767,44 @@ impl Backend {
         self.state.artist_online_status = "正在加载在线来源…".into();
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
+        let cover_gateways = gateways.clone();
         let spawned = thread::Builder::new()
             .name("lilt-artist-online".into())
             .spawn(move || {
                 let outcome = run_artist_online_worker(gateways, artist, link_hints);
+                let cover_jobs: Vec<ArtistAlbumCoverJob> = outcome
+                    .albums
+                    .iter()
+                    .filter_map(|album| {
+                        let url = album.cover_url.as_ref()?;
+                        if album.cover_path.is_some()
+                            || artist_album_cover_path(&album.plugin_id, &album.remote_id).is_some()
+                        {
+                            return None;
+                        }
+                        Some(ArtistAlbumCoverJob {
+                            album_id: album.id.clone(),
+                            plugin_id: album.plugin_id.clone(),
+                            remote_id: album.remote_id.clone(),
+                            url: url.clone(),
+                        })
+                    })
+                    .collect();
                 let _ = tx.send(OnlineTaskResult::Artist {
                     generation,
                     outcome,
                 });
-                if let Some(wake) = wake {
+                if let Some(wake) = &wake {
                     wake();
+                }
+                if !cover_jobs.is_empty() {
+                    run_artist_album_cover_worker(
+                        cover_gateways,
+                        generation,
+                        cover_jobs,
+                        tx.clone(),
+                        wake.clone(),
+                    );
                 }
             });
         if let Err(error) = spawned {
@@ -6493,6 +6549,55 @@ impl Backend {
                     return;
                 }
                 self.apply_artist_online(outcome);
+            }
+            OnlineTaskResult::ArtistAlbumCovers {
+                generation,
+                album_ids,
+            } => {
+                if generation != self.artist_online_generation || !self.lua_enabled {
+                    return;
+                }
+                let mut changed = false;
+                for album_id in album_ids {
+                    let Some(album) = self
+                        .artist_online_albums
+                        .iter_mut()
+                        .find(|album| album.id == album_id)
+                    else {
+                        continue;
+                    };
+                    if album.cover_path.is_none() {
+                        album.cover_path =
+                            artist_album_cover_path(&album.plugin_id, &album.remote_id);
+                    }
+                    let Some(path) = album.cover_path.clone() else {
+                        continue;
+                    };
+                    changed = true;
+                    if let Some(info) = self
+                        .online_album_info
+                        .as_mut()
+                        .filter(|info| info.id == album_id)
+                    {
+                        info.cover_path = Some(path.clone());
+                    }
+                    if self.state.page == Page::Album && self.state.detail_id == album_id {
+                        self.state.detail_cover = MediaSource::file(&path);
+                        self.state.detail_has_cover = true;
+                    }
+                }
+                if changed {
+                    self.state.artist_online_albums = self
+                        .artist_online_albums
+                        .iter()
+                        .map(online_album_card)
+                        .collect();
+                    self.state.has_artist_online_albums =
+                        !self.state.artist_online_albums.is_empty();
+                    if self.state.page == Page::Artist || self.state.page == Page::Album {
+                        self.rebuild_view();
+                    }
+                }
             }
             OnlineTaskResult::AlbumSongs {
                 generation,
@@ -9013,6 +9118,28 @@ fn save_artist_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
     save_cover_file("artist_online", key, data)
 }
 
+fn artist_album_cover_key(plugin_id: &str, remote_id: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    plugin_id.hash(&mut hasher);
+    remote_id.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn artist_album_cover_path(plugin_id: &str, remote_id: &str) -> Option<PathBuf> {
+    find_cover_file(
+        "online_album",
+        &artist_album_cover_key(plugin_id, remote_id),
+    )
+}
+
+fn save_artist_album_cover(plugin_id: &str, remote_id: &str, data: &[u8]) -> Option<PathBuf> {
+    save_cover_file(
+        "online_album",
+        &artist_album_cover_key(plugin_id, remote_id),
+        data,
+    )
+}
+
 fn local_online_lyric_path(key: &str) -> PathBuf {
     data_dir()
         .join("lyrics")
@@ -9530,6 +9657,13 @@ fn online_album_from_item(
         .get("songCount")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let cover_url = ["coverUrl", "cover_url", "picUrl"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_string);
+    let cover_path = artist_album_cover_path(plugin_id, remote_id);
     Some(OnlineArtistAlbum {
         id: format!("{plugin_id}:album:{remote_id}"),
         remote_id: remote_id.to_string(),
@@ -9538,6 +9672,8 @@ fn online_album_from_item(
         title,
         artist,
         song_count,
+        cover_url,
+        cover_path,
     })
 }
 
@@ -9587,6 +9723,10 @@ fn pick_online_album(
 }
 
 fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
+    let cover = album
+        .cover_path
+        .clone()
+        .or_else(|| artist_album_cover_path(&album.plugin_id, &album.remote_id));
     AlbumCard {
         id: album.id.clone(),
         title: album.title.clone(),
@@ -9596,8 +9736,11 @@ fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
         } else {
             String::new()
         },
-        cover: MediaSource::new(""),
-        has_cover: false,
+        cover: cover
+            .as_ref()
+            .map(MediaSource::file)
+            .unwrap_or_else(|| MediaSource::new("")),
+        has_cover: cover.is_some(),
         online: true,
         source: album.source_name.clone(),
     }
@@ -9653,22 +9796,29 @@ fn push_artist_query(queries: &mut Vec<String>, text: &str) {
 
 fn push_artist_credit_queries(queries: &mut Vec<String>, segment: &str) {
     push_artist_query(queries, segment);
-    for part in han_artist_parts(segment) {
+    for part in space_artist_parts(segment) {
         push_artist_query(queries, &part);
     }
 }
 
 /// Space-joined credits whose parts are all Han names list separate artists.
-/// A single name that merely contains a space is left alone.
-fn han_artist_parts(segment: &str) -> Vec<String> {
+/// Two-token credits mixing a Chinese name and a Latin name (for example
+/// "张杰 HOYO-MiX") also list separate artists. A single name that merely
+/// contains a space ("Taylor Swift") is left alone.
+fn space_artist_parts(segment: &str) -> Vec<String> {
     let tokens: Vec<&str> = segment.split_whitespace().collect();
     if !(2..=4).contains(&tokens.len()) {
         return Vec::new();
     }
-    if tokens
+    let all_han = tokens
         .iter()
-        .all(|token| token.chars().count() >= 2 && token.chars().all(is_han_char))
-    {
+        .all(|token| token.chars().count() >= 2 && token.chars().all(is_han_char));
+    let mixed_pair = tokens.len() == 2
+        && tokens.iter().any(|token| token.chars().any(is_han_char))
+        && tokens
+            .iter()
+            .any(|token| token.chars().any(|ch| ch.is_ascii_alphabetic()));
+    if all_han || mixed_pair {
         tokens.into_iter().map(str::to_string).collect()
     } else {
         Vec::new()
@@ -9684,6 +9834,94 @@ fn is_han_char(ch: char) -> bool {
             | 0x20000..=0x2EBEF
             | 0x30000..=0x323AF
     )
+}
+
+fn is_artist_credit_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '，' | '、' | '/' | '／' | '&' | '＆' | ';' | '；' | '|' | '｜'
+    )
+}
+
+/// Split an artist credit on explicit collaboration separators while keeping
+/// the separator glyph for display.
+fn artist_credit_segments(text: &str) -> Vec<(String, Option<char>)> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if is_artist_credit_separator(ch) {
+            let segment = current.trim();
+            if !segment.is_empty() {
+                segments.push((segment.to_string(), Some(ch)));
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let segment = current.trim();
+    if !segment.is_empty() {
+        segments.push((segment.to_string(), None));
+    }
+    segments
+}
+
+/// Display segments for an artist credit. Each name is a clickable part that
+/// opens that individual artist; the separators between names are not
+/// clickable.
+fn artist_credit_parts(text: &str) -> Vec<ArtistCreditPart> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut push_part = |text: &str, artist: &str, clickable: bool| {
+        let id = format!("artist-credit-{}", parts.len());
+        parts.push(ArtistCreditPart {
+            id,
+            text: text.to_string(),
+            artist: artist.to_string(),
+            clickable,
+        });
+    };
+    for (segment, separator) in artist_credit_segments(text) {
+        let names = space_artist_parts(&segment);
+        let names = if names.is_empty() {
+            vec![segment]
+        } else {
+            names
+        };
+        for name in &names {
+            push_part(name, name, true);
+        }
+        if let Some(separator) = separator {
+            let glyph = match separator {
+                '/' | '／' => "/",
+                '&' | '＆' => "&",
+                ',' | '，' => ",",
+                '、' => "、",
+                ';' | '；' => ";",
+                '|' | '｜' => "|",
+                _ => "",
+            };
+            if !glyph.is_empty() {
+                push_part(glyph, "", false);
+            }
+        }
+    }
+    parts
+}
+
+/// Whether `credit` credits `selected` as one of its artists. A single artist
+/// page therefore includes collaborations that list that artist.
+fn artist_credit_matches(selected: &str, credit: &str) -> bool {
+    let selected = selected.trim();
+    let credit = credit.trim();
+    if selected.is_empty() || credit.is_empty() {
+        return false;
+    }
+    artist_group_key(selected) == artist_group_key(credit)
+        || artist_name_match_score(selected, credit) > 0
 }
 
 fn artist_name_match_score(query: &str, candidate: &str) -> u8 {
@@ -9998,6 +10236,13 @@ fn run_online_album_lookup_worker(
     // Keep the id that the album page was opened with; the remote id is what
     // the gateway's albumSongs operation needs.
     album.id = placeholder.id;
+    if album.cover_path.is_none()
+        && let Some(url) = album.cover_url.clone()
+        && let Ok(bytes) =
+            runtime.download_media(&url, BTreeMap::new(), ARTIST_ALBUM_COVER_MAX_BYTES)
+    {
+        album.cover_path = save_artist_album_cover(&album.plugin_id, &album.remote_id, &bytes);
+    }
     let mut songs = Vec::new();
     fetch_album_songs(&mut runtime, &gateway, &album.remote_id, &mut songs)?;
     Ok((album, songs))
@@ -10164,6 +10409,65 @@ fn run_artist_online_worker(
         providers,
         problems,
         truncated,
+    }
+}
+
+/// Download covers for the online albums of an artist page in the background.
+/// Each batch wakes the backend so covers appear as they arrive.
+fn run_artist_album_cover_worker(
+    gateways: Vec<OnlineGateway>,
+    generation: u64,
+    jobs: Vec<ArtistAlbumCoverJob>,
+    tx: mpsc::Sender<OnlineTaskResult>,
+    wake: Option<Waker>,
+) {
+    for gateway in gateways {
+        let mine: Vec<&ArtistAlbumCoverJob> = jobs
+            .iter()
+            .filter(|job| job.plugin_id == gateway.plugin_id)
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let Ok(runtime) = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+        else {
+            continue;
+        };
+        let mut batch: Vec<String> = Vec::new();
+        for job in mine {
+            let cached = artist_album_cover_path(&job.plugin_id, &job.remote_id);
+            if cached.is_some()
+                || runtime
+                    .download_media(&job.url, BTreeMap::new(), ARTIST_ALBUM_COVER_MAX_BYTES)
+                    .ok()
+                    .and_then(|bytes| {
+                        save_artist_album_cover(&job.plugin_id, &job.remote_id, &bytes)
+                    })
+                    .is_some()
+            {
+                batch.push(job.album_id.clone());
+            }
+            if batch.len() >= 4 {
+                let _ = tx.send(OnlineTaskResult::ArtistAlbumCovers {
+                    generation,
+                    album_ids: std::mem::take(&mut batch),
+                });
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }
+            #[cfg(not(test))]
+            thread::sleep(Duration::from_millis(80));
+        }
+        if !batch.is_empty() {
+            let _ = tx.send(OnlineTaskResult::ArtistAlbumCovers {
+                generation,
+                album_ids: batch,
+            });
+            if let Some(wake) = &wake {
+                wake();
+            }
+        }
     }
 }
 
@@ -14925,6 +15229,8 @@ impl lilt::Commands for Backend {
                         title: info.song.album.clone(),
                         artist: info.song.artist.clone(),
                         song_count: 0,
+                        cover_url: info.song.cover_url.clone(),
+                        cover_path: None,
                     });
                     self.navigate(Page::Album);
                     self.page = 0;
@@ -19502,6 +19808,54 @@ mod tests {
             artist_search_queries("宇多田 ヒカル"),
             vec!["宇多田 ヒカル"]
         );
+        assert_eq!(
+            artist_search_queries("张杰 HOYO-MiX"),
+            vec!["张杰 HOYO-MiX", "张杰", "HOYO-MiX"]
+        );
+        assert_eq!(
+            artist_search_queries("张杰 / HOYO-MiX"),
+            vec!["张杰 / HOYO-MiX", "张杰", "HOYO-MiX"]
+        );
+        assert_eq!(
+            artist_search_queries("周杰伦 Jay Chou"),
+            vec!["周杰伦 Jay Chou"]
+        );
+        let parts = artist_credit_parts("张杰 / HOYO-MiX");
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].clickable);
+        assert_eq!(parts[0].text, "张杰");
+        assert_eq!(parts[0].artist, "张杰");
+        assert!(!parts[1].clickable);
+        assert_eq!(parts[1].text, "/");
+        assert!(parts[2].clickable);
+        assert_eq!(parts[2].artist, "HOYO-MiX");
+        let parts = artist_credit_parts("张杰 HOYO-MiX");
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| part.clickable));
+        assert_eq!(parts[0].artist, "张杰");
+        assert_eq!(parts[1].artist, "HOYO-MiX");
+        assert!(artist_credit_matches("张杰", "张杰 / HOYO-MiX"));
+        assert!(artist_credit_matches("HOYO-MiX", "张杰 / HOYO-MiX"));
+        assert!(artist_credit_matches("张杰 / HOYO-MiX", "张杰,HOYO-MiX"));
+        assert!(artist_credit_matches("张杰", "张杰 HOYO-MiX"));
+        assert!(!artist_credit_matches("张杰", "张杰翻唱"));
+        assert!(!artist_credit_matches("张杰", "HOYO-MiX"));
+        let album = online_album_from_item(
+            &serde_json::json!({
+                "id": "a1",
+                "title": "经过 EP",
+                "artists": [{ "name": "张杰" }, { "name": "HOYO-MiX" }],
+                "songCount": 3,
+                "coverUrl": "https://example.com/album.jpg"
+            }),
+            "test.plugin",
+            "测试网关",
+        )
+        .unwrap();
+        assert_eq!(
+            album.cover_url.as_deref(),
+            Some("https://example.com/album.jpg")
+        );
         assert!(!linked_queries_cover_credit(
             &["雨良 Amala".into()],
             &artist_search_queries("雨良 雨衣")
@@ -19545,6 +19899,92 @@ mod tests {
         assert_eq!(pick_online_artist(&unrelated, "周杰伦"), None);
         let missing = serde_json::json!({ "error": { "code": 70 } });
         assert_eq!(pick_online_artist(&missing, "周杰伦"), None);
+    }
+
+    #[test]
+    fn single_artist_page_includes_collaborations_without_mixing_other_artists() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let mut solo = test_track("solo-zhang", "Solo Zhang");
+        solo.artist = "张杰".into();
+        solo.album = "张杰专辑".into();
+        let mut collab = test_track("collab-zhang-hoyo", "经过");
+        collab.artist = "张杰 / HOYO-MiX".into();
+        collab.album = "经过 EP".into();
+        let mut hoyo = test_track("solo-hoyo", "Hoyo Solo");
+        hoyo.artist = "HOYO-MiX".into();
+        hoyo.album = "星穹专辑".into();
+        let mut lookalike = test_track("lookalike", "Cover");
+        lookalike.artist = "张杰翻唱".into();
+        lookalike.album = "翻唱".into();
+        backend.library = vec![
+            test_indexed(solo),
+            test_indexed(collab),
+            test_indexed(hoyo),
+            test_indexed(lookalike),
+        ];
+        backend.by_id = backend
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+
+        backend.selected_artist = "张杰".into();
+        backend.artist_online_requested = "张杰".into();
+        backend.build_artist_detail();
+        let titles: Vec<&str> = backend
+            .filtered
+            .iter()
+            .map(|&index| backend.library[index].track.title.as_str())
+            .collect();
+        assert!(titles.contains(&"Solo Zhang"));
+        assert!(titles.contains(&"经过"));
+        assert!(!titles.contains(&"Cover"));
+        assert!(!titles.contains(&"Hoyo Solo"));
+        let albums: Vec<&str> = backend
+            .state
+            .albums
+            .iter()
+            .map(|album| album.title.as_str())
+            .collect();
+        assert!(albums.contains(&"张杰专辑"));
+        assert!(albums.contains(&"经过 EP"));
+        assert!(!albums.contains(&"翻唱"));
+        assert!(!albums.contains(&"星穹专辑"));
+
+        let collab_card = backend
+            .state
+            .albums
+            .iter()
+            .find(|album| album.title == "经过 EP")
+            .unwrap();
+        backend.selected_album = collab_card.id.clone();
+        backend.build_album_detail();
+        assert_eq!(backend.state.detail_artist, "张杰 / HOYO-MiX");
+        let parts: Vec<&str> = backend
+            .state
+            .detail_artist_parts
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect();
+        assert_eq!(parts, vec!["张杰", "/", "HOYO-MiX"]);
+        assert!(backend.state.detail_artist_parts[0].clickable);
+        assert!(!backend.state.detail_artist_parts[1].clickable);
+        assert!(backend.state.detail_artist_parts[2].clickable);
+
+        backend.selected_artist = "HOYO-MiX".into();
+        backend.artist_online_requested = "HOYO-MiX".into();
+        backend.build_artist_detail();
+        let titles: Vec<&str> = backend
+            .filtered
+            .iter()
+            .map(|&index| backend.library[index].track.title.as_str())
+            .collect();
+        assert!(titles.contains(&"Hoyo Solo"));
+        assert!(titles.contains(&"经过"));
+        assert!(!titles.contains(&"Solo Zhang"));
+        assert!(!titles.contains(&"Cover"));
     }
 
     #[test]
@@ -19840,6 +20280,8 @@ return {
                 title: "最伟大的作品".into(),
                 artist: "周杰伦".into(),
                 song_count: 12,
+                cover_url: None,
+                cover_path: None,
             }],
             avatar: None,
             providers: 1,
@@ -20022,6 +20464,8 @@ return {
             title: "Vessels 2.0".into(),
             artist: "STARSET".into(),
             song_count: 0,
+            cover_url: None,
+            cover_path: None,
         };
 
         let (album, songs) = run_online_album_lookup_worker(gateway, placeholder.clone()).unwrap();
@@ -20223,6 +20667,8 @@ return {
             title: "最伟大的作品".into(),
             artist: "周杰伦".into(),
             song_count: 2,
+            cover_url: None,
+            cover_path: None,
         };
         backend.artist_online_albums = vec![album.clone()];
         <Backend as lilt::Commands>::open_album(&mut backend, album.id.clone()).unwrap();

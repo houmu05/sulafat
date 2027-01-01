@@ -2500,7 +2500,17 @@ pub fn album_detail_page(app: lilt::Client) -> impl View {
                             Column(gap: 10) {
                                 Text(content: tr! { "zh-Hans" => "专辑", "en" => "Album" }, style: caption, color: accent)
                                 Text(content: app.detail_title, style: large_title, font_size: 40, bold: true, lines: 2)
-                                Text(content: app.detail_artist, style: headline)
+                                Flow(gap: 5) {
+                                    ForEach(items: app.detail_artist_parts, key: id) |part| {
+                                        if part.clickable {
+                                            Button(id: album_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: part.artist }, variant: infolink) {
+                                                Text(content: part.text, style: headline, color: accent, lines: 1)
+                                            } => app.open_artist(part.artist)
+                                        } else {
+                                            Text(content: part.text, style: headline, emphasis: secondary, lines: 1)
+                                        }
+                                    }
+                                }
                                 Text(content: app.detail_meta, style: caption, emphasis: secondary)
                                 if !app.detail_is_online {
                                     Row(gap: 10, align: center, padding_y: 4) {
@@ -2528,7 +2538,17 @@ pub fn album_detail_page(app: lilt::Client) -> impl View {
                                 Column(gap: 6) {
                                     Text(content: tr! { "zh-Hans" => "专辑", "en" => "Album" }, style: caption, color: accent)
                                     Text(content: app.detail_title, style: title2, font_size: 26, bold: true, lines: 2)
-                                    Text(content: app.detail_artist, style: body, emphasis: secondary, lines: 1)
+                                    Flow(gap: 4) {
+                                        ForEach(items: app.detail_artist_parts, key: id) |part| {
+                                            if part.clickable {
+                                                Button(id: album_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: part.artist }, variant: infolink) {
+                                                    Text(content: part.text, style: body, color: accent, lines: 1)
+                                                } => app.open_artist(part.artist)
+                                            } else {
+                                                Text(content: part.text, style: body, emphasis: secondary, lines: 1)
+                                            }
+                                        }
+                                    }
                                     Text(content: app.detail_meta, style: caption, emphasis: secondary)
                                 }
                             }
@@ -2781,9 +2801,17 @@ pub fn now_info(app: lilt::Client) -> impl View {
             Text(content: app.current_title, style: title, font_size: 36, line_height: 44, bold: true, lines: 2)
             Flow(gap: 6) {
                 if app.current_artist != "" {
-                    Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: infolink) {
-                        Text(content: app.current_artist, style: body, font_size: 19, color: accent, lines: 1)
-                    } => app.open_artist(app.current_artist)
+                    Flow(gap: 5) {
+                        ForEach(items: app.current_artist_parts, key: id) |part| {
+                            if part.clickable {
+                                Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: part.artist }, variant: infolink) {
+                                    Text(content: part.text, style: body, font_size: 19, color: accent, lines: 1)
+                                } => app.open_artist(part.artist)
+                            } else {
+                                Text(content: part.text, style: body, font_size: 19, emphasis: secondary, lines: 1)
+                            }
+                        }
+                    }
                 }
                 if app.current_album != "" {
                     Row(gap: 6, align: center) {
@@ -2807,9 +2835,17 @@ pub fn now_info_large(app: lilt::Client) -> impl View {
             Text(content: app.current_title, style: title, font_size: 50, line_height: 60, bold: true, lines: 2)
             Flow(gap: 8) {
                 if app.current_artist != "" {
-                    Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: infolink) {
-                        Text(content: app.current_artist, style: body, font_size: 26, color: accent, lines: 1)
-                    } => app.open_artist(app.current_artist)
+                    Flow(gap: 6) {
+                        ForEach(items: app.current_artist_parts, key: id) |part| {
+                            if part.clickable {
+                                Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: part.artist }, variant: infolink) {
+                                    Text(content: part.text, style: body, font_size: 26, color: accent, lines: 1)
+                                } => app.open_artist(part.artist)
+                            } else {
+                                Text(content: part.text, style: body, font_size: 26, emphasis: secondary, lines: 1)
+                            }
+                        }
+                    }
                 }
                 if app.current_album != "" {
                     Row(gap: 8, align: center) {
@@ -2833,9 +2869,17 @@ pub fn now_info_compact(app: lilt::Client) -> impl View {
             Text(content: app.current_title, style: title, font_size: 28, line_height: 36, bold: true, lines: 2)
             Flow(gap: 6) {
                 if app.current_artist != "" {
-                    Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: app.current_artist }, variant: infolink) {
-                        Text(content: app.current_artist, style: body, font_size: 17, color: accent, lines: 1)
-                    } => app.open_artist(app.current_artist)
+                    Flow(gap: 4) {
+                        ForEach(items: app.current_artist_parts, key: id) |part| {
+                            if part.clickable {
+                                Button(id: now_open_artist, label: tr! { "zh-Hans" => "查看艺术家：{artist}", "en" => "Open artist: {artist}"; artist: part.artist }, variant: infolink) {
+                                    Text(content: part.text, style: body, font_size: 17, color: accent, lines: 1)
+                                } => app.open_artist(part.artist)
+                            } else {
+                                Text(content: part.text, style: body, font_size: 17, emphasis: secondary, lines: 1)
+                            }
+                        }
+                    }
                 }
                 if app.current_album != "" {
                     Row(gap: 6, align: center) {
