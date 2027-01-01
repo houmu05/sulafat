@@ -269,6 +269,21 @@ impl RemotePlaylistTrack {
             cover_url: self.cover_url.clone(),
         }
     }
+
+    fn to_track(&self) -> Track {
+        Track {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration_ms: self.duration_ms,
+            origin: TrackOrigin::Remote {
+                plugin: self.plugin_id.clone(),
+                provider: self.provider.clone(),
+                item_id: self.remote_id.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -702,8 +717,9 @@ struct Persist {
     /// favorite sync matching).
     #[serde(default)]
     local_online_links: HashMap<String, LocalOnlineLink>,
-    /// Local playback queue restored across sessions. Online cache-only
-    /// entries are not persisted.
+    /// Playback queue restored across sessions. Remote-playlist entries are
+    /// kept and re-resolved through their Lua gateway; one-off online
+    /// cache-only entries are not persisted.
     #[serde(default)]
     queue_tracks: Vec<Track>,
     #[serde(default)]
@@ -3096,9 +3112,10 @@ impl Backend {
             .unwrap_or(0);
     }
 
-    /// Mirror the local-library part of the queue into persisted state.
-    /// Online cache-only entries are intentionally dropped so they never
-    /// resume across restarts.
+    /// Mirror the queue into persisted state. Local-library tracks and
+    /// remote-playlist entries (which re-resolve through their Lua gateway on
+    /// demand) are kept; one-off online cache-only entries are dropped so
+    /// they never resume across restarts.
     fn sync_queue_snapshot(&mut self, touch: bool) -> bool {
         let current = self.queue.current_index();
         let mut tracks = Vec::new();
@@ -3111,7 +3128,9 @@ impl Backend {
             .zip(self.queue.origins().iter().copied())
             .enumerate()
         {
-            if !self.by_id.contains_key(&track.id) {
+            let persistable = self.by_id.contains_key(&track.id)
+                || matches!(&track.origin, TrackOrigin::Remote { .. });
+            if !persistable {
                 continue;
             }
             if Some(index) == current {
@@ -4859,6 +4878,77 @@ impl Backend {
         if let Some(index) = self.queue.current_index() {
             self.queue_page = index / QUEUE_PAGE_SIZE;
         }
+        match &track.origin {
+            TrackOrigin::Local { path } => {
+                let path = path.clone();
+                self.load_local_track(track, &path, playing, cancel_online_play)
+            }
+            TrackOrigin::Remote {
+                plugin,
+                provider,
+                item_id,
+            } => {
+                let song = self.online_song_for_queue_track(&track, plugin, provider, item_id);
+                self.refresh_queue_rows();
+                self.play_online_song(song, playing, 0)
+            }
+        }
+    }
+
+    /// Resolve a queued remote track to the metadata needed by the Lua
+    /// gateway. The queue entry itself only persists the composite id,
+    /// provider fields and display metadata, so prefer richer cached sources
+    /// when they are available and otherwise rebuild the same shape.
+    fn online_song_for_queue_track(
+        &self,
+        track: &Track,
+        plugin_id: &str,
+        provider: &str,
+        item_id: &str,
+    ) -> OnlineSong {
+        if let Some(info) = self.online_track_cache.get(&track.id) {
+            return info.song.clone();
+        }
+        if let Some(song) = self
+            .persist
+            .remote_playlists
+            .iter()
+            .flat_map(|playlist| playlist.tracks.iter())
+            .find(|item| item.id == track.id)
+            .map(RemotePlaylistTrack::to_song)
+        {
+            return song;
+        }
+        if let Some(song) = self
+            .online_songs
+            .iter()
+            .chain(self.artist_online_songs.iter())
+            .chain(self.online_album_songs.iter())
+            .find(|song| song.id == track.id)
+        {
+            return song.clone();
+        }
+        OnlineSong {
+            id: track.id.clone(),
+            remote_id: item_id.to_string(),
+            plugin_id: plugin_id.to_string(),
+            provider: provider.to_string(),
+            source_name: self.provider_display_name(plugin_id),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration_ms: track.duration_ms,
+            cover_url: None,
+        }
+    }
+
+    fn load_local_track(
+        &mut self,
+        track: Track,
+        path: &str,
+        playing: bool,
+        cancel_online_play: bool,
+    ) -> Result<(), CommandError> {
         // Replaying the same online track must keep its in-flight cover/lyrics
         // worker valid; switching to any other track cancels it.
         let same_online_track =
@@ -4868,12 +4958,6 @@ impl Backend {
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
         }
         self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
-        let TrackOrigin::Local { path } = &track.origin else {
-            return Err(CommandError::new(
-                "remote_unavailable",
-                "在线曲目解析器尚未接入",
-            ));
-        };
         let Some(audio) = &self.audio else {
             return Err(CommandError::new(
                 "no_audio",
@@ -4887,7 +4971,7 @@ impl Backend {
         } else {
             PathBuf::from(path)
         };
-        let stream_gate = self.stream_gates.get(path.as_str()).cloned();
+        let stream_gate = self.stream_gates.get(path).cloned();
         self.base_position_ms = 0;
         self.current_duration_ms = track.duration_ms;
         self.current_play_completed = false;
@@ -4901,7 +4985,7 @@ impl Backend {
         }
         let loaded = if let Some(gate) = stream_gate {
             if gate.snapshot().complete {
-                self.stream_gates.remove(path.as_str());
+                self.stream_gates.remove(path);
                 audio.load(&audio_path, 0)
             } else {
                 audio.load_stream(&audio_path, 0, gate)
@@ -6894,20 +6978,45 @@ impl Backend {
         };
         let track_id = audio.song.id.clone();
         self.online_track_cache.insert(track_id.clone(), info);
-        let track = Track {
+        // A remote playlist queues all of its songs up front. Its current
+        // entry keeps the Remote origin so next/previous and persistence can
+        // re-resolve through the Lua gateway; resolving audio must not replace
+        // that queue with a single AutoQueue item.
+        let queued_track = self
+            .queue
+            .current()
+            .filter(|track| {
+                track.id == audio.song.id
+                    && matches!(
+                        &track.origin,
+                        TrackOrigin::Remote {
+                            plugin,
+                            provider,
+                            item_id,
+                        } if plugin == &audio.song.plugin_id
+                            && provider == &audio.song.provider
+                            && item_id == &audio.song.remote_id
+                    )
+            })
+            .cloned();
+        let track = queued_track.clone().unwrap_or_else(|| Track {
             id: track_id,
             title: audio.song.title.clone(),
             artist: audio.song.artist.clone(),
             album: audio.song.album.clone(),
             duration_ms: audio.song.duration_ms,
-            origin: TrackOrigin::Local { path: audio.path },
-        };
+            origin: TrackOrigin::Local {
+                path: audio.path.clone(),
+            },
+        });
         let playing = audio.playing;
         let resume_ms = audio.resume_ms;
-        self.queue
-            .replace_with_origin(vec![track], QueueOrigin::AutoQueue, 0);
-        self.save_queue_state(false);
-        match self.load_track(playing, false) {
+        if queued_track.is_none() {
+            self.queue
+                .replace_with_origin(vec![track.clone()], QueueOrigin::AutoQueue, 0);
+            self.save_queue_state(false);
+        }
+        match self.load_local_track(track, &audio.path, playing, false) {
             Ok(()) => {
                 if resume_ms > 0 {
                     let target = resume_ms.min(self.current_duration_ms);
@@ -7125,6 +7234,27 @@ impl Backend {
                 "lua_disabled",
                 "先在设置中启用 Lua 插件并安装在线音乐插件，再播放在线歌曲",
             ));
+        }
+        // Clicking a row in a remote playlist should play that playlist, not
+        // just the one row: queue every cached song and start at the clicked
+        // index so next/previous stay inside the playlist.
+        if self.state.page == Page::PlaylistDetail
+            && self.state.playlist_remote
+            && let Some(start) = self
+                .remote_playlist_songs
+                .iter()
+                .position(|track| track.id == id)
+        {
+            let tracks: Vec<Track> = self
+                .remote_playlist_songs
+                .iter()
+                .map(RemotePlaylistTrack::to_track)
+                .collect();
+            self.queue
+                .replace_with_origin(tracks, QueueOrigin::PlaylistPlayback, start);
+            self.save_queue_state(true);
+            self.refresh_queue_rows();
+            return self.load_current();
         }
         // Online rows can come from search results, an artist page or an
         // online album detail; each keeps its own list so a search does not
@@ -13609,6 +13739,46 @@ impl Backend {
             bern::window::open("exit_prompt");
         }
     }
+
+    /// Replace the queue with every cached song of a remote playlist, in
+    /// playlist order, starting at its first song. The caller resolves the
+    /// current entry through `load_current`, which dispatches Remote tracks
+    /// to the Lua gateway.
+    fn queue_remote_playlist(&mut self, id: &str) -> Result<(), CommandError> {
+        if !self.lua_enabled {
+            return Err(CommandError::new(
+                "lua_disabled",
+                "先在设置中启用 Lua 插件并安装在线音乐插件，再播放在线歌曲",
+            ));
+        }
+        let Some(playlist) = self
+            .persist
+            .remote_playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+        else {
+            return Err(CommandError::new(
+                "unknown_playlist",
+                "没有找到这个远程歌单",
+            ));
+        };
+        if playlist.tracks.is_empty() {
+            return Err(CommandError::new(
+                "playlist_empty",
+                "这个远程歌单还没有缓存的歌曲",
+            ));
+        }
+        let tracks: Vec<Track> = playlist
+            .tracks
+            .iter()
+            .map(RemotePlaylistTrack::to_track)
+            .collect();
+        self.queue
+            .replace_with_origin(tracks, QueueOrigin::PlaylistPlayback, 0);
+        self.save_queue_state(true);
+        self.refresh_queue_rows();
+        Ok(())
+    }
 }
 
 impl lilt::Engine for Backend {
@@ -14536,11 +14706,8 @@ impl lilt::Commands for Backend {
 
     fn play_first(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
-        if self.state.page == Page::PlaylistDetail
-            && self.state.playlist_remote
-            && let Some(track) = self.remote_playlist_songs.first().cloned()
-        {
-            return self.play_online_song(track.to_song(), true, 0);
+        if self.state.page == Page::PlaylistDetail && self.state.playlist_remote {
+            return self.play_remote_playlist(self.selected_playlist.clone());
         }
         if self.state.page == Page::Library
             && self.state.library_tab == LibraryTab::Favorites
@@ -14874,21 +15041,8 @@ impl lilt::Commands for Backend {
 
     fn play_remote_playlist(&mut self, id: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let Some(track) = self
-            .persist
-            .remote_playlists
-            .iter()
-            .find(|playlist| playlist.id == id)
-            .and_then(|playlist| playlist.tracks.first())
-            .cloned()
-        else {
-            return Err(CommandError::new(
-                "playlist_empty",
-                "这个远程歌单还没有缓存的歌曲",
-            ));
-        };
-        let song = track.to_song();
-        self.play_online_song(song, true, 0)
+        self.queue_remote_playlist(&id)?;
+        self.load_current()
     }
 
     fn rename_playlist(&mut self, id: String, name: String) -> Result<(), CommandError> {
@@ -18908,6 +19062,37 @@ mod tests {
         }
     }
 
+    fn test_remote_playlist(id: &str, name: &str, count: usize) -> RemotePlaylistRecord {
+        let now = now_secs();
+        let mut playlist = RemotePlaylistRecord {
+            id: remote_playlist_id("test.remote.alpha", "alpha", id),
+            remote_id: id.into(),
+            plugin_id: "test.remote.alpha".into(),
+            provider: "alpha".into(),
+            source_name: "Alpha Music".into(),
+            name: name.into(),
+            song_count: count as u64,
+            tracks_synced_at: now,
+            synced_at: now,
+            ..RemotePlaylistRecord::default()
+        };
+        for index in 0..count {
+            playlist.tracks.push(RemotePlaylistTrack {
+                id: format!("test.remote.alpha:song:song-{index}"),
+                remote_id: format!("song-{index}"),
+                plugin_id: "test.remote.alpha".into(),
+                provider: "alpha".into(),
+                source_name: "Alpha Music".into(),
+                title: format!("Song {index}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 1000 + index as u64,
+                cover_url: Some(format!("https://example.test/cover-{index}.jpg")),
+            });
+        }
+        playlist
+    }
+
     fn test_indexed(track: Track) -> IndexedTrack {
         let fields = search_fields(&track.title, &track.artist, &track.album);
         IndexedTrack {
@@ -19033,10 +19218,8 @@ mod tests {
             .map(|(index, item)| (item.track.id.clone(), index))
             .collect();
         let mut online = test_track("remote-only", "Remote");
-        online.origin = TrackOrigin::Remote {
-            plugin: "test".into(),
-            provider: "test".into(),
-            item_id: "remote-only".into(),
+        online.origin = TrackOrigin::Local {
+            path: "cache/remote-only.bin".into(),
         };
         backend.queue.replace_with_origins(
             vec![
@@ -22292,5 +22475,202 @@ return {
             "pruning stale favorites must be idempotent"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_playlist_playback_queues_all_songs_and_advances_through_them() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        let playlist = test_remote_playlist("list-1", "List One", 3);
+        let playlist_id = playlist.id.clone();
+        backend.persist.remote_playlists.push(playlist);
+        backend.queue_remote_playlist(&playlist_id).unwrap();
+
+        assert_eq!(backend.queue.len(), 3);
+        assert_eq!(backend.queue.current_index(), Some(0));
+        assert_eq!(backend.queue.current().unwrap().title, "Song 0");
+        assert_eq!(backend.queue.origins(), &[QueueOrigin::PlaylistPlayback; 3]);
+        assert!(matches!(
+            &backend.queue.current().unwrap().origin,
+            TrackOrigin::Remote { plugin, provider, item_id }
+                if plugin == "test.remote.alpha" && provider == "alpha" && item_id == "song-0"
+        ));
+        assert_eq!(backend.state.queue_rows.len(), 3);
+        assert_eq!(backend.state.queue_count, "3 首");
+        assert_eq!(backend.persist.queue_tracks.len(), 3);
+        assert_eq!(backend.persist.queue_current, Some(0));
+        assert_eq!(
+            backend.persist.queue_origins,
+            vec![QueueOrigin::PlaylistPlayback; 3]
+        );
+
+        let next = backend.queue.next_index(true).unwrap();
+        assert_eq!(next, 1);
+        let next_track = backend.queue.current().unwrap().clone();
+        let resolved = backend.online_song_for_queue_track(
+            &next_track,
+            "test.remote.alpha",
+            "alpha",
+            "song-1",
+        );
+        assert_eq!(resolved.remote_id, "song-1");
+        assert_eq!(resolved.title, "Song 1");
+        assert_eq!(resolved.source_name, "Alpha Music");
+        assert_eq!(
+            resolved.cover_url.as_deref(),
+            Some("https://example.test/cover-1.jpg")
+        );
+
+        // Remote queue entries survive a restart and can still resolve through
+        // the cached remote-playlist metadata.
+        let mut restored = Backend::default();
+        restored.initialized = true;
+        restored.persist = backend.persist.clone();
+        restored.restore_queue_from_persist();
+        assert_eq!(restored.queue.len(), 3);
+        assert_eq!(restored.queue.current_index(), Some(0));
+        assert_eq!(
+            restored.queue.origins(),
+            &[QueueOrigin::PlaylistPlayback; 3]
+        );
+        assert!(matches!(
+            &restored.queue.current().unwrap().origin,
+            TrackOrigin::Remote { item_id, .. } if item_id == "song-0"
+        ));
+        let restored_song = restored.online_song_for_queue_track(
+            restored.queue.current().unwrap(),
+            "test.remote.alpha",
+            "alpha",
+            "song-0",
+        );
+        assert_eq!(restored_song.remote_id, "song-0");
+        assert_eq!(restored_song.album, "Album");
+
+        // Without cached playlist metadata the Remote origin still carries
+        // everything needed to rebuild the gateway request.
+        backend.persist.remote_playlists.clear();
+        let fallback = backend.online_song_for_queue_track(
+            &next_track,
+            "test.remote.alpha",
+            "alpha",
+            "song-1",
+        );
+        assert_eq!(fallback.id, next_track.id);
+        assert_eq!(fallback.remote_id, "song-1");
+        assert_eq!(fallback.plugin_id, "test.remote.alpha");
+        assert_eq!(fallback.provider, "alpha");
+        assert_eq!(fallback.title, "Song 1");
+        assert_eq!(fallback.source_name, "test.remote.alpha");
+        assert_eq!(fallback.cover_url, None);
+    }
+
+    #[test]
+    fn clicking_a_remote_playlist_row_queues_the_playlist_at_that_song() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        let playlist = test_remote_playlist("list-2", "List Two", 3);
+        let playlist_id = playlist.id.clone();
+        backend.remote_playlist_songs = playlist.tracks.clone();
+        backend.persist.remote_playlists.push(playlist.clone());
+        backend.selected_playlist = playlist_id;
+        backend.state.page = Page::PlaylistDetail;
+        backend.state.playlist_remote = true;
+
+        let result = <Backend as lilt::Commands>::play_online_track(
+            &mut backend,
+            playlist.tracks[1].id.clone(),
+        );
+        // No Lua gateway is registered in this fixture, so starting audio
+        // fails after the queue has been shaped like the playlist.
+        assert!(result.is_err());
+        assert_eq!(backend.queue.len(), 3);
+        assert_eq!(backend.queue.current_index(), Some(1));
+        assert_eq!(backend.queue.current().unwrap().title, "Song 1");
+        assert_eq!(backend.queue.origins(), &[QueueOrigin::PlaylistPlayback; 3]);
+    }
+
+    #[test]
+    fn resolving_audio_keeps_a_remote_playlist_queue_and_limits_single_tracks() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        let playlist = test_remote_playlist("list-3", "List Three", 2);
+        let playlist_id = playlist.id.clone();
+        let current_song = playlist.tracks[0].to_song();
+        backend.persist.remote_playlists.push(playlist);
+        backend.queue_remote_playlist(&playlist_id).unwrap();
+
+        backend.apply_online_audio(OnlinePlayAudio {
+            song: current_song,
+            source_name: "Alpha Music".into(),
+            actual_quality: "320k".into(),
+            path: "cache/song-0.mp3".into(),
+            playing: true,
+            resume_ms: 0,
+            stream_gate: None,
+            lease: None,
+        });
+        assert_eq!(backend.queue.len(), 2);
+        assert_eq!(backend.queue.current_index(), Some(0));
+        assert_eq!(backend.queue.origins(), &[QueueOrigin::PlaylistPlayback; 2]);
+        assert!(matches!(
+            &backend.queue.current().unwrap().origin,
+            TrackOrigin::Remote { item_id, .. } if item_id == "song-0"
+        ));
+
+        // A one-off online song (not the current queued remote entry) still
+        // replaces the queue with its single AutoQueue cache track.
+        backend.apply_online_audio(OnlinePlayAudio {
+            song: OnlineSong {
+                id: "test.remote.alpha:song:other".into(),
+                remote_id: "other".into(),
+                plugin_id: "test.remote.alpha".into(),
+                provider: "alpha".into(),
+                source_name: "Alpha Music".into(),
+                title: "Other".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 1000,
+                cover_url: None,
+            },
+            source_name: "Alpha Music".into(),
+            actual_quality: "320k".into(),
+            path: "cache/other.mp3".into(),
+            playing: true,
+            resume_ms: 0,
+            stream_gate: None,
+            lease: None,
+        });
+        assert_eq!(backend.queue.len(), 1);
+        assert_eq!(
+            backend.queue.current().unwrap().id,
+            "test.remote.alpha:song:other"
+        );
+        assert!(matches!(
+            &backend.queue.current().unwrap().origin,
+            TrackOrigin::Local { path } if path == "cache/other.mp3"
+        ));
+        assert_eq!(backend.queue.origins(), &[QueueOrigin::AutoQueue]);
+    }
+
+    #[test]
+    fn remote_playlist_queueing_requires_lua_and_leaves_a_local_queue_untouched() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let playlist = test_remote_playlist("list-4", "List Four", 2);
+        let playlist_id = playlist.id.clone();
+        backend.persist.remote_playlists.push(playlist);
+        backend.queue.replace_with_origin(
+            vec![test_track("local-a", "A")],
+            QueueOrigin::UserAdded,
+            0,
+        );
+
+        let error = backend.queue_remote_playlist(&playlist_id).unwrap_err();
+        assert_eq!(error.code, "lua_disabled");
+        assert_eq!(backend.queue.len(), 1);
+        assert_eq!(backend.queue.current().unwrap().id, "local-a");
     }
 }

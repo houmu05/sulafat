@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-01 在线歌单曲目进入播放队列
+
+- [~] **[FIX-091] 在线歌单点选/播放时曲目不进入播放队列**：远端歌单只把当前单曲写入 `AutoQueue`，其余曲目不进入队列，上一首/下一首与自动续播无法在歌单内切换 → 远端歌单曲目以 `TrackOrigin::Remote` 整单入队（`QueueOrigin::PlaylistPlayback`），点选行从被点索引开始；`load_track` 对 `Remote` 项调用 `online_song_for_queue_track` 经 Lua 网关解析，`apply_online_audio` 保留匹配的远端队列项，只有一次性在线歌曲才回退单曲 `AutoQueue`；队列持久化保留 `Remote` 条目，重启后可重建网关请求并继续切歌。验证：新增 4 个后端单测并调整队列快照测试的“缓存单曲”夹具，离线 workspace **217 passed / 4 ignored**、fmt/clippy/deny（仅上游 duplicate 告警）通过；Windows `bern build --target windows --release` 通过；短路径隔离实例夹具远端歌单原生点选第 2 行后队列 3 首且第 2 行 active、`next-track` 移到第 3 行，重启后队列与 active 保持，再次 `next-track` 回到第 1 行并触发网关解析；**夹具未实现真实取流，未验证真实在线音频连续播放/自动续播与缓存；未 Android/Linux 实测；已提交（2027-01-01）**。
+
 ## 2027-01-01 艺术家多艺人查询与在线头像（用户已确认并提交）
 
 - [x] **[FIX-087] 艺术家页把“雨良 雨衣”当成单个名字查询在线来源**：本地 FLAC 标签 `雨良 雨衣`（空格分隔）被整串发给网关 artists 搜索，网易云/哔哩哔哩均返回空；网易云真实艺人是 `雨良 Amala`（59372743）与 `雨衣`（97136660），单拆 `雨良` 还会选中同名无关艺人 99824667 → `artist_search_queries` 在整串之外，仅当空白拆出的 2–4 段全为 ≥2 字纯汉字名时追加分段查询（`Taylor Swift`/`星野 源`/`宇多田 ヒカル` 不拆）；艺术家在线 worker 先用该艺术家本地匹配曲目的 `local_online_links`（最多 3 条）调用通用 `song` 详情取网关真实艺人名并只保留与本地 credit 匹配者，取不到再回退拆分词。验证：新增 `artist_online_worker_prefers_linked_remote_artist_names` 并扩展查询/匹配单测；离线 workspace **208 passed / 4 ignored**、fmt/clippy/deny、Windows `bern check`/release 构建通过；真实插件 live 探针得到 487 首/154 张且含 `愛 Love U (feat. 雨衣)`（`雨良 Amala / 雨衣`）；短路径隔离实例原生 `open_artist("雨良 雨衣")` 后 `artist_meta=1 首歌曲 · 1 张专辑 · 在线 487 首歌曲 · 154 张专辑`、在线第 10 行是该曲；哔哩哔哩探针返回“当前歌曲或音质不可用”（该来源 artistSongs 受限，与本修复无关）；未 Android/Linux 实测；已随本次提交纳入。
