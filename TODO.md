@@ -18,6 +18,14 @@
 
 - [x] **[FIX-088] Android 二维码在锁屏/后台时一次轮询失败即作废**：真机 0.4.2-beta3 上 19:49 二维码生成成功、联网授权均为 true，熄灭屏幕约 2 分钟后 19:52 唤醒即复现“扫码登录失败：上游请求失败” → `run_qr_login_worker` 的 `qrCheck` 失败改为继续轮询，连续 2 次失败发 `QrEvent::Retrying` 只显示“网络不稳定，正在重试…”，二维码与 generation 保留；新增 `qr_poll_survives_transient_check_failures_until_success`。验证：离线测试 208 passed / 4 ignored、fmt/clippy 通过；真机复现旧版问题；**修复尚未打包安装到手机，需新 APK 真机复测锁屏恢复**。
 
+## 2027-01-01 加固二维码登录状态机
+
+- [x] **[FIX-089] 二维码状态机一致性与后台过期自动换码**：新增 `Recovered`/`PollTimeout` 事件，`800` 才自动换码且有 3 次/5 秒限制，`8821`/未知码不再误判为过期；终态不回退、`scanned` 不回退 `waiting`；`803` 会话刷新一次性并按失败显示；所有分支统一清 `qr_has_image`；旧 generation 不再删除新二维码 PNG；瞬时与业务错误分类。验证：离线测试 **213 passed / 4 ignored**、fmt/clippy 通过；APK 已重构建签名覆盖安装到真机；**5 分钟后台自动换码真机等待未完成复验，cargo deny 未跑，未提交**。
+
+## 2027-01-01 二维码 EAPI 与 8821 风控处理
+
+- [x] **[FIX-090] 网易云二维码 key/轮询改 EAPI，8821 正确显示风控**：插件 `qr_key`/`qr_check` 从 `web` 改 `eapi`（对齐 ncm-api-rs / NeteaseCloudMusicApi 参考实现），PC 与手机插件副本已更新；后端 8821 改为“需要行为验证码验证（触发风控），请改用 Cookie 登录或稍后重试”，不自动换码。验证：PC 更新插件后生成二维码，用户用网易云扫码确认，`lilt state` 显示 `online_logged_in=true`、`qr_state=idle`，真实账号登录成功；issue #26 确认 8821 为风控验证码，后续仍可能触发，可用 Cookie 登录；**Android 新 APK 未复验 EAPI 扫码，插件改动未提交**。
+
 ## 2027-01-01 待继续（重启 context 后从这里开始）
 
 - [ ] **视频平台收藏夹不进入我喜欢（Android 真机剩余）**：后端 `favorite_gateways` 过滤与单测已完成（FIX-077），但 Android 真机部分尚未开始：构建/安装新 APK、把 `sulafat.bilibili` 从 v0.1.0 升级到仓库 v0.1.1、重新加载插件，再验证 885 条哔哩哔哩收藏不再进入“我喜欢”以及普通音乐源红心同步。需要重新启用无线调试。

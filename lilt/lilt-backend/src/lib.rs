@@ -566,6 +566,10 @@ enum QrEvent {
     /// The check missed (network hiccup while the phone slept or the app was
     /// backgrounded); keep the QR alive and keep polling.
     Retrying,
+    /// The first valid poll answer after one or more transient failures.
+    Recovered,
+    /// The polling window ended without any server-confirmed answer.
+    PollTimeout,
     Error(String),
 }
 
@@ -990,6 +994,13 @@ pub struct Backend {
     remote_playlist_songs: Vec<RemotePlaylistTrack>,
     qr_login_generation: u64,
     qr_live_generation: Arc<AtomicU64>,
+    /// Recent automatic QR renewals while the account page stayed open;
+    /// guards against a gateway that keeps answering "expired" immediately.
+    qr_auto_refreshes: u32,
+    qr_last_auto_refresh: Option<Instant>,
+    /// True between Check(803) and its account-session result, so duplicate
+    /// 803 events cannot start a second session refresh.
+    qr_session_refreshing: bool,
     lyric_clock_ms: u64,
     lyric_since_unix: f64,
     revision: u64,
@@ -2634,6 +2645,9 @@ impl Default for Backend {
             remote_playlist_songs: Vec::new(),
             qr_login_generation: 0,
             qr_live_generation: Arc::new(AtomicU64::new(0)),
+            qr_auto_refreshes: 0,
+            qr_last_auto_refresh: None,
+            qr_session_refreshing: false,
             lyric_clock_ms: 0,
             lyric_since_unix: 0.0,
             revision: 0,
@@ -6628,50 +6642,119 @@ impl Backend {
                 if generation != self.qr_login_generation || !self.lua_enabled {
                     return;
                 }
+                let current = self.state.qr_state.clone();
                 match event {
                     QrEvent::Ticket(Ok(path)) => {
+                        if current != "loading" {
+                            return;
+                        }
                         self.state.qr_state = "waiting".into();
                         self.state.qr_status = "等待扫码".into();
                         self.state.qr_has_image = true;
                         self.state.qr_image = MediaSource::file(&path);
                     }
                     QrEvent::Ticket(Err(message)) => {
+                        if current == "success" {
+                            return;
+                        }
                         self.state.qr_state = "error".into();
                         self.state.qr_status = format!("二维码生成失败：{message}");
-                        self.state.qr_has_image = false;
-                        self.state.qr_image = MediaSource::new("");
+                        self.clear_qr_image();
                     }
                     QrEvent::Check(801) => {
+                        if !matches!(current.as_str(), "loading" | "waiting") {
+                            return;
+                        }
+                        self.qr_auto_refreshes = 0;
+                        self.qr_last_auto_refresh = None;
                         self.state.qr_state = "waiting".into();
                         self.state.qr_status = "等待扫码".into();
                     }
                     QrEvent::Check(802) => {
+                        if !matches!(current.as_str(), "loading" | "waiting" | "scanned") {
+                            return;
+                        }
+                        self.qr_auto_refreshes = 0;
+                        self.qr_last_auto_refresh = None;
                         self.state.qr_state = "scanned".into();
                         self.state.qr_status = "已扫码，请在手机上确认登录".into();
                     }
                     QrEvent::Check(803) => {
+                        if !matches!(current.as_str(), "loading" | "waiting" | "scanned") {
+                            return;
+                        }
+                        if self.qr_session_refreshing {
+                            return;
+                        }
                         self.state.qr_state = "success".into();
                         self.state.qr_status = "登录成功，正在读取账号…".into();
-                        self.state.qr_has_image = false;
-                        self.state.qr_image = MediaSource::new("");
-                        let _ = self.refresh_online_session();
+                        self.clear_qr_image();
+                        self.qr_session_refreshing = true;
+                        if let Err(error) = self.refresh_online_session() {
+                            self.qr_session_refreshing = false;
+                            self.state.qr_state = "error".into();
+                            self.state.qr_status =
+                                format!("登录成功但读取账号失败：{}", error.message);
+                        }
                     }
-                    QrEvent::Check(_) => {
+                    QrEvent::Check(800) => {
+                        if !matches!(current.as_str(), "loading" | "waiting" | "scanned") {
+                            return;
+                        }
                         self.state.qr_state = "expired".into();
                         self.state.qr_status = "二维码已过期或失效，请刷新二维码".into();
-                        self.state.qr_has_image = false;
-                        self.state.qr_image = MediaSource::new("");
+                        self.clear_qr_image();
+                        self.maybe_auto_refresh_expired_qr();
+                    }
+                    // NetEase answers 8821 when the scan needs a behavioral
+                    // captcha because the request was risk-controlled. It is
+                    // a business error, not an expired QR code.
+                    QrEvent::Check(8821) => {
+                        if !matches!(current.as_str(), "loading" | "waiting" | "scanned") {
+                            return;
+                        }
+                        self.state.qr_state = "error".into();
+                        self.state.qr_status =
+                            "需要行为验证码验证（触发风控），请改用 Cookie 登录或稍后重试".into();
+                        self.clear_qr_image();
+                    }
+                    QrEvent::Check(code) => {
+                        if current == "success" {
+                            return;
+                        }
+                        self.state.qr_state = "error".into();
+                        self.state.qr_status =
+                            format!("二维码状态异常（代码 {code}），请刷新二维码");
+                        self.clear_qr_image();
                     }
                     QrEvent::Retrying => {
-                        if self.state.qr_state == "waiting" || self.state.qr_state == "scanned" {
+                        if matches!(current.as_str(), "waiting" | "scanned") {
                             self.state.qr_status = "网络不稳定，正在重试…".into();
                         }
                     }
+                    QrEvent::Recovered => match current.as_str() {
+                        "waiting" => self.state.qr_status = "等待扫码".into(),
+                        "scanned" => {
+                            self.state.qr_status = "已扫码，请在手机上确认登录".into();
+                        }
+                        _ => {}
+                    },
+                    QrEvent::PollTimeout => {
+                        if !matches!(current.as_str(), "loading" | "waiting" | "scanned") {
+                            return;
+                        }
+                        self.state.qr_state = "unavailable".into();
+                        self.state.qr_status =
+                            "暂时无法确认登录状态，请检查网络后刷新二维码".into();
+                        self.clear_qr_image();
+                    }
                     QrEvent::Error(message) => {
+                        if current == "success" {
+                            return;
+                        }
                         self.state.qr_state = "error".into();
                         self.state.qr_status = format!("扫码登录失败：{message}");
-                        self.state.qr_has_image = false;
-                        self.state.qr_image = MediaSource::new("");
+                        self.clear_qr_image();
                     }
                 }
             }
@@ -6682,6 +6765,7 @@ impl Backend {
                 if generation != self.online_session_generation || !self.lua_enabled {
                     return;
                 }
+                self.qr_session_refreshing = false;
                 match outcome {
                     Ok(Some(name)) => {
                         self.state.online_account = name;
@@ -6699,6 +6783,10 @@ impl Backend {
                     Err(message) => {
                         self.clear_online_account();
                         self.state.feedback = format!("会话查询失败：{message}");
+                        if self.state.qr_state == "success" {
+                            self.state.qr_state = "error".into();
+                            self.state.qr_status = format!("登录成功但读取账号失败：{message}");
+                        }
                     }
                 }
             }
@@ -7903,10 +7991,44 @@ impl Backend {
         self.qr_login_generation = self.qr_login_generation.wrapping_add(1);
         self.qr_live_generation
             .store(self.qr_login_generation, Ordering::Relaxed);
+        self.qr_auto_refreshes = 0;
+        self.qr_last_auto_refresh = None;
+        self.qr_session_refreshing = false;
         self.state.qr_state = "idle".into();
         self.state.qr_status = "尚未生成登录二维码".into();
+        self.clear_qr_image();
+    }
+
+    fn clear_qr_image(&mut self) {
         self.state.qr_has_image = false;
         self.state.qr_image = MediaSource::new("");
+    }
+
+    /// Renew a server-confirmed expired code only while the account page is
+    /// showing, at most three times in a row and never in a tight loop.
+    fn maybe_auto_refresh_expired_qr(&mut self) {
+        const MAX_AUTO_REFRESHES: u32 = 3;
+        const MIN_INTERVAL: Duration = Duration::from_secs(5);
+        if self.state.page != Page::Settings
+            || self.state.settings_section != SettingsSection::Account
+            || !self.lua_enabled
+            || self.state.online_logged_in
+            || !self.account_gateway_supports("qr")
+        {
+            return;
+        }
+        if self.qr_auto_refreshes >= MAX_AUTO_REFRESHES {
+            return;
+        }
+        if self
+            .qr_last_auto_refresh
+            .is_some_and(|last| last.elapsed() < MIN_INTERVAL)
+        {
+            return;
+        }
+        self.qr_auto_refreshes += 1;
+        self.qr_last_auto_refresh = Some(Instant::now());
+        let _ = self.start_qr_login_internal();
     }
 
     fn start_qr_login_internal(&mut self) -> Result<(), CommandError> {
@@ -7975,8 +8097,8 @@ impl Backend {
         self.qr_live_generation.store(generation, Ordering::Relaxed);
         self.state.qr_state = "loading".into();
         self.state.qr_status = "正在生成二维码…".into();
-        self.state.qr_has_image = false;
-        self.state.qr_image = MediaSource::new("");
+        self.clear_qr_image();
+        self.qr_session_refreshing = false;
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
         let live = Arc::clone(&self.qr_live_generation);
@@ -11896,6 +12018,42 @@ fn qr_check_code(value: &serde_json::Value) -> Option<i64> {
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(not(test))]
 const QR_POLL_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const QR_POLL_TTL: Duration = Duration::from_millis(400);
+#[cfg(not(test))]
+const QR_POLL_TTL: Duration = Duration::from_secs(300);
+
+/// Only network-ish gateway errors are worth retrying. A structured error
+/// with a business code such as 400/70 means the request itself is wrong.
+fn qr_check_error_is_retryable(value: &serde_json::Value) -> bool {
+    let Some(error) = value.get("error") else {
+        return true;
+    };
+    let code = error.get("code").and_then(serde_json::Value::as_i64);
+    let http = error.get("httpStatus").and_then(serde_json::Value::as_i64);
+    if code.is_none() && http.is_none() {
+        // Transport failures carry no code/status in the plugin envelope.
+        return true;
+    }
+    matches!(code, Some(405 | 406 | 408 | 425 | 429 | -460))
+        || matches!(code, Some(500..=599))
+        || matches!(http, Some(408 | 425 | 429) | Some(500..=599))
+}
+
+/// Sleep in short slices so a refresh/cancel wakes up promptly instead of
+/// waiting out the full two-second poll interval.
+fn wait_for_qr_poll(live: &AtomicU64, generation: u64, duration: Duration) -> bool {
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        let chunk = remaining.min(Duration::from_millis(100));
+        thread::sleep(chunk);
+        if live.load(Ordering::Relaxed) != generation {
+            return false;
+        }
+        remaining = remaining.saturating_sub(chunk);
+    }
+    true
+}
 
 fn run_qr_login_worker(
     generation: u64,
@@ -11946,6 +12104,9 @@ fn run_qr_login_worker(
         );
         return;
     }
+    if live.load(Ordering::Relaxed) != generation {
+        return;
+    }
     let url = match runtime.call("qrUrl", serde_json::json!({"key": key})) {
         Ok(value) if value.get("error").is_some() => {
             send_qr_event(
@@ -11976,6 +12137,9 @@ fn run_qr_login_worker(
         );
         return;
     }
+    if live.load(Ordering::Relaxed) != generation {
+        return;
+    }
     let Some(png) = qr_png_bytes(&url) else {
         send_qr_event(
             &tx,
@@ -11995,14 +12159,25 @@ fn run_qr_login_worker(
         );
         return;
     }
+    let path = dir.join(format!("login_qr_{generation}.png"));
+    if live.load(Ordering::Relaxed) != generation {
+        return;
+    }
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("login_qr_") {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let old_generation = name
+                .strip_prefix("login_qr_")
+                .and_then(|rest| rest.strip_suffix(".png"))
+                .and_then(|number| number.parse::<u64>().ok());
+            // Only reap generations older than this worker; a stale worker
+            // must never remove the file a newer refresh has just written.
+            if old_generation.is_some_and(|old| old < generation) {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
-    let path = dir.join(format!("login_qr_{generation}.png"));
     if let Err(error) = fs::write(&path, &png) {
         send_qr_event(
             &tx,
@@ -12012,17 +12187,41 @@ fn run_qr_login_worker(
         );
         return;
     }
+    if live.load(Ordering::Relaxed) != generation {
+        let _ = fs::remove_file(&path);
+        return;
+    }
     send_qr_event(&tx, &wake, generation, QrEvent::Ticket(Ok(path)));
+    let deadline = Instant::now() + QR_POLL_TTL;
     let mut last_sent: Option<i64> = None;
     let mut transient_failures = 0usize;
-    for _ in 0..150 {
-        thread::sleep(QR_POLL_INTERVAL);
-        if live.load(Ordering::Relaxed) != generation {
+    loop {
+        if Instant::now() >= deadline {
+            send_qr_event(&tx, &wake, generation, QrEvent::PollTimeout);
+            return;
+        }
+        if !wait_for_qr_poll(&live, generation, QR_POLL_INTERVAL) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            send_qr_event(&tx, &wake, generation, QrEvent::PollTimeout);
             return;
         }
         let value = match runtime.call("qrCheck", serde_json::json!({"key": key})) {
             Ok(value) => value,
-            Err(_) => {
+            Err(error) => {
+                if live.load(Ordering::Relaxed) != generation {
+                    return;
+                }
+                if !matches!(error, PluginError::Network(_) | PluginError::Timeout(_)) {
+                    send_qr_event(
+                        &tx,
+                        &wake,
+                        generation,
+                        QrEvent::Error(network_error_text(&error.to_string())),
+                    );
+                    return;
+                }
                 // A phone that just locked its screen (or moved to the
                 // background) can lose network for a few seconds. The QR code
                 // is still valid on the server, so a failed poll must not end
@@ -12035,7 +12234,19 @@ fn run_qr_login_worker(
                 continue;
             }
         };
+        if live.load(Ordering::Relaxed) != generation {
+            return;
+        }
         if value.get("error").is_some() {
+            if !qr_check_error_is_retryable(&value) {
+                send_qr_event(
+                    &tx,
+                    &wake,
+                    generation,
+                    QrEvent::Error(gateway_error_text(&value)),
+                );
+                return;
+            }
             transient_failures += 1;
             if transient_failures == 2 {
                 last_sent = None;
@@ -12043,6 +12254,7 @@ fn run_qr_login_worker(
             }
             continue;
         }
+        let had_transient = transient_failures > 0;
         transient_failures = 0;
         let Some(code) = qr_check_code(&value) else {
             send_qr_event(
@@ -12055,6 +12267,10 @@ fn run_qr_login_worker(
         };
         match code {
             801 | 802 => {
+                if had_transient {
+                    last_sent = None;
+                    send_qr_event(&tx, &wake, generation, QrEvent::Recovered);
+                }
                 if last_sent != Some(code) {
                     last_sent = Some(code);
                     send_qr_event(&tx, &wake, generation, QrEvent::Check(code));
@@ -12074,7 +12290,6 @@ fn run_qr_login_worker(
             }
         }
     }
-    send_qr_event(&tx, &wake, generation, QrEvent::Check(800));
 }
 
 fn qr_gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -13651,6 +13866,8 @@ impl lilt::Commands for Backend {
         self.state.settings_section = section;
         self.navigate(Page::Settings);
         if self.state.settings_section == SettingsSection::Account {
+            self.qr_auto_refreshes = 0;
+            self.qr_last_auto_refresh = None;
             let _ = self.refresh_online_session();
             if self.lua_enabled
                 && self.account_gateway_supports("qr")
@@ -14480,6 +14697,8 @@ impl lilt::Commands for Backend {
     }
 
     fn start_qr_login(&mut self) -> Result<(), CommandError> {
+        self.qr_auto_refreshes = 0;
+        self.qr_last_auto_refresh = None;
         self.start_qr_login_internal()
     }
 
@@ -20668,6 +20887,270 @@ return {
         assert!(saw_scanned);
         assert!(saw_success);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expired_qr_on_account_page_rearms_a_fresh_ticket() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-qr-refresh-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            r#"{"id":"test.qr.refresh","name":"QR Refresh Probe","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"qrprobe","entry":"entry.lua","capabilities":[],"auth":["qr"],"permissions":{"network":[],"storage":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("entry.lua"),
+            r#"return {
+  call = function(operation)
+    if operation == "describe" then
+      return { providers = { { id = "qrprobe", name = "QR Refresh Probe", auth = { "qr" } } } }
+    end
+    if operation == "qrKey" then
+      return { error = { reason = "Request failed" } }
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}
+"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&root).unwrap();
+        let mut runtime = PluginRuntime::new(&source).unwrap();
+        let described = runtime.describe().unwrap();
+        let info = parse_provider_describe(&described, Some("qrprobe"))
+            .expect("describe should expose the qr provider");
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend
+            .plugin_provider_info
+            .insert("test.qr.refresh".into(), info);
+        backend.plugin_runtimes.push(runtime);
+        backend
+            .persist
+            .plugin_network_grants
+            .insert("test.qr.refresh".into(), true);
+        backend.state.page = Page::Settings;
+        backend.state.settings_section = SettingsSection::Account;
+        backend.state.qr_state = "waiting".into();
+        let before = backend.qr_login_generation;
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: before,
+            event: QrEvent::Check(800),
+        });
+        assert_eq!(backend.qr_login_generation, before + 1);
+        assert_ne!(backend.state.qr_status, "二维码已过期或失效，请刷新二维码");
+
+        // Leaving the account page on expiry must not start a new worker.
+        backend.state.page = Page::Home;
+        backend.state.qr_state = "waiting".into();
+        backend.qr_login_generation = 10;
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 10,
+            event: QrEvent::Check(800),
+        });
+        assert_eq!(backend.qr_login_generation, 10);
+        assert_eq!(backend.state.qr_state, "expired");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qr_state_machine_recovers_from_retry_and_never_rolls_back_terminal_states() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend.qr_login_generation = 5;
+        backend.state.qr_state = "waiting".into();
+        backend.state.qr_status = "等待扫码".into();
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Retrying,
+        });
+        assert!(backend.state.qr_status.contains("网络不稳定"));
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Recovered,
+        });
+        assert_eq!(backend.state.qr_status, "等待扫码");
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Check(802),
+        });
+        assert_eq!(backend.state.qr_state, "scanned");
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Check(801),
+        });
+        assert_eq!(
+            backend.state.qr_state, "scanned",
+            "scanned must not roll back to waiting"
+        );
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Check(999),
+        });
+        assert_eq!(backend.state.qr_state, "error");
+        assert!(backend.state.qr_status.contains("999"));
+
+        // A late event must not overwrite the successful terminal state.
+        backend.state.qr_state = "success".into();
+        backend.state.qr_status = "登录成功，正在读取账号…".into();
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Check(801),
+        });
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Check(800),
+        });
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 5,
+            event: QrEvent::Error("late".into()),
+        });
+        assert_eq!(backend.state.qr_state, "success");
+        assert_eq!(backend.state.qr_status, "登录成功，正在读取账号…");
+
+        // Polling timeout is not a server-confirmed expiry and never re-arms.
+        backend.state.qr_state = "waiting".into();
+        backend.state.qr_has_image = true;
+        backend.qr_login_generation = 6;
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 6,
+            event: QrEvent::PollTimeout,
+        });
+        assert_eq!(backend.state.qr_state, "unavailable");
+        assert!(!backend.state.qr_has_image);
+        assert_eq!(backend.qr_login_generation, 6);
+    }
+
+    #[test]
+    fn qr_check_error_classification_keeps_business_errors_fatal() {
+        assert!(qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"reason": "Request failed"}
+        })));
+        assert!(qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"code": 429}
+        })));
+        assert!(qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"code": 502}
+        })));
+        assert!(qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"httpStatus": 503}
+        })));
+        assert!(!qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"code": 400}
+        })));
+        assert!(!qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"code": 70}
+        })));
+        assert!(!qr_check_error_is_retryable(&serde_json::json!({
+            "error": {"httpStatus": 401}
+        })));
+    }
+
+    #[test]
+    fn qr_poll_without_any_server_answer_reports_timeout_not_expiry() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-qr-timeout-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            r#"{"id":"test.qr.timeout","name":"QR Timeout Probe","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"qrprobe","entry":"entry.lua","capabilities":[],"auth":["qr"],"permissions":{"network":[],"storage":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("entry.lua"),
+            r#"return {
+  call = function(operation, args)
+    if operation == "qrKey" then
+      return { key = "test-key" }
+    end
+    if operation == "qrUrl" then
+      return { url = "https://music.163.com/login?codekey=" .. tostring(args.key) }
+    end
+    if operation == "qrCheck" then
+      return { error = { code = 429 } }
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}
+"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&root).unwrap();
+        let mut options = RuntimeOptions::default();
+        options.data_dir = Some(root.join("data"));
+        let gateway = OnlineGateway {
+            plugin_id: "test.qr.timeout".into(),
+            provider: "qrprobe".into(),
+            plugin_name: "QR Timeout Probe".into(),
+            source,
+            options,
+        };
+        let generation = 11u64;
+        let live = Arc::new(AtomicU64::new(generation));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle =
+            std::thread::spawn(move || run_qr_login_worker(generation, gateway, live, tx, None));
+        let mut saw_retrying = false;
+        let mut saw_timeout = false;
+        let mut saw_check = false;
+        let mut error = None;
+        while let Ok(OnlineTaskResult::Qr { event, .. }) = rx.recv_timeout(Duration::from_secs(5)) {
+            match event {
+                QrEvent::Retrying => saw_retrying = true,
+                QrEvent::PollTimeout => {
+                    saw_timeout = true;
+                    break;
+                }
+                QrEvent::Check(_) => saw_check = true,
+                QrEvent::Error(message) => {
+                    error = Some(message);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.join().unwrap();
+        assert_eq!(error, None);
+        assert!(saw_retrying);
+        assert!(saw_timeout);
+        assert!(!saw_check, "no server answer must not fabricate a status");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qr_success_refresh_runs_once_and_reports_account_read_failure() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend.qr_login_generation = 3;
+        backend.state.qr_state = "waiting".into();
+        backend.qr_session_refreshing = true;
+        backend.handle_online_task(OnlineTaskResult::Qr {
+            generation: 3,
+            event: QrEvent::Check(803),
+        });
+        assert_eq!(backend.state.qr_state, "waiting");
+
+        backend.qr_session_refreshing = true;
+        backend.state.qr_state = "success".into();
+        backend.state.qr_status = "登录成功，正在读取账号…".into();
+        backend.online_session_generation = 7;
+        backend.handle_online_task(OnlineTaskResult::Session {
+            generation: 7,
+            outcome: Err("network down".into()),
+        });
+        assert_eq!(backend.state.qr_state, "error");
+        assert!(backend.state.qr_status.contains("读取账号失败"));
+        assert!(!backend.qr_session_refreshing);
     }
 
     #[test]

@@ -16,6 +16,22 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2027-01-01 二维码登录改用 EAPI 并区分 8821 风控
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-090] 网易云扫码确认后返回 `8821`（需要行为验证码验证/风控），应用却显示“二维码已失效”；同时插件二维码 key 与轮询使用明文 `web` 接口，而参考实现 `SPlayer-Dev/ncm-api-rs`、`MFC-Creations/NeteaseCloudMusicApi` 默认走 EAPI → `sulafat-plugins/plugins/sulafat.netease/ncm/account.lua` 的 `qr_key`/`qr_check` 改用 `eapi` 加密请求（保留 800/801/802/803/8821 允许码）；`QrEvent::Check(8821)` 改为 `error` 状态并提示“需要行为验证码验证（触发风控），请改用 Cookie 登录或稍后重试”，不自动换码；PC 与手机的已安装插件副本均已同步（影响范围：`../sulafat-plugins/plugins/sulafat.netease/ncm/account.lua`、`lilt/lilt-backend/src/lib.rs`；验证口径：PC 原生实例更新插件后生成二维码，用户用网易云 App 扫码确认，`lilt state` 返回 `online_logged_in=true`、`qr_state=idle`（真实账号扫码登录成功，未再出现 8821）；GitHub issue chaunsin/netease-cloud-music#26 确认 8821 为风控行为验证码，风控仍可能发生，届时可使用现有 Cookie 登录；**Android 新 APK 尚未复验本次 EAPI 扫码，插件改动未提交**）。
+
+## 2027-01-01 加固二维码登录状态机（后台过期自动换码与会话闭环）
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-089] 二维码登录状态机评审发现：`Retrying` 后缺少恢复事件；150 次轮询后伪造 `Check(800)` 把无法确认误判为过期；任意未知状态码都进入过期并自动无限换码；终态可被延迟事件回退；`803` 后账号会话刷新失败只写 feedback 且可能重复刷新；旧 generation worker 会删除新二维码文件 → 新增 `QrEvent::Recovered` 在首次有效响应后恢复“等待扫码/已扫码”提示；轮询改用 `Instant` 绝对截止，超时发 `QrEvent::PollTimeout` 进入 `unavailable`（“暂时无法确认登录状态，请检查网络后刷新二维码”）且不自动换码；`800` 才进入过期并自动换码，`8821` 单独显示“二维码已失效”不再自动换码，其他未知码进入带代码的错误状态；自动换码仅在设置→账户页、最多 3 次、两次间隔≥5 秒，健康 801/802 或手动刷新/重新进入账户页时重置；终态 success/expired/error 不被同 generation 的旧事件覆盖，`scanned` 不回退到 `waiting`；`803` 通过 `qr_session_refreshing` 防重复刷新，`Session` 返回 Err/None 时把状态改为“登录成功但读取账号失败”；`clear_qr_image()` 统一同步 `qr_has_image`；worker 在 qrKey/qrUrl/写 PNG 前后检查 generation，只清理比当前 generation 更旧的 `login_qr_*.png`，取消等待拆成 100ms 可中断切片；QR 检查错误区分瞬时网络/限流/5xx 与 400/70/401 等业务终态（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `qr_state_machine_recovers_from_retry_and_never_rolls_back_terminal_states`、`qr_check_error_classification_keeps_business_errors_fatal`、`qr_poll_without_any_server_answer_reports_timeout_not_expiry`、`qr_success_refresh_runs_once_and_reports_account_read_failure`，离线 `cargo test --locked --offline --workspace` **213 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 通过；APK 已重新构建并通过 release 签名校验（versionCode 402203）覆盖安装到真机（20:43:51），真机确认可启动并生成二维码；**自动换码跨 5 分钟后台的完整真机等待未完成复验，未跑 cargo deny，未提交**）。
+
 ## 2027-01-01 修复 Android 锁屏/后台期间二维码轮询一次失败即中止
 
 **新增功能**
