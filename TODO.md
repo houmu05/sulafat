@@ -1,8 +1,33 @@
 # Sulafat / 天琴 — 原生主线 TODO
 
-> 主线：`lilt/`（Rust + Bern 0.7.1，Windows x64 / Linux / Android 原生应用）。
+> 主线：`lilt/`（Rust + Bern 0.7.4，Windows x64 / Linux / Android 原生应用）。
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
+
+## 进行中：播放页视觉与二级菜单圆角（用户已确认并提交，2027-01-01）
+
+- **状态**：主界面与播放页二级菜单圆角、强调色选中行、半透明弹层已由用户确认并提交（2027-01-01）；同批提交含 Bern 0.7.4 升级与 FIX-071 音频修复。
+- **已完成**：见下方 `[FIX-072]`（播放页信息层级、核心/辅助/音量控制分级、循环四项菜单、音质胶囊、移除四宫格专辑图标、居中空歌词）、`[FIX-073]`（二级菜单圆角 + 强调色选中行 + 半透明亚克力弹层：模式/音质改用 PopoverButton，Windows 12px 圆角+显式半透明弹层、Android 14dp+88% 透明补丁、Linux 原生 15px 圆角）、`[FEAT-055]`（在线曲目专辑按标题/艺术家解析）、`[FEAT-056]`（同一根进度条三态：强调色已播放 / 低饱和强调色已缓存 / 轨道底色未缓存；拖动时间、冻结预览、滑块 28×64→36×80、松手提交；透明原生 Slider 保留真实触控与无障碍）。
+- **后续**：本任务已由用户确认并提交；验证命令见 `AGENTS.md` §6.2。Windows 测试版在 `C:\Users\houmu\sulafat-local-2`；未验证边界见下方 FIX-073/FIX-074 记录。
+- **未验证/边界**：Android/Linux 只在 `bern check` 级别通过，未真机/模拟器实测；二级菜单：Android 仅校验 0.7.4 生成 Kotlin 的形状 14dp + 容器 88% 透明度补丁及幂等，未编译 APK/真机；Linux 仅核对 libadwaita 1.7.6 CSS（15px 圆角），未原生实拍，Linux 弹层仍为原生主题背景不透明；Windows 的亚克力/圆角依赖生成运行时补丁（0.7.4 下已重新构建并通过原生截图验证）。真实在线流的三态进度条原生显示未实拍；在线专辑解析只用通用 Lua 夹具单测；未做 Linux 原生窗口验证。
+
+## 2027-01-01 升级 Bern 依赖到 0.7.4
+
+- [~] **[FIX-074] Bern 0.7.1 → 0.7.4 依赖升级**：`bern = "=0.7.4"`，同步 `lilt/Cargo.lock`、`packaging/windows/{glue,tools}-Cargo.lock`、CI `BERN_VERSION`/步骤名、本地 `.tools/bern-cli`、`scripts/linux-cargo-wrapper.sh` 的固定规则、Android/WinUI 补丁脚本版本说明与 `lilt/vendor/bern-gtk`（0.7.4 + `LazyGrid`/`LazyRow` dispose 补丁与回归测试）；同步当前文档版本说明（`AGENTS.md`、`TODO.md`、`docs/BETA-RELEASE.md`、`docs/ARCHITECTURE.md`）。验证：隔离副本用 crates.io 0.7.4 解析并编译测试 **193 passed / 4 ignored**、fmt/clippy/deny 与 Android target check 通过，`bern build --target windows`（0.7.4 debug）成功，Android `bern eject` 补丁与 versionCode 幂等；本工作树 fmt/clippy/deny/test 与三端 `bern check`（56 components / 3 windows）通过。**未在 Linux 编译 vendored GTK、未构建 Android APK；与并行 UI 改动同批提交（2027-01-01）**。
+
+## 2027-01-01 播放页视觉、控制区与三态进度条重做（用户已确认并提交，2027-01-01）
+
+- [~] **[FEAT-055] 在线曲目点击专辑时按标题与艺术家解析在线专辑**：`lilt-lua` 新增 `search_albums`；后端新增严格的标题/艺术家匹配 `pick_online_album`、同网关解析并取曲目的 `run_online_album_lookup_worker`，`open_album` 对当前在线曲目打开占位专辑页并异步回填 `AlbumLookup`；未知专辑仍报 `unknown_album`。验证：新增 3 条单测，离线测试 **193 passed / 4 ignored**、fmt/clippy/deny 通过；**未用真实网易云/哔哩哔哩账号或真实在线曲目实测**。
+- [~] **[FEAT-056] 进度条自绘为已播放/已缓存/尚未缓存三态**：原生 Slider 以 `opacity: 0` 叠在上层保留真实触控与无障碍，底层 `now_seek_bar` 用 1000×80 `ScaleBox` 绘制 `control.track` 轨道、主题强调色已播放段、0.42 透明度缓冲段和胶囊滑块；拖动显示预览时间、冻结进度但滑块由 28×64 放大到 36×80 并跟随拖动，松手才 `seek`；`StreamGate` 统计已下载字节计算缓冲比例。验证：`seek_preview_splits_played_buffered_and_uncached_segments`，离线 **193 passed / 4 ignored**、fmt/clippy/deny、双端 `bern check`（54 components / 3 windows）通过；Windows release 原生拖动实测（拖动显示 3:08、松手跳转并恢复滑块尺寸）；**Android/Linux 实机未验证，真实在线流的三段缓冲未实拍（仅单测与示意）**。
+- [~] **[FIX-072] 播放页信息层级、控制区、空歌词与菜单整理**：艺术家/专辑同一行同字体同字号无衬底；核心三键加大、循环菜单/队列缩小为辅助、音量独立；循环按钮为四项原生菜单并删除底部“列表循环”；移除四宫格专辑图标（专辑标题已可点）；音质改为半透明描边胶囊；空歌词区居中显示“暂无歌词”+一行简短说明。验证：fmt/clippy/deny、双端 `bern check`、Windows release 原生截图与 `ui activate` 切换模式通过；预览 `vibe_images/sulafat-now-playing-rework-preview.png`、`vibe_images/sulafat-now-playing-seek-preview.png`、`vibe_images/sulafat-now-playing-mode-menu-preview.png` **主界面与二级菜单圆角均已由用户确认（2027-01-01）并提交**；**Android/Linux 实机未验证**。
+
+## 2027-01-01 播放页二级菜单圆角（用户已确认并提交，2027-01-01）
+
+- [~] **[FIX-073] 播放页二级菜单圆角、强调色与半透明弹层**：循环模式/音质菜单改为 `PopoverButton` 自绘菜单行（静息透明 `Button.menurow`、选中行强调色 0.16 底色 + 强调色文字/图标/勾选，模式/音质变化后自动收起）；移除 `PopoverButton` 不透明背景；Windows 经 cargo shim 构建期给 `FlyoutPresenter` 补 12px 圆角并让 `MakePopover` 使用 alpha 204 的半透明 `surface.raised`（`InAppAcrylic` 在本系统 XAML 运行时实测回退为不透明），固定 PCH KEY 后缀 `-lilt-translucent-popovers`；Android 将 0.7.4 生成 Kotlin 的 `BernMenu`/`BernPopoverButton` 形状改为 14dp 且 `containerColor` alpha 0.88；Linux 使用 libadwaita 原生 15px 圆角与主题背景（未加透明）。验证：fmt/clippy/离线 **193 passed / 4 ignored**/deny、双端 `bern check`（56 components / 3 windows）、Windows 经 shim 的 0.7.4 release 构建与原生截图/`ui activate` 交互通过；**Android 仅校验生成 Kotlin 补丁，未编译 APK/真机；Linux 仅核对 CSS，未原生实拍**；预览三张半透明弹层预览 **用户已确认（2027-01-01）并提交**。
+
+## 2027-01-01 修复 B 站 AAC/M4A 容器声道缺失被误判为 0 声道
+
+- [~] **[FIX-071] B 站 AAC/M4A 被误判为 0 声道**：Symphonia 探测 B 站 DASH `audio/mp4` 时 `codec_params.channels=None`，宿主把它当 0 声道拒绝；`lilt-audio` 改为只拒绝明确的非 1/2 声道，未知时放行并在解码后用实际 `SignalSpec` 复核；`AudioEvent::Error` 同步更新在线播放失败文案；新增 AAC M4A 夹具与两条单测。验证：修复前新单测复现失败，修复后 fmt/clippy/离线测试 **188 passed / 4 ignored**/`cargo deny --offline check` 通过；干净 `HEAD + 本次修复` 工作树的 Windows release 安装后，CLI 实测 B 站音轨约 **1.66 秒**进入 `playing=true`、进度正常推进；**Android/Linux 实机与错误文案注入未验证**。
 
 ## 2027-01-01 修复 Android 预发布版本共用 versionCode 导致无法升级
 
@@ -194,19 +219,3 @@
 - [ ] **播放引擎**：当前为本机 Rust 引擎（Symphonia 解码 + rubato 重采样 + cpal 输出），在线插件解析后走同一引擎；是否更换。
 
 ### F. 在线缓存 P1 / P2（未开始）
-
-- [ ] **[P1] 动态有效缓存上限**：`effective_limit = min(user_limit, device_hard_cap, disk_budget)`，其中 `disk_budget = max(0, min(0.03 * free, free - reserve))`，不设最低保底（无法满足最低持久预算时禁用新持久缓存并回退 spool）；保留用户档位 `cache_limit_mb` 作为上限输入，`limit_bytes`/占用文案反映实际生效值。
-- [ ] **[P1] 低存储保护与主动 trim**：可用空间 < 512 MB 时有效上限 ≤ 64 MB、可用空间 < 5% 时只保留当前播放 spool；在启动、退后台/系统内存压力（Android `onTrimMemory` 或等价时机）与新任务预算之外主动执行缓存 trim。
-- [ ] **[P1] 低资源运行时预算**：限制在线流/下载并发与网络/解码缓冲（当前播放路径已单流串行且无下一首预取，若未来引入预取需同时限流）；低端设备默认对无损/Hi-Res 仅用 spool 流式（FIX-057 已让已知 >48 MiB 曲目走 spool，此项补设备档位默认策略）。
-- [ ] **[P1] 设置页缓存文案显示约可缓存曲目数**：例如“当前上限 256 MB，约可缓存 6–8 首 CD 无损；Hi-Res 建议使用临时播放缓存”；属 UI/UX 改动，需先生成预览图并经用户确认后再合并。
-- [ ] **[P2] 跨音质 `CacheGroupKey` 与同曲聚合淘汰**：以 `(provider, remote_id)` 分组，同曲最多保留最近使用的 2 个 variant；优先淘汰长期未用条目、不淘汰有租约条目；保持现有 `request_key`/`variant_key` 精确命中与防降级误命中逻辑不变。
-- [ ] **[P2] 访问时间延迟/合并写回**：利用内存 `dirty_access` 合并 `last_access` 更新，降低租约释放时频繁写 `.meta` 的小文件 I/O。
-- [ ] **[P2] 缓存占用对账与统计增强**：核对内存 `used_bytes` 与实际磁盘文件、清理孤儿 variant，并在清理/trim 后校验实际释放字节；补诊断输出。
-- [ ] **[P2] 备份瘦身后续（可选）**：评估将 `covers/`、`lyrics/online_local_*`、`logs/` 等可再生或临时数据也迁入平台缓存目录或从 Android 备份排除，需先确认恢复/离线可用性影响。
-
-## 上下文重启后的第一件事
-
-完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
-
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **186 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **52 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
-- 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。

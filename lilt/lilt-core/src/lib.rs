@@ -12,8 +12,8 @@ use bern::media::MediaSource;
 use bern::now_playing::{Command as NowPlayingCommand, NowPlaying};
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
-    self, Appearance, CacheLimit, ConsoleTab, LibraryTab, OnlineQuality, Page, SearchTab,
-    SettingsSection, Snapshot, SortKey,
+    self, Appearance, CacheLimit, ConsoleTab, LibraryTab, OnlineQuality, Page, PlaybackMode,
+    SearchTab, SettingsSection, Snapshot, SortKey,
 };
 use std::io::Read;
 use std::sync::Arc;
@@ -365,6 +365,9 @@ delegate_commands! {
     fn next_track();
     fn previous_track();
     fn cycle_mode();
+    fn set_play_mode(mode: PlaybackMode);
+    fn preview_seek(permille: f64);
+    fn seek_from_bar(permille: f64);
     fn seek(permille: i64);
     fn set_lyrics_browsing(browsing: bool);
     fn follow_lyrics();

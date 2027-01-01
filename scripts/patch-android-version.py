@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Give Sulafat's generated Android project a prerelease-aware versionCode.
 
-Bern 0.7.1 derives versionCode from only the numeric part of the version:
+Bern 0.7.4 derives versionCode from only the numeric part of the version:
 `0.4.2-alpha.3`, `0.4.2-beta1` and `0.4.2` all become 402. Android therefore
 cannot tell prereleases apart, and an APK with the same (or a lower) code can
 be rejected as a downgrade. This patch runs after Bern generates the Android

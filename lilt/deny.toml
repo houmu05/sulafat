@@ -17,6 +17,6 @@ confidence-threshold = 0.9
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is unmaintained with no fixed release; transitive dependency of Bern 0.7.1" },
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 D-Bus header advisory; fix requires zbus 6.x while Bern 0.7.1 requires zbus ^5; Linux-only dependency" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is unmaintained with no fixed release; transitive dependency of Bern 0.7.4" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 D-Bus header advisory; fix requires zbus 6.x while Bern 0.7.4 requires zbus ^5; Linux-only dependency" },
 ]

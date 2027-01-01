@@ -99,7 +99,9 @@ fn deliver(work: impl FnOnce() + Send + 'static) {
                     .map(|text| text.to_string())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_default();
-                eprintln!("bern: a runtime callback failed: {message}");
+                let line = format!("a runtime callback failed: {message}");
+                bern_ffi::logs::frontend_log(bern_ffi::logs::Level::Error, "bern.gtk", &line);
+                eprintln!("bern: {line}");
             }
         }
         glib::ControlFlow::Break
@@ -1251,7 +1253,14 @@ pub fn run(def: AppDef, start: StartEngine) -> glib::ExitCode {
         install_icon(host().def.bundle_id);
         crate::icons::install(host().def.id, host().def.fingerprint, host().def.app_icons);
         crate::style::install(host().def.styles, host().def.text_styles);
-        if let Some((red, green, blue)) = host().def.brand_seed {
+        if host()
+            .def
+            .theme
+            .as_ref()
+            .and_then(|t| t.dynamic_color)
+            .is_none()
+            && let Some((red, green, blue)) = host().def.brand_seed
+        {
             let provider = gtk::CssProvider::new();
             provider.load_from_string(&brand_css(red, green, blue));
             if let Some(display) = gtk::gdk::Display::default() {
@@ -1268,6 +1277,7 @@ pub fn run(def: AppDef, start: StartEngine) -> glib::ExitCode {
         bern_ffi::platform::install(Services);
         bern_ffi::overlay::install(crate::overlay::Overlays);
         if let Err(message) = start_engine(&host(), start) {
+            bern_ffi::logs::frontend_log(bern_ffi::logs::Level::Error, "bern.gtk", &message);
             eprintln!("bern: {message}");
             failed_startup.set(true);
             windows::show_startup_error(application, &message);
@@ -1417,6 +1427,7 @@ pub(crate) mod tests {
                 content: false,
                 stream: false,
                 keyed: None,
+                per_session: false,
             })
             .collect();
         start(def)

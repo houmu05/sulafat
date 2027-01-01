@@ -16,7 +16,7 @@ permissions:
   contents: write
 
 env:
-  BERN_VERSION: 0.7.1
+  BERN_VERSION: 0.7.4
   RUST_VERSION: 1.100.1
 
 jobs:
@@ -51,7 +51,7 @@ jobs:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
 
-      - name: Install Bern 0.7.1 CLI
+      - name: Install Bern 0.7.4 CLI
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,6 +86,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $cargo = (Get-Command cargo -ErrorAction Stop).Source
+          $shimDir = Join-Path (Get-Location) 'lilt/target/bern/win-shim'
+          New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+          $rustc = Join-Path (Split-Path -Parent $cargo) 'rustc.exe'
+          & $rustc --edition 2021 -O scripts/windows-cargo-shim.rs -o (Join-Path $shimDir 'cargo.exe')
+          if ($LASTEXITCODE -ne 0) { throw "cargo shim build failed with exit code $LASTEXITCODE" }
+          # The shim applies scripts/patch-winui-runtime.py after Bern generates
+          # its WinUI runtime and before MSBuild compiles the C++ application.
+          $env:LILT_REAL_CARGO = $cargo
+          $env:PATH = $shimDir + ';' + $env:PATH
           Push-Location lilt
           try {
             & bern check --target windows
@@ -149,7 +159,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install Bern 0.7.1 CLI
+      - name: Install Bern 0.7.4 CLI
         shell: bash
         env:
           BERN_ARCH: ${{ matrix.bern_arch }}
@@ -163,7 +173,7 @@ jobs:
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/bern" --version
 
-      - name: Pin Bern glue crates to CLI version 0.7.1
+      - name: Pin Bern glue crates to CLI version 0.7.4
         shell: bash
         run: |
           set -euo pipefail
@@ -284,7 +294,7 @@ jobs:
           echo "BERN_GRADLE=$(command -v gradle)" >> "$GITHUB_ENV"
           echo "GRADLE_USER_HOME=$HOME/.gradle" >> "$GITHUB_ENV"
 
-      - name: Install Bern 0.7.1 CLI
+      - name: Install Bern 0.7.4 CLI
         shell: bash
         run: |
           set -euo pipefail
@@ -296,7 +306,7 @@ jobs:
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/bern" --version
 
-      - name: Pin Bern glue crates to CLI version 0.7.1
+      - name: Pin Bern glue crates to CLI version 0.7.4
         shell: bash
         run: |
           set -euo pipefail

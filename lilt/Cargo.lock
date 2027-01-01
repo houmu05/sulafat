@@ -201,9 +201,9 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bern"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce52d082eeb7ccb6f0b2bd65c38959c3e98e87dbef3ddeb62474cf4c1ef034c2"
+checksum = "d68bd9739263ea48da50619881b29c21a04f18d6e5f3788c01087a5ce15d0366"
 dependencies = [
  "bern-command",
  "bern-macros",
@@ -216,15 +216,16 @@ dependencies = [
 
 [[package]]
 name = "bern-command"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1311a867d74bd800d64304abfa47bdef4975a13f8309fc1571d4d8d124d8e0ef"
+checksum = "16071ab1bfdddc112e7e499ce710a7a22706b71218042b389a575428e744ed27"
 dependencies = [
  "bern-protocol",
  "block2",
  "dispatch2",
  "keyring",
  "libc",
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-avf-audio",
@@ -243,9 +244,9 @@ dependencies = [
 
 [[package]]
 name = "bern-ir"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caff00c073f924feb644645a3c4d5880ed0bc98c2cf3b20a8f597e2525e6d04f"
+checksum = "7daad67f8ca8967acbe0beb40e9ff1ec852dcddf929e1b1b125add82ddcd6c92"
 dependencies = [
  "bern-protocol",
  "serde",
@@ -254,9 +255,9 @@ dependencies = [
 
 [[package]]
 name = "bern-macros"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "070a0709e20d5ef5558de81a9071e9ec707cfda0c559d6029a6724b7cdf207be"
+checksum = "43843dc194d26300ee9d61a73d747b3ef16a2ed0af7ccaed7f6c35b16585133c"
 dependencies = [
  "bern-ir",
  "bern-protocol",
@@ -269,18 +270,18 @@ dependencies = [
 
 [[package]]
 name = "bern-media"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8a00548ef1f5c9bdbae42606fe304340c8f90197d42ae26f1d3bcbf35e9e55a"
+checksum = "a46d229fea8c05e1b54f6b7162fba99e639bcbbe5899444faefc12da101e58cf"
 dependencies = [
  "bern-protocol",
 ]
 
 [[package]]
 name = "bern-protocol"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756120f94fe01207a945e4cd269d7a13148737fc76c0ea367916f6a27172e38f"
+checksum = "b8c4a2739ed633a8400293d7929025bd55c7ffbf744d949164b51c6faa8fc449"
 dependencies = [
  "serde",
  "serde_json",
@@ -288,18 +289,18 @@ dependencies = [
 
 [[package]]
 name = "bern-runtime"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e27558019fe730005eaf9c68574847c4f0b8d56641b2bf55ace9bfd14f3f812"
+checksum = "5c8492a5f36c1abac6439a04b58d3be290cb2f84ec9517c97999d4cae06331e5"
 dependencies = [
  "bern-protocol",
 ]
 
 [[package]]
 name = "bern-script"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5959d1e9fb3e721a18ef6b4cb4be04fe58fecccd12b2467f3616e53246fcca2"
+checksum = "32388cdf363ff19c37d1333409eac78250d9aded96d304e429b1bc5c61bfe0d1"
 dependencies = [
  "bern-protocol",
  "cc",
@@ -309,9 +310,9 @@ dependencies = [
 
 [[package]]
 name = "bern-syntax"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e69ea4ed7cdcc3b7ea8568196a5693e59b7d45d2a124ce0892e0ed00557cc9b"
+checksum = "220aa181c60eb930a4b18a0a1aece1238da3ef3592532b60bd4d2ef8fb725451"
 dependencies = [
  "bern-media",
  "bern-protocol",

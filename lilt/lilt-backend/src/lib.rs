@@ -567,6 +567,11 @@ enum OnlineTaskResult {
         album_id: String,
         outcome: Result<Vec<OnlineSong>, String>,
     },
+    AlbumLookup {
+        generation: u64,
+        album_id: String,
+        outcome: Result<(OnlineArtistAlbum, Vec<OnlineSong>), String>,
+    },
     PlayAudio {
         generation: u64,
         outcome: Result<OnlinePlayAudio, OnlinePlayFailure>,
@@ -915,6 +920,8 @@ pub struct Backend {
     wake: Option<Waker>,
     base_position_ms: u64,
     current_duration_ms: u64,
+    /// First differing drag sample while confirming a real seek preview.
+    seek_preview_candidate: Option<(Instant, i64)>,
     volume: f32,
     audio_error: Option<String>,
     initialized: bool,
@@ -2405,6 +2412,15 @@ impl Default for Backend {
                 source_detail_online: String::new(),
                 position_label: "0:00".into(),
                 duration_label: "0:00".into(),
+                seek_preview_label: String::new(),
+                seek_preview_active: false,
+                seek_position: 0.0,
+                seek_played_width: 0,
+                seek_buffered_width: 0,
+                seek_thumb_x: 0,
+                seek_thumb_y: 6,
+                seek_thumb_width: 22,
+                seek_thumb_height: 48,
                 mode_label: "列表循环".into(),
                 play_mode: PlaybackMode::RepeatAll,
                 appearance: Appearance::System,
@@ -2533,6 +2549,7 @@ impl Default for Backend {
             wake: None,
             base_position_ms: 0,
             current_duration_ms: 0,
+            seek_preview_candidate: None,
             volume: 0.8,
             audio_error: None,
             initialized: false,
@@ -4339,7 +4356,11 @@ impl Backend {
             }
             self.state.status =
                 format!("专辑 · {} · {}", self.state.detail_title, album.source_name);
-            self.state.page_label = format!("共 {count} 首");
+            self.state.page_label = if count > 0 {
+                format!("共 {count} 首")
+            } else {
+                String::new()
+            };
             return;
         }
         self.state.detail_title.clear();
@@ -4785,6 +4806,11 @@ impl Backend {
         self.state.progress = 0;
         self.state.position_label = "0:00".into();
         self.state.duration_label = format_duration(track.duration_ms);
+        self.state.seek_preview_active = false;
+        self.seek_preview_candidate = None;
+        self.state.seek_preview_label.clear();
+        self.state.seek_position = 0.0;
+        self.update_seek_visuals(0, false);
         self.state.has_cover = false;
         self.state.cover = MediaSource::new("");
         self.state.has_cover_full = false;
@@ -5072,10 +5098,61 @@ impl Backend {
         } else {
             0
         };
-        self.state.progress = permille.clamp(0, 1000);
-        self.state.position_label = format_duration(position);
         self.state.playing = self.state.has_current && !snapshot.paused;
+        if self.state.seek_preview_active {
+            // Keep the dragged position on screen until `seek` commits it.
+            return position;
+        }
+        self.state.progress = permille.clamp(0, 1000);
+        self.state.seek_position = permille.clamp(0, 1000) as f64;
+        self.state.position_label = format_duration(position);
+        self.seek_preview_candidate = None;
+        self.update_seek_visuals(permille.clamp(0, 1000), false);
         position
+    }
+
+    fn current_buffered_permille(&self) -> i64 {
+        let Some(path) = &self.current_audio_path else {
+            return 1000;
+        };
+        let key = path.to_string_lossy();
+        let Some(gate) = self.stream_gates.get(key.as_ref()) else {
+            return 1000;
+        };
+        let status = gate.snapshot();
+        if status.complete {
+            return 1000;
+        }
+        if status.total_bytes == 0 {
+            return 0;
+        }
+        ((status.downloaded.min(status.total_bytes) as u128 * 1000) / status.total_bytes as u128)
+            as i64
+    }
+
+    fn apply_seek_preview(&mut self, permille: i64) {
+        let position =
+            (permille.clamp(0, 1000) as i128 * self.current_duration_ms as i128 / 1000) as u64;
+        self.state.seek_preview_label = format_duration(position);
+        self.update_seek_visuals(permille, true);
+    }
+
+    /// Fill the custom seek bar's three states: played, cached-but-unplayed,
+    /// and the background that remains uncached. Coordinates are thousandths
+    /// of the bar, so the UI can scale the same values to any width.
+    fn update_seek_visuals(&mut self, permille: i64, active: bool) {
+        let played = permille.clamp(0, 1000);
+        let buffered = self.current_buffered_permille();
+        let buffered_extra = (buffered - played).max(0);
+        let (thumb_width, thumb_height) = if active { (36, 80) } else { (28, 64) };
+        let thumb_y = (80 - thumb_height) / 2;
+        let thumb_x = (played - thumb_width / 2).clamp(0, 1000 - thumb_width);
+        self.state.seek_played_width = played;
+        self.state.seek_buffered_width = buffered_extra;
+        self.state.seek_thumb_x = thumb_x;
+        self.state.seek_thumb_y = thumb_y;
+        self.state.seek_thumb_width = thumb_width;
+        self.state.seek_thumb_height = thumb_height;
     }
 
     fn sync_lyrics(&mut self, position_ms: u64) {
@@ -5408,6 +5485,32 @@ impl Backend {
         };
         let generation = self.online_album_generation;
         let album_id = album.id.clone();
+        if album.remote_id.is_empty() {
+            // The current online song only carries the album title and artist.
+            // Resolve the remote album through its own gateway, then fetch its
+            // tracks in the same worker.
+            self.state.detail_online_status = "正在加载在线专辑…".into();
+            let placeholder = album.clone();
+            let tx = self.online_task_tx.clone();
+            let wake = self.wake.clone();
+            let spawned = thread::Builder::new()
+                .name("lilt-online-album-lookup".into())
+                .spawn(move || {
+                    let outcome = run_online_album_lookup_worker(gateway, placeholder);
+                    let _ = tx.send(OnlineTaskResult::AlbumLookup {
+                        generation,
+                        album_id,
+                        outcome,
+                    });
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                });
+            if let Err(error) = spawned {
+                self.state.detail_online_status = format!("在线专辑加载未能启动：{error}");
+            }
+            return;
+        }
         let remote_id = album.remote_id.clone();
         self.state.detail_online_status = "正在加载在线专辑…".into();
         let tx = self.online_task_tx.clone();
@@ -5459,6 +5562,37 @@ impl Backend {
         }
         if self.state.page == Page::Album {
             self.rebuild_view();
+        }
+    }
+
+    fn apply_online_album_lookup(
+        &mut self,
+        album_id: &str,
+        outcome: Result<(OnlineArtistAlbum, Vec<OnlineSong>), String>,
+    ) {
+        if self.online_album_requested != album_id
+            || self
+                .online_album_info
+                .as_ref()
+                .is_none_or(|album| album.id != album_id)
+        {
+            return;
+        }
+        match outcome {
+            Ok((mut album, songs)) => {
+                album.id = album_id.to_string();
+                self.online_album_info = Some(album);
+                self.apply_online_album_songs(album_id, Ok(songs));
+            }
+            Err(error) => {
+                self.online_album_songs.clear();
+                self.state.detail_online_tracks.clear();
+                self.state.has_detail_online_tracks = false;
+                self.state.detail_online_status = format!("在线专辑加载失败：{error}");
+                if self.state.page == Page::Album {
+                    self.rebuild_view();
+                }
+            }
         }
     }
 
@@ -6042,6 +6176,16 @@ impl Backend {
                     return;
                 }
                 self.apply_online_album_songs(&album_id, outcome);
+            }
+            OnlineTaskResult::AlbumLookup {
+                generation,
+                album_id,
+                outcome,
+            } => {
+                if generation != self.online_album_generation || !self.lua_enabled {
+                    return;
+                }
+                self.apply_online_album_lookup(&album_id, outcome);
             }
             OnlineTaskResult::PlayAudio {
                 generation,
@@ -8704,6 +8848,51 @@ fn online_album_from_item(
     })
 }
 
+/// Pick the online album that matches an exact title and the current track's
+/// artist credit. A different album by the same artist is left alone.
+fn pick_online_album(
+    value: &serde_json::Value,
+    title: &str,
+    artist: &str,
+    plugin_id: &str,
+    source_name: &str,
+) -> Option<OnlineArtistAlbum> {
+    let items = value.get("albums").and_then(serde_json::Value::as_array)?;
+    let target = lilt_domain::normalize(title);
+    if target.is_empty() {
+        return None;
+    }
+    let credits = artist_search_queries(artist);
+    let mut best: Option<(u8, OnlineArtistAlbum)> = None;
+    for item in items {
+        let Some(album) = online_album_from_item(item, plugin_id, source_name) else {
+            continue;
+        };
+        if lilt_domain::normalize(&album.title) != target {
+            continue;
+        }
+        let artist_score = if credits.is_empty() {
+            0
+        } else {
+            credits
+                .iter()
+                .map(|credit| artist_name_match_score(credit, &album.artist))
+                .max()
+                .unwrap_or(0)
+        };
+        if !credits.is_empty() && artist_score == 0 {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| artist_score > *best_score)
+        {
+            best = Some((artist_score, album));
+        }
+    }
+    best.map(|(_, album)| album)
+}
+
 fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
     AlbumCard {
         id: album.id.clone(),
@@ -9009,6 +9198,59 @@ fn run_album_songs_worker(
     let mut songs = Vec::new();
     fetch_album_songs(&mut runtime, &gateway, &album_remote_id, &mut songs)?;
     Ok(songs)
+}
+
+/// Resolve an online album from the title and artist carried by the current
+/// online song, then fetch its tracks with the same gateway.
+fn run_online_album_lookup_worker(
+    gateway: OnlineGateway,
+    placeholder: OnlineArtistAlbum,
+) -> Result<(OnlineArtistAlbum, Vec<OnlineSong>), String> {
+    let mut runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+        .map_err(|error| format!("无法加载在线插件：{error}"))?;
+    let mut queries = vec![placeholder.title.clone()];
+    if !placeholder.artist.trim().is_empty() {
+        queries.push(format!("{} {}", placeholder.title, placeholder.artist));
+    }
+    let mut resolved = None;
+    let mut problem = String::new();
+    for (index, query) in queries.iter().enumerate() {
+        if index > 0 {
+            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        }
+        match retry_gateway_call(
+            || runtime.search_albums(&gateway.provider, query, 20, 0),
+            thread::sleep,
+        ) {
+            Ok(value) if value.get("error").is_none() => {
+                if let Some(album) = pick_online_album(
+                    &value,
+                    &placeholder.title,
+                    &placeholder.artist,
+                    &placeholder.plugin_id,
+                    &gateway.plugin_name,
+                ) {
+                    resolved = Some(album);
+                    break;
+                }
+            }
+            Ok(value) => problem = gateway_error_text(&value),
+            Err(failure) => problem = gateway_call_failure_text(failure),
+        }
+    }
+    let Some(mut album) = resolved else {
+        return Err(if problem.is_empty() {
+            "没有找到这张在线专辑".into()
+        } else {
+            problem
+        });
+    };
+    // Keep the id that the album page was opened with; the remote id is what
+    // the gateway's albumSongs operation needs.
+    album.id = placeholder.id;
+    let mut songs = Vec::new();
+    fetch_album_songs(&mut runtime, &gateway, &album.remote_id, &mut songs)?;
+    Ok((album, songs))
 }
 
 /// Resolve one artist across every search-capable gateway: find matching
@@ -9677,7 +9919,15 @@ fn online_play_audio_worker(
         return Err("cancelled".into());
     }
     let target_bytes = online_start_buffer_bytes(song, &source);
+    let total_bytes = if source.size > 0 {
+        source.size
+    } else if source.bit_rate > 0 && song.duration_ms > 0 {
+        source.bit_rate.saturating_mul(song.duration_ms) / 8_000
+    } else {
+        0
+    };
     let gate = StreamGate::new();
+    gate.set_total_bytes(total_bytes);
     spawn_online_stream_download(
         runtime.manifest().permissions.clone(),
         source.url,
@@ -12227,6 +12477,10 @@ impl lilt::Engine for Backend {
                 AudioEvent::Error(error) => {
                     self.release_current_audio_lease();
                     self.cancel_active_online_stream();
+                    if self.state.current_online {
+                        self.state.online_status =
+                            format!("{} · 播放失败：{error}", self.state.current_source);
+                    }
                     self.state.feedback = format!("播放失败：{error}");
                     self.state.playing = false;
                     self.queue.stop();
@@ -13142,6 +13396,31 @@ impl lilt::Commands for Backend {
                     self.rebuild_view();
                     return Ok(());
                 }
+                // A currently playing online track only carries its album
+                // title. Open the album page immediately and resolve the
+                // remote album through the gateway that supplied the song.
+                if self.state.current_online
+                    && let Some(info) = self.online_track_cache.get(&self.state.current_id).cloned()
+                    && !info.song.album.trim().is_empty()
+                    && lilt_domain::normalize(&info.song.album) == lilt_domain::normalize(&album)
+                {
+                    let placeholder_id =
+                        format!("{}:album-search:{}", info.song.plugin_id, info.song.album);
+                    self.selected_album = placeholder_id.clone();
+                    self.online_album_info = Some(OnlineArtistAlbum {
+                        id: placeholder_id,
+                        remote_id: String::new(),
+                        plugin_id: info.song.plugin_id.clone(),
+                        source_name: info.source_name.clone(),
+                        title: info.song.album.clone(),
+                        artist: info.song.artist.clone(),
+                        song_count: 0,
+                    });
+                    self.navigate(Page::Album);
+                    self.page = 0;
+                    self.rebuild_view();
+                    return Ok(());
+                }
                 Err(local_error)
             }
         }
@@ -13751,6 +14030,64 @@ impl lilt::Commands for Backend {
         Ok(())
     }
 
+    fn set_play_mode(&mut self, mode: PlaybackMode) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let target = match mode {
+            PlaybackMode::Sequence => PlayMode::Sequence,
+            PlaybackMode::RepeatAll => PlayMode::RepeatAll,
+            PlaybackMode::RepeatOne => PlayMode::RepeatOne,
+            PlaybackMode::Shuffle => PlayMode::Shuffle,
+        };
+        if self.queue.mode() != target {
+            self.queue.set_mode(target);
+            self.save_queue_state(false);
+        }
+        let mode = self.queue.mode();
+        self.state.mode_label = mode.label().into();
+        self.state.play_mode = match mode {
+            PlayMode::Sequence => PlaybackMode::Sequence,
+            PlayMode::RepeatAll => PlaybackMode::RepeatAll,
+            PlayMode::RepeatOne => PlaybackMode::RepeatOne,
+            PlayMode::Shuffle => PlaybackMode::Shuffle,
+        };
+        Ok(())
+    }
+
+    fn preview_seek(&mut self, permille: f64) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if self.current_duration_ms == 0 {
+            return Ok(());
+        }
+        let permille = permille.round().clamp(0.0, 1000.0) as i64;
+        if self.state.seek_preview_active {
+            self.apply_seek_preview(permille);
+            return Ok(());
+        }
+        let current = self.state.progress.clamp(0, 1000);
+        if (permille - current).abs() <= 40 {
+            self.seek_preview_candidate = None;
+            return Ok(());
+        }
+        // Watch() also fires once on mount with the draft's previous value.
+        // A single differing sample is only a candidate; real drags send
+        // several samples, while the periodic sync clears the candidate.
+        let now = Instant::now();
+        if let Some((first_at, _)) = self.seek_preview_candidate
+            && now.duration_since(first_at) <= Duration::from_millis(500)
+        {
+            self.seek_preview_candidate = None;
+            self.state.seek_preview_active = true;
+            self.apply_seek_preview(permille);
+        } else {
+            self.seek_preview_candidate = Some((now, permille));
+        }
+        Ok(())
+    }
+
+    fn seek_from_bar(&mut self, permille: f64) -> Result<(), CommandError> {
+        self.seek(permille.round() as i64)
+    }
+
     fn seek(&mut self, permille: i64) -> Result<(), CommandError> {
         self.ensure_initialized();
         let Some(audio) = &self.audio else {
@@ -13764,6 +14101,9 @@ impl lilt::Commands for Backend {
         if !self.state.has_current || self.current_duration_ms == 0 {
             return Err(CommandError::new("nothing_playing", "还没有正在播放的歌曲"));
         }
+        self.state.seek_preview_active = false;
+        self.seek_preview_candidate = None;
+        self.state.seek_preview_label.clear();
         let permille = permille.clamp(0, 1000) as u64;
         let target = self.current_duration_ms as i128 * permille as i128 / 1000;
         let target = target as u64;
@@ -13772,7 +14112,9 @@ impl lilt::Commands for Backend {
             .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
         self.base_position_ms = target;
         self.state.progress = permille as i64;
+        self.state.seek_position = permille as f64;
         self.state.position_label = format_duration(target);
+        self.update_seek_visuals(permille as i64, false);
         self.sync_lyrics_forced(target);
         self.center_current_lyric();
         Ok(())
@@ -17428,6 +17770,322 @@ return {
                 .artist_online_status
                 .contains("1 首歌曲 · 1 张专辑")
         );
+    }
+
+    #[test]
+    fn online_album_picker_requires_exact_title_and_matching_artist() {
+        let value = serde_json::json!({ "albums": [
+            {
+                "id": "wrong-artist",
+                "title": "Vessels 2.0",
+                "artists": [{ "id": "x", "name": "Someone Else" }],
+                "songCount": 2
+            },
+            {
+                "id": "a2",
+                "title": "Vessels 2.0",
+                "artists": [{ "id": "s", "name": "STARSET" }],
+                "songCount": 15
+            },
+            {
+                "id": "a3",
+                "title": "Vessels",
+                "artists": [{ "id": "s", "name": "STARSET" }],
+                "songCount": 10
+            }
+        ] });
+        let picked =
+            pick_online_album(&value, "vessels 2.0", "STARSET", "test.plugin", "测试网关").unwrap();
+        assert_eq!(picked.remote_id, "a2");
+        assert_eq!(picked.id, "test.plugin:album:a2");
+        assert_eq!(picked.title, "Vessels 2.0");
+        assert_eq!(picked.artist, "STARSET");
+        assert_eq!(picked.song_count, 15);
+        assert_eq!(picked.source_name, "测试网关");
+
+        // A different artist must not open their album with the same title.
+        assert!(
+            pick_online_album(
+                &value,
+                "Vessels 2.0",
+                "Other Artist",
+                "test.plugin",
+                "测试网关"
+            )
+            .is_none()
+        );
+        // Similar titles are not enough.
+        assert!(
+            pick_online_album(
+                &value,
+                "Vessels 2.0 (Deluxe)",
+                "STARSET",
+                "test.plugin",
+                "测试网关"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn online_album_lookup_resolves_title_and_tracks_through_one_gateway() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-album-lookup-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("plugin-data")).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "id": "test.album",
+                "name": "Album test gateway",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "type": "gateway",
+                "provider": "test_album",
+                "entry": "entry.lua",
+                "capabilities": ["search"],
+                "permissions": {
+                    "network": [],
+                    "media": [],
+                    "storage": false,
+                    "filesystem": false,
+                    "data": []
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.lua"),
+            r#"return {
+    call = function(operation, args)
+        args = args or {}
+        if operation == "search" then
+            if type(args.types) ~= "table"
+                or #args.types ~= 1
+                or args.types[1] ~= "albums" then
+                return { error = { reason = "expected album-only search" } }
+            end
+            if args.query == "Vessels 2.0" or args.query == "Vessels 2.0 STARSET" then
+                return { albums = {
+                    { id = "wrong", title = "Vessels 2.0", artists = {{ name = "Someone Else" }}, songCount = 2 },
+                    { id = "a2", title = "Vessels 2.0", artists = {{ name = "STARSET" }}, songCount = 2 },
+                    { id = "a3", title = "Vessels", artists = {{ name = "STARSET" }}, songCount = 10 },
+                } }
+            end
+            return { albums = {} }
+        elseif operation == "albumSongs" then
+            if args.id ~= "a2" then
+                error("albumSongs called with the wrong remote album")
+            end
+            return {
+                { id = "as1", title = "Last To Fall", artists = {{ name = "STARSET" }}, albumName = "Vessels 2.0", durationMs = 303000 },
+                { id = "as2", title = "Monster", artists = {{ name = "STARSET" }}, albumName = "Vessels 2.0", durationMs = 260000 },
+            }
+        end
+        error("unsupported operation: " .. tostring(operation))
+    end,
+}"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let gateway = OnlineGateway {
+            plugin_id: "test.album".into(),
+            provider: "test_album".into(),
+            plugin_name: "Album test gateway".into(),
+            source,
+            options: RuntimeOptions {
+                data_dir: Some(dir.join("plugin-data")),
+                ..RuntimeOptions::default()
+            },
+        };
+        let placeholder = OnlineArtistAlbum {
+            id: "test.album:album-search:Vessels 2.0".into(),
+            remote_id: String::new(),
+            plugin_id: "test.album".into(),
+            source_name: "Album test gateway".into(),
+            title: "Vessels 2.0".into(),
+            artist: "STARSET".into(),
+            song_count: 0,
+        };
+
+        let (album, songs) = run_online_album_lookup_worker(gateway, placeholder.clone()).unwrap();
+        assert_eq!(album.id, placeholder.id);
+        assert_eq!(album.remote_id, "a2");
+        assert_eq!(album.title, "Vessels 2.0");
+        assert_eq!(album.artist, "STARSET");
+        assert_eq!(album.song_count, 2);
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].id, "test.album:song:as1");
+        assert_eq!(songs[0].title, "Last To Fall");
+        assert_eq!(songs[1].title, "Monster");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_online_album_link_opens_online_album_page() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        let song = test_online_song(
+            "test.plugin",
+            "测试网关",
+            "1313318715",
+            "Last To Fall",
+            "STARSET",
+            "Vessels 2.0",
+        );
+        backend.online_track_cache.insert(
+            song.id.clone(),
+            OnlineTrackInfo {
+                meta: "测试网关 · 在线播放".into(),
+                cover_path: None,
+                lyric: None,
+                lyric_note: String::new(),
+                song: song.clone(),
+                source_name: "测试网关".into(),
+                actual_quality: "standard".into(),
+            },
+        );
+        backend.state.has_current = true;
+        backend.state.current_online = true;
+        backend.state.current_id = song.id.clone();
+        backend.state.current_title = song.title.clone();
+        backend.state.current_artist = song.artist.clone();
+        backend.state.current_album = song.album.clone();
+        backend.lua_enabled = false;
+
+        <Backend as lilt::Commands>::open_album(&mut backend, "Vessels 2.0".into()).unwrap();
+        assert_eq!(backend.state.page, Page::Album);
+        assert!(backend.state.detail_is_online);
+        assert_eq!(backend.state.detail_title, "Vessels 2.0");
+        assert_eq!(backend.state.detail_artist, "STARSET");
+        assert_eq!(backend.state.detail_meta, "在线专辑 · 测试网关");
+        assert_eq!(backend.state.page_label, "");
+        assert!(backend.state.detail_online_status.contains("Lua"));
+        let pending = backend.online_album_info.clone().unwrap();
+        assert!(pending.remote_id.is_empty());
+        assert_eq!(pending.id, backend.online_album_requested);
+
+        // Simulate the gateway lookup finishing with the resolved remote
+        // album and its tracks.
+        let mut resolved = pending.clone();
+        resolved.remote_id = "a2".into();
+        resolved.song_count = 2;
+        backend.apply_online_album_lookup(
+            &pending.id,
+            Ok((
+                resolved,
+                vec![
+                    song,
+                    test_online_song(
+                        "test.plugin",
+                        "测试网关",
+                        "s2",
+                        "Monster",
+                        "STARSET",
+                        "Vessels 2.0",
+                    ),
+                ],
+            )),
+        );
+        assert_eq!(backend.state.page, Page::Album);
+        assert_eq!(backend.state.detail_title, "Vessels 2.0");
+        assert_eq!(backend.state.detail_artist, "STARSET");
+        assert!(backend.state.has_detail_online_tracks);
+        assert_eq!(backend.state.detail_online_tracks.len(), 2);
+        assert_eq!(backend.state.detail_online_tracks[0].title, "Last To Fall");
+        assert_eq!(backend.state.page_label, "共 2 首");
+        let album = backend.online_album_info.as_ref().unwrap();
+        assert_eq!(album.id, pending.id);
+        assert_eq!(album.remote_id, "a2");
+        assert_eq!(backend.online_album_songs.len(), 2);
+
+        // A different album title is still rejected instead of reusing the
+        // current song's online album.
+        let error = <Backend as lilt::Commands>::open_album(&mut backend, "Another Album".into())
+            .unwrap_err();
+        assert_eq!(error.code, "unknown_album");
+    }
+
+    #[test]
+    fn set_play_mode_selects_the_requested_mode_without_cycling() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        for (mode, stored, label) in [
+            (PlaybackMode::Shuffle, PlayMode::Shuffle, "随机播放"),
+            (PlaybackMode::RepeatOne, PlayMode::RepeatOne, "单曲循环"),
+            (PlaybackMode::Sequence, PlayMode::Sequence, "顺序播放"),
+            (PlaybackMode::RepeatAll, PlayMode::RepeatAll, "列表循环"),
+        ] {
+            // Keep the persisted mode in step so this command test never
+            // writes to a developer's real app data directory.
+            backend.persist.play_mode = Some(stored);
+            <Backend as lilt::Commands>::set_play_mode(&mut backend, mode.clone()).unwrap();
+            assert_eq!(backend.queue.mode(), stored);
+            assert_eq!(backend.state.play_mode, mode);
+            assert_eq!(backend.state.mode_label, label);
+        }
+        // Choosing the mode that is already active stays on it.
+        backend.persist.play_mode = Some(PlayMode::RepeatOne);
+        <Backend as lilt::Commands>::set_play_mode(&mut backend, PlaybackMode::RepeatOne).unwrap();
+        assert_eq!(backend.queue.mode(), PlayMode::RepeatOne);
+    }
+
+    #[test]
+    fn seek_preview_splits_played_buffered_and_uncached_segments() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.current_duration_ms = 200_000;
+        backend.current_audio_path = Some(PathBuf::from("streaming-track"));
+        let gate = StreamGate::new();
+        gate.set_total_bytes(1000);
+        gate.set_downloaded(400);
+        backend
+            .stream_gates
+            .insert("streaming-track".into(), gate.clone());
+        backend.update_seek_visuals(0, false);
+        assert_eq!(backend.state.seek_played_width, 0);
+        assert_eq!(backend.state.seek_buffered_width, 400);
+        assert_eq!(backend.state.seek_thumb_width, 28);
+        assert_eq!(backend.state.seek_thumb_x, 0);
+
+        // A lone far-away sample is only a candidate (Watch fires on mount
+        // with a stale draft). A second sample confirms a real drag.
+        <Backend as lilt::Commands>::preview_seek(&mut backend, 500.0).unwrap();
+        assert!(!backend.state.seek_preview_active);
+        <Backend as lilt::Commands>::preview_seek(&mut backend, 520.0).unwrap();
+        assert!(backend.state.seek_preview_active);
+        assert_eq!(backend.state.seek_preview_label, "1:44");
+        assert_eq!(backend.state.seek_played_width, 520);
+        assert_eq!(backend.state.seek_buffered_width, 0);
+        assert_eq!(backend.state.seek_thumb_width, 36);
+        assert_eq!(backend.state.seek_thumb_height, 80);
+        assert_eq!(backend.state.seek_thumb_x, 502);
+        assert_eq!(backend.state.seek_thumb_y, 0);
+
+        // Dragging backwards inside the cached range restores a buffered segment.
+        <Backend as lilt::Commands>::preview_seek(&mut backend, 200.0).unwrap();
+        assert_eq!(backend.state.seek_played_width, 200);
+        assert_eq!(backend.state.seek_buffered_width, 200);
+        assert_eq!(backend.state.seek_preview_label, "0:40");
+
+        // Sync echoes near the actual position are ignored while inactive.
+        backend.state.seek_preview_active = false;
+        backend.state.progress = 100;
+        backend.update_seek_visuals(100, false);
+        <Backend as lilt::Commands>::preview_seek(&mut backend, 110.0).unwrap();
+        assert!(!backend.state.seek_preview_active);
+
+        // Cached/local tracks are fully buffered, so only played and cached
+        // segments remain.
+        backend.stream_gates.clear();
+        backend.update_seek_visuals(100, false);
+        assert_eq!(backend.state.seek_played_width, 100);
+        assert_eq!(backend.state.seek_buffered_width, 900);
+        assert_eq!(backend.state.seek_thumb_width, 28);
+        assert_eq!(backend.state.seek_thumb_x, 86);
+        let _ = gate;
     }
 
     #[test]

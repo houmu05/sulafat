@@ -438,6 +438,26 @@ impl PluginRuntime {
         )
     }
 
+    /// Call `search` asking the gateway for album results only.
+    pub fn search_albums(
+        &mut self,
+        provider: &str,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Json, PluginError> {
+        self.call(
+            "search",
+            json!({
+                "platform": provider,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+                "types": ["albums"],
+            }),
+        )
+    }
+
     /// Call `artistSongs` for one paged slice of a remote artist's catalog.
     pub fn artist_songs(
         &mut self,

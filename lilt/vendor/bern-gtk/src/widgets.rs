@@ -1232,6 +1232,7 @@ pub struct ButtonProps {
     pub menu: Vec<Option<MenuItem>>,
     pub double_tap: Option<Act>,
     pub cursor: Option<&'static str>,
+    pub window_drag: Option<Get>,
 }
 
 fn register_button(
@@ -1320,7 +1321,18 @@ pub fn Button(p: &Parent, ctx: &Ctx, props: ButtonProps, action: Option<Act>) {
     let (run, set_file) =
         crate::features::picking(ctx, props.pick.clone(), bound_action(ctx, &action));
     let run = crate::features::pasting(ctx, props.paste, run);
-    crate::gestures::button_clicks(&button, run.clone(), bound_action(ctx, &props.double_tap));
+    let window_drag = props.window_drag.as_ref().map(|get| {
+        let at = ctx.clone();
+        let get = Rc::clone(get);
+        Rc::new(move || crate::value::truthy(&get(&at))) as Rc<dyn Fn() -> bool>
+    });
+    crate::gestures::button_clicks(
+        ctx.win(),
+        &button,
+        run.clone(),
+        bound_action(ctx, &props.double_tap),
+        window_drag,
+    );
     register_button(
         ctx,
         &button,
@@ -4569,15 +4581,17 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
     paned.set_vexpand(true);
     paned.set_resize_start_child(true);
     paned.set_resize_end_child(true);
-    paned.set_shrink_start_child(false);
-    paned.set_shrink_end_child(false);
+    paned.set_shrink_start_child(true);
+    paned.set_shrink_end_child(true);
 
     let box1 = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let box2 = gtk::Box::new(gtk::Orientation::Vertical, 0);
     box1.set_hexpand(true);
     box1.set_vexpand(true);
+    box1.set_overflow(gtk::Overflow::Hidden);
     box2.set_hexpand(true);
     box2.set_vexpand(true);
+    box2.set_overflow(gtk::Overflow::Hidden);
     first(&Parent::of_box(&box1), ctx);
     second(&Parent::of_box(&box2), ctx);
     paned.set_start_child(Some(&box1));
@@ -4585,34 +4599,6 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
 
     let min_first = Rc::new(Cell::new(120.0_f64));
     let min_second = Rc::new(Cell::new(120.0_f64));
-    if let Some(m1) = &props.min_first {
-        let b = box1.clone();
-        let slot = Rc::clone(&min_first);
-        let vert = props.vertical;
-        bind_number(ctx, m1, None, &box1, move |v| {
-            let px = v.max(24.0);
-            slot.set(px);
-            if vert {
-                b.set_size_request(-1, px.round() as i32);
-            } else {
-                b.set_size_request(px.round() as i32, -1);
-            }
-        });
-    }
-    if let Some(m2) = &props.min_second {
-        let b = box2.clone();
-        let slot = Rc::clone(&min_second);
-        let vert = props.vertical;
-        bind_number(ctx, m2, None, &box2, move |v| {
-            let px = v.max(24.0);
-            slot.set(px);
-            if vert {
-                b.set_size_request(-1, px.round() as i32);
-            } else {
-                b.set_size_request(px.round() as i32, -1);
-            }
-        });
-    }
 
     let local_ratio = Rc::new(crate::reactive::Cell::new(0.5_f64));
     let syncing = Rc::new(Cell::new(false));
@@ -4684,11 +4670,15 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
             let total_f = f64::from(total);
             let min_a = min_first.get().max(0.0);
             let min_b = min_second.get().max(0.0);
-            let (lo, hi) = if total_f > min_a + min_b {
+            let min_sum = min_a + min_b;
+            let (lo, hi) = if total_f > min_sum {
                 (
                     (min_a / total_f).clamp(0.05, 0.90),
                     (1.0 - min_b / total_f).clamp(0.05, 0.95),
                 )
+            } else if min_sum > 0.0 {
+                let share = (min_a / min_sum).clamp(0.05, 0.95);
+                (share, share)
             } else {
                 (0.05, 0.95)
             };
@@ -4709,6 +4699,26 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
             true
         })
     };
+    if let Some(m1) = &props.min_first {
+        let slot = Rc::clone(&min_first);
+        let pw = paned.clone();
+        let apply = Rc::clone(&apply_position);
+        let peek = Rc::clone(&peek_ratio);
+        bind_number(ctx, m1, None, &box1, move |v| {
+            slot.set(v.max(24.0));
+            let _ = apply(&pw, peek());
+        });
+    }
+    if let Some(m2) = &props.min_second {
+        let slot = Rc::clone(&min_second);
+        let pw = paned.clone();
+        let apply = Rc::clone(&apply_position);
+        let peek = Rc::clone(&peek_ratio);
+        bind_number(ctx, m2, None, &box2, move |v| {
+            slot.set(v.max(24.0));
+            let _ = apply(&pw, peek());
+        });
+    }
     {
         let paned_eff = paned.clone();
         let read = Rc::clone(&read_ratio);
@@ -4722,25 +4732,25 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
         let apply = Rc::clone(&apply_position);
         let peek = Rc::clone(&peek_ratio);
         let applied_initial = Rc::clone(&applied_initial);
+        let last_total_tick = Rc::clone(&last_total);
+        let vert = props.vertical;
         paned.connect_map(move |pw| {
-            if applied_initial.get() {
-                return;
-            }
-            if apply(pw, peek()) {
-                return;
+            if !applied_initial.get() {
+                let _ = apply(pw, peek());
             }
             let apply_tick = Rc::clone(&apply);
             let peek_tick = Rc::clone(&peek);
             let applied_tick = Rc::clone(&applied_initial);
+            let last_tick = Rc::clone(&last_total_tick);
             pw.add_tick_callback(move |w, _| {
-                if applied_tick.get() || !w.is_mapped() {
-                    return glib::ControlFlow::Break;
+                if !w.is_mapped() {
+                    return glib::ControlFlow::Continue;
                 }
-                if apply_tick(w, peek_tick()) {
-                    glib::ControlFlow::Break
-                } else {
-                    glib::ControlFlow::Continue
+                let total = if vert { w.height() } else { w.width() };
+                if total > 10 && (!applied_tick.get() || (total - last_tick.get()).abs() > 1) {
+                    let _ = apply_tick(w, peek_tick());
                 }
+                glib::ControlFlow::Continue
             });
         });
     }
@@ -4752,6 +4762,8 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
         let applied_initial = Rc::clone(&applied_initial);
         let last_total = Rc::clone(&last_total);
         let pending_sync = Rc::clone(&pending_sync);
+        let min_first_drag = Rc::clone(&min_first);
+        let min_second_drag = Rc::clone(&min_second);
         let vert = props.vertical;
         paned.connect_position_notify(move |pw| {
             if syncing.get() {
@@ -4777,7 +4789,28 @@ pub fn SplitPane(p: &Parent, ctx: &Ctx, props: SplitPaneProps, first: Build, sec
                 }
                 return;
             }
-            write(f64::from(pw.position()) / f64::from(total));
+            let total_f = f64::from(total);
+            let min_a = min_first_drag.get().max(0.0);
+            let min_b = min_second_drag.get().max(0.0);
+            let min_sum = min_a + min_b;
+            let (lo, hi) = if total_f > min_sum {
+                let l = (min_a / total_f).clamp(0.05, 0.90);
+                (l, (1.0 - min_b / total_f).clamp(0.05, 0.95).max(l))
+            } else if min_sum > 0.0 {
+                let share = (min_a / min_sum).clamp(0.05, 0.95);
+                (share, share)
+            } else {
+                (0.05, 0.95)
+            };
+            let raw = f64::from(pw.position()) / total_f;
+            let clamped = raw.clamp(lo, hi);
+            let clamped_pos = (total_f * clamped).round() as i32;
+            if (pw.position() - clamped_pos).abs() > 1 {
+                syncing.set(true);
+                pw.set_position(clamped_pos);
+                syncing.set(false);
+            }
+            write(clamped);
         });
     }
     p.add(&paned);
@@ -4998,11 +5031,26 @@ pub fn BottomSheet(_p: &Parent, ctx: &Ctx, props: BottomSheetProps, children: Bu
     scroller.set_vexpand(true);
     dialog.set_child(Some(&scroller));
 
+    win.enter_modal();
+    let modal_released = Rc::new(Cell::new(false));
+    let release_modal = {
+        let win = Rc::downgrade(&win);
+        let modal_released = Rc::clone(&modal_released);
+        move || {
+            if !modal_released.replace(true)
+                && let Some(win) = win.upgrade()
+            {
+                win.leave_modal();
+            }
+        }
+    };
     let closed_from_cleanup = Rc::new(Cell::new(false));
     let dismiss = bound_action(ctx, &props.dismiss);
     {
         let cleanup_flag = Rc::clone(&closed_from_cleanup);
+        let release_on_closed = release_modal.clone();
         dialog.connect_closed(move |_| {
+            release_on_closed();
             if !cleanup_flag.get()
                 && let Some(act) = &dismiss
             {
@@ -5013,6 +5061,7 @@ pub fn BottomSheet(_p: &Parent, ctx: &Ctx, props: BottomSheetProps, children: Bu
     dialog.present(Some(&win.window));
     let d_clean = dialog.clone();
     crate::reactive::on_cleanup(move || {
+        release_modal();
         closed_from_cleanup.set(true);
         d_clean.force_close();
     });

@@ -104,6 +104,17 @@ $localBern = Join-Path $tools 'bern-cli\bern.exe'
 if (Test-Path -LiteralPath $localBern -PathType Leaf) { $bern = $localBern }
 else { $bern = (Get-Command bern -ErrorAction Stop).Source }
 
+# Bern's Windows build regenerates its C++ runtime and then calls cargo for the
+# glue before MSBuild. A thin cargo shim first on PATH applies the rounded
+# flyout-presenter patch after generation and before compilation; the tests
+# and metadata calls below keep using the real $cargo directly.
+$shimDir = Join-Path $lilt 'target\bern\win-shim'
+New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+& (Join-Path (Split-Path -Parent $cargo) 'rustc.exe') --edition 2021 -O (Join-Path $root 'scripts\windows-cargo-shim.rs') -o (Join-Path $shimDir 'cargo.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows cargo shim' }
+$env:LILT_REAL_CARGO = $cargo
+$env:PATH = $shimDir + ';' + $env:PATH
+
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $work = Join-Path $OutputDirectory ('.build-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -243,7 +254,7 @@ Sulafat / 天琴 — Windows x64 免安装测试版（原生）
 - Lua 是 Lazer 风格核心子集（使用 Luau，非 Lazer 的 Lua 5.3 实现），不支持 ZIP 安装、文件沙箱、socket/WebSocket/timer/player/UI；不能称为完整 Lazer 兼容。
 - 网易云 Lua 插件不随包分发，需从独立的 Sulafat Lua 插件仓库获取并复制到插件目录；包内仅带 examples\plugins 示例插件与说明。
 - 浅色/深色 + 跟随系统（默认），动态专辑强调色对两种外观分别校正对比度；系统字体；未提供手动封面/歌词匹配。
-- 搜索框仍是 Bern 0.7.1 TextInput 的原生默认小圆角（该版本没有圆角属性），其它 Picker/按钮圆角已补齐。
+- 搜索框仍是 Bern 0.7.4 TextInput 的原生默认小圆角（该版本没有圆角属性），其它 Picker/按钮圆角已补齐。
 - 本 ZIP 为免安装便携版，不使用安装器；安装版请使用发行页的 setup.exe。删除整个文件夹即可卸载便携版，用户数据需要时手动删除 %LOCALAPPDATA%\Lilt。
 - 这是测试版，不是正式稳定版。
 
@@ -264,7 +275,7 @@ Bern 运行时、Fluent 图标字体、字体、Windows 运行库及其它第三
     architecture = 'x64'
     kind = 'portable-beta'
     license = 'GPL-3.0-or-later'
-    ui = 'Rust + Bern 0.7.1 (WinUI 3 / XAML Islands)'
+    ui = 'Rust + Bern 0.7.4 (WinUI 3 / XAML Islands)'
     builtAt = [DateTime]::UtcNow.ToString('o')
     rustc = ((& (Join-Path (Split-Path -Parent $cargo) 'rustc.exe') --version) | Out-String).Trim()
     bern = ((& $bern --version) | Out-String).Trim()

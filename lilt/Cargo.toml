@@ -17,7 +17,7 @@ rust-version = "1.100"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-bern = { version = "0.7.1" }
+bern = { version = "=0.7.4" }
 lilt-protocol = { path = "lilt-protocol" }
 lilt-backend = { path = "lilt-backend" }
 lilt-domain = { path = "crates/lilt-domain" }

@@ -81,7 +81,7 @@ patch_android_project() {
 case "$MANIFEST" in
   */target/bern/*|target/bern/*)
     if [ -f "$MANIFEST" ]; then
-      sed -i 's/\^0\.7\.1/=0.7.1/g; s/"0\.7\.1"/"=0.7.1"/g' "$MANIFEST"
+      sed -i 's/\^0\.7\.4/=0.7.4/g; s/"0\.7\.4"/"=0.7.4"/g' "$MANIFEST"
       if has_bern_gtk "$MANIFEST" && ! grep -q '^\[patch\.crates-io\]' "$MANIFEST"; then
         if [ ! -f "$VENDOR/Cargo.toml" ]; then
           echo "error: vendored bern-gtk not found at $VENDOR" >&2

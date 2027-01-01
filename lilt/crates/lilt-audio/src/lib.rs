@@ -77,6 +77,7 @@ struct StreamGateInner {
 #[derive(Clone, Debug, Default)]
 struct StreamGateState {
     downloaded: u64,
+    total_bytes: u64,
     complete: bool,
     cancelled: bool,
     failed: Option<String>,
@@ -85,6 +86,8 @@ struct StreamGateState {
 #[derive(Clone, Debug)]
 pub struct StreamStatus {
     pub downloaded: u64,
+    /// Total bytes expected for the stream, or zero when unknown.
+    pub total_bytes: u64,
     pub complete: bool,
     pub cancelled: bool,
     pub failed: Option<String>,
@@ -110,6 +113,7 @@ impl StreamGate {
     fn status_from(state: &StreamGateState) -> StreamStatus {
         StreamStatus {
             downloaded: state.downloaded,
+            total_bytes: state.total_bytes,
             complete: state.complete,
             cancelled: state.cancelled,
             failed: state.failed.clone(),
@@ -125,6 +129,13 @@ impl StreamGate {
         if bytes > state.downloaded {
             state.downloaded = bytes;
             self.inner.changed.notify_all();
+        }
+    }
+
+    pub fn set_total_bytes(&self, bytes: u64) {
+        let mut state = self.lock();
+        if bytes > 0 {
+            state.total_bytes = bytes;
         }
     }
 
@@ -426,6 +437,15 @@ fn wait_stream_complete(gate: &StreamGate, interrupt: &Arc<AtomicBool>) -> Resul
     }
 }
 
+fn validate_channel_count(channels: Option<usize>) -> Result<(), AudioError> {
+    match channels {
+        Some(count) if count != 1 && count != 2 => Err(AudioError::Unsupported(format!(
+            "{count}-channel audio is not supported (mono/stereo only)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 impl Playback {
     fn open(path: &Path, start_ms: u64, ring_rate: u32) -> Result<Self, AudioError> {
         Self::open_inner(path, start_ms, ring_rate, None)
@@ -507,12 +527,10 @@ impl Playback {
         let input_rate = codec_params
             .sample_rate
             .ok_or_else(|| AudioError::Unsupported("sample rate is unknown".into()))?;
-        let channels = codec_params.channels.map(|c| c.count()).unwrap_or(0);
-        if channels != 1 && channels != 2 {
-            return Err(AudioError::Unsupported(format!(
-                "{channels}-channel audio is not supported (mono/stereo only)"
-            )));
-        }
+        // Some containers do not expose a channel layout in their codec
+        // parameters even though the decoder can produce mono/stereo audio.
+        // Reject explicit unsupported counts here; validate None after decode.
+        validate_channel_count(codec_params.channels.map(|channels| channels.count()))?;
         let decoder = symphonia::default::get_codecs()
             .make(&codec_params, &Default::default())
             .map_err(|e| AudioError::Unsupported(e.to_string()))?;
@@ -576,6 +594,7 @@ impl Playback {
                 .map_err(|e| AudioError::Decode(e.to_string()))?;
             let spec = *decoded.spec();
             let channels = spec.channels.count();
+            validate_channel_count(Some(channels))?;
             let frames = decoded.frames() as u64;
             let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
             buffer.copy_interleaved_ref(decoded);
@@ -1195,6 +1214,31 @@ mod tests {
         assert!(eof, "resampled decode should reach eof");
         assert!(nonzero, "resampled audio should not be silent");
         assert!(samples > 0, "resampled decode produced samples");
+    }
+
+    #[test]
+    fn decodes_aac_m4a_when_container_omits_channel_count() {
+        let path = fixture("04 aac sample.m4a");
+        assert!(path.exists(), "missing fixture {}", path.display());
+        let playback = Playback::open(&path, 0, 44_100)
+            .expect("AAC M4A without container channels should open");
+        assert!(playback.resampler.is_none());
+        let (samples, nonzero, eof) = drain(&path, 0, 44_100);
+        assert!(eof, "AAC M4A decode should reach eof");
+        assert!(nonzero, "AAC M4A decoded audio should not be silent");
+        assert!(samples > 0, "AAC M4A decode produced samples");
+    }
+
+    #[test]
+    fn explicit_non_mono_stereo_channel_counts_are_rejected() {
+        assert!(validate_channel_count(None).is_ok());
+        assert!(validate_channel_count(Some(1)).is_ok());
+        assert!(validate_channel_count(Some(2)).is_ok());
+        for count in [0, 3, 6] {
+            let error = validate_channel_count(Some(count))
+                .expect_err("unsupported channel count must be rejected");
+            assert!(error.to_string().contains(&format!("{count}-channel")));
+        }
     }
 
     #[test]

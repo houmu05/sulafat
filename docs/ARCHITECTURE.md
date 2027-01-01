@@ -41,7 +41,7 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
 
 | 部分 | 地位 |
 | --- | --- |
-| `lilt/`（Rust workspace、Bern 0.7.1、lilt-protocol / core / ui / domain / audio / lua） | **唯一正式主线**，后续功能在这里实现 |
+| `lilt/`（Rust workspace、Bern 0.7.4、lilt-protocol / core / ui / domain / audio / lua） | **唯一正式主线**，后续功能在这里实现 |
 | `legacy-desktop/`（原 `desktop/`：Node 服务 + 静态 HTML/CSS/JS + Edge/Chrome 壳及其脚本、许可、演示数据） | **冻结的旁路试验**，曾整体隔离到独立目录；已于 2026-12-27 移除出工作区（需要时从 git 历史查阅），不再加功能、不再作为交付 |
 | 浏览器截图与 JS 原型 | 设计/交互参考，不是原生实现的验收证据 |
 | `docs/API.md` 和 JS 里的对象/CLI 形状 | 可参考其对象字段与“引擎命令 + 控件命令”思路；正式接口以 Bern protocol 生成的为准 |
@@ -61,11 +61,11 @@ Sulafat / 天琴 选择 **Rust + Bern** 的初心是：
    统一搜索、队列/歌单/设置持久化。可复用 JS 原型已经验证的评分规则、LRC 解析与
    对象字段，但代码必须是 Rust。
 4. **原生界面**：用 Bern `ui!` 重建页面（首页、搜索、曲库、专辑、艺术家、歌单、
-   正在播放、队列、设置分类与子页）。先用小探针确认 Bern 0.7.1 对图片/封面、
+   正在播放、队列、设置分类与子页）。先用小探针确认 Bern 0.7.4 对图片/封面、
    色彩样式、列表窗口等能力的实际限制；缺的能力在 Bern 原生控件内解决或给 Bern
    上游补，不换 WebView/自绘引擎。视觉目标服从“原生 + 轻量”。
 5. **AI 命令行**：以 Bern protocol 的 command catalog 为准，参考 Enji 的
-   engine + UI 会话命令形状；检查固定 Bern 0.7.1 是否生成所需命令/控件清单，
+   engine + UI 会话命令形状；检查固定 Bern 0.7.4 是否生成所需命令/控件清单，
    必要时仅在 Rust + Bern 体系内评估升级版本，不另建 DOM 控件注册表。
 6. **验证与文档**：没有原生构建、UIA/真实控件操作、包体/RSS 实测，不写完成。
    JS 原型的旧验证只归入“旁路参考”，不混入原生完成度。

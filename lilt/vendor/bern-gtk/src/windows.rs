@@ -196,6 +196,9 @@ pub(crate) struct Win {
     /// Toolbar views whose top bars follow `chrome` and `immersive`.
     views: RefCell<Vec<glib::WeakRef<adw::ToolbarView>>>,
     shortcuts: RefCell<Vec<Shortcut>>,
+    menu_bar_shortcuts: RefCell<Vec<Shortcut>>,
+    menu_bar: RefCell<Option<glib::WeakRef<gtk::PopoverMenuBar>>>,
+    modal_depth: StdCell<usize>,
     next_shortcut: StdCell<u64>,
     active_hold: RefCell<Option<ActiveHold>>,
     /// The `ShortcutInput` waiting for a key: it takes every key meanwhile,
@@ -463,6 +466,30 @@ struct ResolvedShortcut {
     hold: Option<(Field, f64)>,
 }
 
+/// Whether `focus` sits inside an open `GtkPopoverMenu` (dropdown/context/menu-bar menu).
+fn focus_in_menu_popover(focus: Option<&gtk::Widget>) -> bool {
+    let mut current = focus.cloned();
+    while let Some(widget) = current {
+        if widget.is::<gtk::PopoverMenu>() {
+            return true;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
+/// Whether `focus` sits inside any open `GtkPopover` (such as `PopoverButton`).
+fn focus_in_popover(focus: Option<&gtk::Widget>) -> bool {
+    let mut current = focus.cloned();
+    while let Some(widget) = current {
+        if widget.is::<gtk::Popover>() {
+            return true;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
 /// Resolve the latest active shortcut matching `pressed` and report whether it
 /// is `quiet`. Plain keys do not fire while text is being edited.
 fn resolve_shortcut(
@@ -715,13 +742,77 @@ impl Win {
         });
     }
 
+    /// Track the window's menu bar so `Capture` shortcut dispatch yields while
+    /// a menu-bar popover is open.
+    pub(crate) fn set_menu_bar(&self, bar: &gtk::PopoverMenuBar) {
+        *self.menu_bar.borrow_mut() = Some(bar.downgrade());
+    }
+
+    /// Replace the window's active `MenuBar` shortcuts, dispatched in the
+    /// capture phase as a fallback after view-level shortcuts so focused
+    /// buttons/menus do not swallow plain keys such as Space.
+    pub(crate) fn set_menu_bar_shortcuts(&self, items: Vec<(String, Rc<dyn Fn()>)>) {
+        let mut list = self.menu_bar_shortcuts.borrow_mut();
+        list.clear();
+        for (keys, run) in items {
+            let token = self.next_shortcut.get();
+            self.next_shortcut.set(token + 1);
+            list.push(Shortcut {
+                token,
+                keys: KeySource::Fixed(parse_keys(&keys)),
+                run,
+                active: None,
+                quiet: false,
+                hold: None,
+            });
+        }
+    }
+
+    /// Track active in-window modals and alert dialogs so window/menubar
+    /// capture shortcuts yield while a modal surface is presented.
+    pub(crate) fn enter_modal(&self) {
+        self.modal_depth
+            .set(self.modal_depth.get().saturating_add(1));
+    }
+
+    pub(crate) fn leave_modal(&self) {
+        self.modal_depth
+            .set(self.modal_depth.get().saturating_sub(1));
+    }
+
     /// The shortcut for a key press, given as [`pressed_keys`]: of those
     /// that take the keys now, the one mounted last, and whether it is `quiet`.
     fn shortcut_for(&self, pressed: &[Keys]) -> Option<ResolvedShortcut> {
-        let editing = gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|focus| {
+        if self.modal_depth.get() > 0 || self.dialog.borrow().is_some() {
+            return None;
+        }
+        if let Some(bar) = self
+            .menu_bar
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            && crate::menu_bar::is_popover_open(&bar)
+        {
+            return None;
+        }
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        let popovers = crate::features::open_popovers(self.window.upcast_ref());
+        if focus_in_menu_popover(focus.as_ref())
+            || popovers.iter().any(|p| p.is::<gtk::PopoverMenu>())
+        {
+            return None;
+        }
+        let is_plain_escape = pressed
+            .iter()
+            .any(|k| k.key == "escape" && k.modifiers.is_empty());
+        if is_plain_escape && (focus_in_popover(focus.as_ref()) || !popovers.is_empty()) {
+            return None;
+        }
+        let editing = focus.as_ref().is_some_and(|focus| {
             focus.is::<gtk::Text>() || focus.is::<gtk::TextView>() || focus.is::<gtk::Editable>()
         });
         resolve_shortcut(&self.shortcuts.borrow(), pressed, editing)
+            .or_else(|| resolve_shortcut(&self.menu_bar_shortcuts.borrow(), pressed, editing))
     }
 
     /// Whether any active `quiet` shortcut includes the modifier `mask`.
@@ -1056,6 +1147,7 @@ impl Win {
 struct Manager {
     windows: RefCell<Vec<Rc<Win>>>,
     warm_pool: RefCell<Vec<Rc<Win>>>,
+    quit_pending: StdCell<bool>,
 }
 
 const PANEL_DEACTIVATE_REOPEN_GUARD: Duration = Duration::from_millis(350);
@@ -1065,6 +1157,7 @@ thread_local! {
         Manager {
             windows: RefCell::new(Vec::new()),
             warm_pool: RefCell::new(Vec::new()),
+            quit_pending: StdCell::new(false),
         }
     };
     static DEACTIVATE_CHECK_QUEUED: StdCell<bool> = const { StdCell::new(false) };
@@ -2398,6 +2491,9 @@ pub(crate) fn open_keyed(kind_id: &str, key: &str) -> Result<String, Failure> {
         size_apply_queued: StdCell::new(false),
         views: RefCell::new(Vec::new()),
         shortcuts: RefCell::new(Vec::new()),
+        menu_bar_shortcuts: RefCell::new(Vec::new()),
+        menu_bar: RefCell::new(None),
+        modal_depth: StdCell::new(0),
         next_shortcut: StdCell::new(1),
         active_hold: RefCell::new(None),
         recorder: RefCell::new(None),
@@ -2653,6 +2749,7 @@ pub(crate) fn open_keyed(kind_id: &str, key: &str) -> Result<String, Failure> {
         }
         let app: &'static crate::AppDef = host.def;
         if let Some(theme) = &app.theme {
+            crate::theme::set_fallback_accent(theme.fallback_accent);
             follow_theme(&ctx, theme);
         }
         if has_attached {
@@ -3096,6 +3193,13 @@ fn follow_theme(ctx: &Ctx, theme: &'static crate::ThemeDef) {
             untrack(|| crate::theme::set_accent(theme.accents, variant));
         });
     }
+    if let Some(dynamic_color) = theme.dynamic_color {
+        let at = ctx.clone();
+        effect(move || {
+            let enabled = crate::value::truthy(&dynamic_color(&at));
+            untrack(|| crate::theme::set_dynamic_color(enabled));
+        });
+    }
     if let Some(appearance) = theme.appearance {
         let at = ctx.clone();
         effect(move || {
@@ -3435,6 +3539,7 @@ pub(crate) fn confirm_close(
                 win.pending.set(None);
                 dismiss_dialog(win);
             }
+            cancel_quit_if_pending();
             completion(Err(failure));
             return;
         }
@@ -3448,9 +3553,11 @@ pub(crate) fn confirm_close(
         0 => {
             finish_close(win);
             completion(Ok(CloseResult::closed(&win_id, revision)));
+            continue_quit_if_pending();
         }
         1 => {
             let Some(save) = evaluate(win).and_then(|check| check.save) else {
+                cancel_quit_if_pending();
                 completion(Err(Failure::new("invalid_params", "no save command")));
                 return;
             };
@@ -3464,22 +3571,85 @@ pub(crate) fn confirm_close(
                         Ok(()) => {
                             finish_close(&saved);
                             completion(Ok(CloseResult::closed(&saved_id, revision)));
+                            continue_quit_if_pending();
                         }
-                        Err(failure) => completion(Ok(CloseResult::rejected(
-                            &saved_id,
-                            revision,
-                            format!("save_failed: {}: {}", failure.code, failure.message),
-                        ))),
+                        Err(failure) => {
+                            cancel_quit_if_pending();
+                            completion(Ok(CloseResult::rejected(
+                                &saved_id,
+                                revision,
+                                format!("save_failed: {}: {}", failure.code, failure.message),
+                            )))
+                        }
                     }
                 }),
             );
         }
-        _ => completion(Ok(CloseResult::rejected(
-            &win_id,
-            revision,
-            "cancelled".into(),
-        ))),
+        _ => {
+            cancel_quit_if_pending();
+            completion(Ok(CloseResult::rejected(
+                &win_id,
+                revision,
+                "cancelled".into(),
+            )))
+        }
     }
+}
+
+fn cancel_quit_if_pending() {
+    MANAGER.with(|manager| manager.quit_pending.set(false));
+}
+
+fn continue_quit_if_pending() {
+    let pending = MANAGER.with(|manager| manager.quit_pending.get());
+    if !pending {
+        return;
+    }
+    if let Some(application) = host().application.get() {
+        continue_quit(application);
+    } else {
+        cancel_quit_if_pending();
+    }
+}
+
+fn continue_quit(application: &adw::Application) {
+    while MANAGER.with(|manager| manager.quit_pending.get()) {
+        let target = all().into_iter().find(|win| {
+            !win.allow_close.get()
+                && (win.pending.peek().is_some()
+                    || evaluate(win).is_some_and(|check| check.needs_confirmation))
+        });
+        let Some(target) = target else {
+            cancel_quit_if_pending();
+            application.quit();
+            return;
+        };
+        target.window.present();
+        if target.pending.peek().is_some() {
+            return;
+        }
+        match request_close(&target) {
+            Ok(result) if result.outcome == CONFIRMATION_REQUIRED => return,
+            Ok(_) => {}
+            Err(failure) => {
+                cancel_quit_if_pending();
+                target.fail(&failure);
+                return;
+            }
+        }
+    }
+}
+
+/// Request quitting the application after honoring any window `confirm_close` checks.
+pub(crate) fn request_quit(application: &adw::Application) {
+    if MANAGER.with(|manager| manager.quit_pending.get()) {
+        if let Some(pending) = all().into_iter().find(|win| win.pending.peek().is_some()) {
+            pending.window.present();
+        }
+        return;
+    }
+    MANAGER.with(|manager| manager.quit_pending.set(true));
+    continue_quit(application);
 }
 
 /// Whether the window system reports minimized windows. Wayland
@@ -3743,7 +3913,7 @@ pub(crate) fn sync_overlay(overlay_id: &str, active: bool) {
 pub(crate) fn install_actions(application: &adw::Application) {
     let quit = gio::SimpleAction::new("quit", None);
     let quitting = application.clone();
-    quit.connect_activate(move |_, _| quitting.quit());
+    quit.connect_activate(move |_, _| request_quit(&quitting));
     application.add_action(&quit);
     application.set_accels_for_action("app.quit", &["<Control>q"]);
     application.set_accels_for_action("window.close", &["<Control>w"]);

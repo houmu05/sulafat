@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patch Bern's generated Android runtime for Sulafat.
 
-Bern 0.7.1 always creates a brand-new document for the exported root, so
+Bern 0.7.4 always creates a brand-new document for the exported root, so
 exporting a `Sulafat Downloads` folder on every download would produce
 `Sulafat Downloads (2)`, `(3)`, ... instead of adding files to the same
 folder. This patch is applied after Bern generates the Android project and
@@ -14,6 +14,11 @@ its own title on the shared canvas, so the platform title bar only repeated
 the window name and added a strip in the wrong colour. Sheets, dialogs and
 windows that explicitly provide a title, back action or toolbar keep their
 bar unchanged.
+
+The third patch gives the generated `Menu` and `PopoverButton` surfaces the
+same 14 dp rounded corners as the rest of the interface. Material 3's default
+menu shape is only 4 dp, which reads as a square next to the 14-16 dp cards,
+and the popover follows the same shape.
 """
 
 import sys
@@ -22,6 +27,47 @@ from pathlib import Path
 MARKER = "// lilt: reuse existing export folder"
 
 TOP_BAR_MARKER = "// lilt: phone pages carry their own title on the canvas"
+
+VIEWS_MENU_MARKER = "// lilt: rounded menu surface"
+POPOVER_MARKER = "// lilt: rounded popover surface"
+ALPHA_MARKER = "// lilt: translucent popover container"
+
+VIEWS_MENU_OLD = "            DropdownMenu(expanded = showing, onDismissRequest = { expanded = false }) {"
+VIEWS_MENU_NEW = (
+    "            // lilt: rounded menu surface\n"
+    "            DropdownMenu(expanded = showing, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(14.dp)) {"
+)
+
+POPOVER_SURFACE_OLD = "                            shape = MenuDefaults.shape,"
+POPOVER_SURFACE_NEW = (
+    "                            // lilt: rounded popover surface\n"
+    "                            shape = RoundedCornerShape(14.dp),"
+)
+
+POPOVER_DROPDOWN_OLD = (
+    "                DropdownMenu(\n"
+    "                    expanded = showing, onDismissRequest = { show(false) },\n"
+    "                    containerColor = containerColor,\n"
+)
+POPOVER_DROPDOWN_NEW = (
+    "                // lilt: rounded popover surface\n"
+    "                DropdownMenu(\n"
+    "                    expanded = showing, onDismissRequest = { show(false) },\n"
+    "                    shape = RoundedCornerShape(14.dp),\n"
+    "                    containerColor = containerColor,\n"
+)
+
+VIEWS_ALPHA_OLD = "            DropdownMenu(expanded = showing, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(14.dp)) {"
+VIEWS_ALPHA_NEW = (
+    "            // lilt: translucent popover container\n"
+    "            DropdownMenu(expanded = showing, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f)) {"
+)
+
+POPOVER_COLOR_OLD = "            val containerColor = style?.base?.background?.let(palette::color) ?: MaterialTheme.colorScheme.surfaceContainer\n"
+POPOVER_COLOR_NEW = (
+    "            // lilt: translucent popover container\n"
+    "            val containerColor = style?.base?.background?.let(palette::color) ?: MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f)\n"
+)
 
 TOP_BAR_OLD = """                val bar = !unified || sheet || titled != null || back != null ||
                     chrome.any { it.leading != null || it.actions != null }
@@ -131,10 +177,59 @@ def main() -> int:
             return 1
         text = patched
         changed = True
+    views_path = path.with_name("BernViews.kt")
+    if views_path.is_file():
+        views = views_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if VIEWS_MENU_MARKER not in views:
+            if VIEWS_MENU_OLD not in views:
+                print(
+                    "error: BernViews.kt anchor for the menu surface patch was not found (Bern template changed?)",
+                    file=sys.stderr,
+                )
+                return 1
+            views = views.replace(VIEWS_MENU_OLD, VIEWS_MENU_NEW, 1)
+            views_path.write_text(views, encoding="utf-8", newline="\n")
+            changed = True
+        if ALPHA_MARKER not in views:
+            if VIEWS_ALPHA_OLD not in views:
+                print(
+                    "error: BernViews.kt anchor for the translucent menu patch was not found (Bern template changed?)",
+                    file=sys.stderr,
+                )
+                return 1
+            views = views.replace(VIEWS_ALPHA_OLD, VIEWS_ALPHA_NEW, 1)
+            views_path.write_text(views, encoding="utf-8", newline="\n")
+            changed = True
+    features_path = path.with_name("BernFeatures.kt")
+    if features_path.is_file():
+        features = features_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        features_changed = False
+        if POPOVER_MARKER not in features:
+            if POPOVER_SURFACE_OLD not in features or POPOVER_DROPDOWN_OLD not in features:
+                print(
+                    "error: BernFeatures.kt anchor for the popover surface patch was not found (Bern template changed?)",
+                    file=sys.stderr,
+                )
+                return 1
+            features = features.replace(POPOVER_SURFACE_OLD, POPOVER_SURFACE_NEW, 1)
+            features = features.replace(POPOVER_DROPDOWN_OLD, POPOVER_DROPDOWN_NEW, 1)
+            features_changed = True
+        if ALPHA_MARKER not in features:
+            if POPOVER_COLOR_OLD not in features:
+                print(
+                    "error: BernFeatures.kt anchor for the translucent popover patch was not found (Bern template changed?)",
+                    file=sys.stderr,
+                )
+                return 1
+            features = features.replace(POPOVER_COLOR_OLD, POPOVER_COLOR_NEW, 1)
+            features_changed = True
+        if features_changed:
+            features_path.write_text(features, encoding="utf-8", newline="\n")
+            changed = True
     if not changed:
         return 0
     path.write_text(text, encoding="utf-8", newline="\n")
-    print(f"patched {path} (reuse existing export folders, no duplicate top bar)")
+    print(f"patched {path} (reuse existing export folders, no duplicate top bar, rounded menus)")
     return 0
 
 

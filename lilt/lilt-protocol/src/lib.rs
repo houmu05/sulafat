@@ -633,6 +633,22 @@ pub mod lilt {
         pub position_label: String,
         #[content]
         pub duration_label: String,
+        /// Formatted seek time while dragging; empty when no drag preview is active.
+        #[content]
+        pub seek_preview_label: String,
+        /// Whether the seek bar currently previews a dragged position.
+        pub seek_preview_active: bool,
+        /// Playback progress as a float in thousandths, for the seek draft.
+        pub seek_position: f64,
+        /// Played share of the current track in thousandths (0-1000).
+        pub seek_played_width: i64,
+        /// Cached-but-unplayed share of the current track, in thousandths.
+        pub seek_buffered_width: i64,
+        /// Thumb placement and size in the seek bar's 1000-unit coordinate space.
+        pub seek_thumb_x: i64,
+        pub seek_thumb_y: i64,
+        pub seek_thumb_width: i64,
+        pub seek_thumb_height: i64,
         #[content]
         pub mode_label: String,
         /// Which playback-order icon and label the player controls should show.
@@ -916,6 +932,12 @@ pub mod lilt {
         fn next_track(&mut self) -> Result<(), CommandError>;
         fn previous_track(&mut self) -> Result<(), CommandError>;
         fn cycle_mode(&mut self) -> Result<(), CommandError>;
+        /// Choose one playback order directly, for a mode menu.
+        fn set_play_mode(&mut self, mode: PlaybackMode) -> Result<(), CommandError>;
+        /// Preview a dragged seek position in thousandths without seeking audio yet.
+        fn preview_seek(&mut self, permille: f64) -> Result<(), CommandError>;
+        /// Commit the draft-backed seek bar's position, in thousandths.
+        fn seek_from_bar(&mut self, permille: f64) -> Result<(), CommandError>;
         /// Seek to a position measured in thousandths of the track duration.
         fn seek(&mut self, permille: i64) -> Result<(), CommandError>;
         /// Report whether the user is dragging/scrolling the lyrics list by

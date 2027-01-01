@@ -3,7 +3,7 @@
 - 发行标签：`v0.4.2-beta1`
 - 应用版本：`0.4.2-beta1`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
 - 平台：Windows x64、Linux x86_64/arm64、Android arm64（GitHub Actions 三平台 CI 构建）
-- 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.1
+- 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.4
 - 发布：2027-01-01（Asia/Shanghai），GitHub Release “Sulafat 0.4.2-beta1 (multi-platform beta)”（prerelease，CI 完成后更新状态）
 - 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.2-beta1>
 - 历史验收记录与逐轮记录归档：[HISTORY.md](HISTORY.md)

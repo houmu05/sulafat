@@ -207,9 +207,9 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bern"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce52d082eeb7ccb6f0b2bd65c38959c3e98e87dbef3ddeb62474cf4c1ef034c2"
+checksum = "d68bd9739263ea48da50619881b29c21a04f18d6e5f3788c01087a5ce15d0366"
 dependencies = [
  "bern-command",
  "bern-macros",
@@ -222,9 +222,9 @@ dependencies = [
 
 [[package]]
 name = "bern-adapter-cli"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "416776c53d1a216b3d60ce74f3f4c5e581b24481c37321f4d891fc91f138dd87"
+checksum = "5ca86613a1071fbcb7013f3f2be765f9896e2381c506a2f5b7f25e39dda8f825"
 dependencies = [
  "bern-adapter-json",
  "bern-command",
@@ -237,9 +237,9 @@ dependencies = [
 
 [[package]]
 name = "bern-adapter-json"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c5f74dd64d107d5feb1ed6c6ed47af3a4b1f631a86af2edd9bccaea35e4a6cc"
+checksum = "e082455fab6c0a022dc50d122a27e6508cd74a1337f4c22450f1ed2dd642f89d"
 dependencies = [
  "bern-media",
  "bern-protocol",
@@ -249,15 +249,16 @@ dependencies = [
 
 [[package]]
 name = "bern-command"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1311a867d74bd800d64304abfa47bdef4975a13f8309fc1571d4d8d124d8e0ef"
+checksum = "16071ab1bfdddc112e7e499ce710a7a22706b71218042b389a575428e744ed27"
 dependencies = [
  "bern-protocol",
  "block2",
  "dispatch2",
  "keyring",
  "libc",
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-avf-audio",
@@ -276,9 +277,9 @@ dependencies = [
 
 [[package]]
 name = "bern-ffi"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71564170a63683bc637cab5ef906661350ea7d85c66827564ca7b286a85d23f4"
+checksum = "b71b60c5459d5e6f69cd5dab445118be223f097377d4967cfbe943acae6d5d8d"
 dependencies = [
  "bern-adapter-cli",
  "bern-command",
@@ -296,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "bern-glue-lilt"
-version = "0.3.0"
+version = "0.4.2-beta1"
 dependencies = [
  "bern-ffi",
  "lilt-core",
@@ -305,9 +306,9 @@ dependencies = [
 
 [[package]]
 name = "bern-image"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edc889d44a9f77ac33ba34da6d27b5e56e32be8054fe1525a910891a4c0d30b0"
+checksum = "83c5e56cd2bb8b62af3fc4f7311bc62071bbe4281b47433a1e65a671eeb3982a"
 dependencies = [
  "image-webp",
  "png",
@@ -316,9 +317,9 @@ dependencies = [
 
 [[package]]
 name = "bern-ir"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caff00c073f924feb644645a3c4d5880ed0bc98c2cf3b20a8f597e2525e6d04f"
+checksum = "7daad67f8ca8967acbe0beb40e9ff1ec852dcddf929e1b1b125add82ddcd6c92"
 dependencies = [
  "bern-protocol",
  "serde",
@@ -327,9 +328,9 @@ dependencies = [
 
 [[package]]
 name = "bern-macros"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "070a0709e20d5ef5558de81a9071e9ec707cfda0c559d6029a6724b7cdf207be"
+checksum = "43843dc194d26300ee9d61a73d747b3ef16a2ed0af7ccaed7f6c35b16585133c"
 dependencies = [
  "bern-ir",
  "bern-protocol",
@@ -342,18 +343,18 @@ dependencies = [
 
 [[package]]
 name = "bern-media"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8a00548ef1f5c9bdbae42606fe304340c8f90197d42ae26f1d3bcbf35e9e55a"
+checksum = "a46d229fea8c05e1b54f6b7162fba99e639bcbbe5899444faefc12da101e58cf"
 dependencies = [
  "bern-protocol",
 ]
 
 [[package]]
 name = "bern-protocol"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756120f94fe01207a945e4cd269d7a13148737fc76c0ea367916f6a27172e38f"
+checksum = "b8c4a2739ed633a8400293d7929025bd55c7ffbf744d949164b51c6faa8fc449"
 dependencies = [
  "serde",
  "serde_json",
@@ -361,18 +362,18 @@ dependencies = [
 
 [[package]]
 name = "bern-runtime"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e27558019fe730005eaf9c68574847c4f0b8d56641b2bf55ace9bfd14f3f812"
+checksum = "5c8492a5f36c1abac6439a04b58d3be290cb2f84ec9517c97999d4cae06331e5"
 dependencies = [
  "bern-protocol",
 ]
 
 [[package]]
 name = "bern-script"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5959d1e9fb3e721a18ef6b4cb4be04fe58fecccd12b2467f3616e53246fcca2"
+checksum = "32388cdf363ff19c37d1333409eac78250d9aded96d304e429b1bc5c61bfe0d1"
 dependencies = [
  "bern-protocol",
  "cc",
@@ -382,18 +383,18 @@ dependencies = [
 
 [[package]]
 name = "bern-svg"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9d8af3542ef3453cd35ee4755af695a9eead0575e765959792101553bfb81dd"
+checksum = "26992f58d88cab4f5651c210c451945035d9145b35c105b316527d226e0b4bf2"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "bern-syntax"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e69ea4ed7cdcc3b7ea8568196a5693e59b7d45d2a124ce0892e0ed00557cc9b"
+checksum = "220aa181c60eb930a4b18a0a1aece1238da3ef3592532b60bd4d2ef8fb725451"
 dependencies = [
  "bern-media",
  "bern-protocol",
@@ -404,9 +405,9 @@ dependencies = [
 
 [[package]]
 name = "bern-transport-ipc"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "411ee2b439f62d59cc30f0855e5394eb19cd75947700ebb4fefc59790f02d1c2"
+checksum = "53977a8ddffc2fb42f98821fa351e1b1f2249099a89eaf131931b8c2aca9c326"
 dependencies = [
  "bern-adapter-json",
  "bern-command",
@@ -420,9 +421,9 @@ dependencies = [
 
 [[package]]
 name = "bern-transport-ws"
-version = "0.7.1"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ccc8006b15530c984a7d2f7a3b5d73c15e50cf8dd28817eb9a60485e16215a5"
+checksum = "5214b72f003238603d85e9e60a9dd93606759be338d77093ae30544b2ee829fa"
 dependencies = [
  "bern-adapter-json",
  "bern-command",
@@ -1155,13 +1156,12 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.108"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
 dependencies = [
  "cfg-if",
  "futures-util",
- "tokio",
  "wasm-bindgen",
 ]
 
@@ -1187,9 +1187,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.192"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libdbus-sys"
@@ -1208,7 +1208,7 @@ dependencies = [
  "rtrb",
  "rubato",
  "symphonia",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1216,6 +1216,8 @@ name = "lilt-backend"
 version = "0.1.0"
 dependencies = [
  "bern",
+ "chrono",
+ "libc",
  "lilt-audio",
  "lilt-domain",
  "lilt-lua",
@@ -1224,6 +1226,8 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "walkdir",
  "zune-jpeg",
 ]
@@ -1243,7 +1247,7 @@ version = "0.1.0"
 dependencies = [
  "pinyin",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "unicode-normalization",
 ]
 
@@ -1257,13 +1261,16 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "hmac",
+ "jni",
  "mlua",
+ "ndk-context",
  "num-bigint",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "windows-sys 0.59.0",
 ]
 
@@ -1696,9 +1703,9 @@ dependencies = [
 
 [[package]]
 name = "ordered-stream"
-version = "0.2.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e27344bab6bd370563c941d3bc338c1af8c6b93245abbe4a9a75f7c03a8c41f"
+checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
@@ -1907,6 +1914,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom 0.2.17",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "rtrb"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1946,15 +1967,50 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.7"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+dependencies = [
+ "log",
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f4925028c7eb5d1fcdaf196971378ed9d2c1c4efc7dc5d011256f76c99c0a96"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
 ]
 
 [[package]]
@@ -2151,9 +2207,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.7"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "static_assertions"
@@ -2420,11 +2476,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -2440,9 +2496,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2482,9 +2538,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "pin-project-lite",
 ]
@@ -2643,10 +2699,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "uuid"
-version = "1.30.0"
+name = "untrusted"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "js-sys",
  "serde_core",
@@ -2686,9 +2748,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.131"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
+checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -2698,19 +2760,20 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.81"
+version = "0.4.80"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "251b574f4957d9436b8af2536b4a26570593b4d752187881b07d9e231d5e608c"
+checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
 dependencies = [
  "js-sys",
+ "tokio",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.131"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
+checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -2718,9 +2781,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.131"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
+checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -2731,18 +2794,18 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.131"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
+checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "web-sys"
-version = "0.3.108"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -3356,15 +3419,15 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"
-version = "0.5.6"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.19"
+version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
+checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]
