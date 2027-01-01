@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-01 修复 Android 首页标题竖排（用户已确认并提交）
+
+- [x] **[FIX-092] Android 首页“首页”标题竖排**：Bern 0.7.4 Compose 的 `BernAdaptive` 在行内固定 `fillMaxWidth()`，首页页头 `Row` 的标题被 `weight(1f)` 挤出宽度，折成单字竖排 → 页头改为按 `window.compact` 直接渲染 `IconButton`（`home_rescan_compact`）或 `Button`（`home_rescan`），不再用 `Adaptive`。验证：`bern eject` 生成 Kotlin 无 `BernAdaptive`；同签名 APK（versionCode 402203）真机覆盖安装截图确认“首页”横排、刷新按钮在右上角；预览 `vibe_images/sulafat-android-home-header-fix-preview.png`；`cargo fmt --all --check`、`git diff --check` 通过；**UI 预览已由用户确认（2027-01-01），已提交**。
+
 ## 2027-01-01 在线歌单曲目进入播放队列
 
 - [~] **[FIX-091] 在线歌单点选/播放时曲目不进入播放队列**：远端歌单只把当前单曲写入 `AutoQueue`，其余曲目不进入队列，上一首/下一首与自动续播无法在歌单内切换 → 远端歌单曲目以 `TrackOrigin::Remote` 整单入队（`QueueOrigin::PlaylistPlayback`），点选行从被点索引开始；`load_track` 对 `Remote` 项调用 `online_song_for_queue_track` 经 Lua 网关解析，`apply_online_audio` 保留匹配的远端队列项，只有一次性在线歌曲才回退单曲 `AutoQueue`；队列持久化保留 `Remote` 条目，重启后可重建网关请求并继续切歌。验证：新增 4 个后端单测并调整队列快照测试的“缓存单曲”夹具，离线 workspace **217 passed / 4 ignored**、fmt/clippy/deny（仅上游 duplicate 告警）通过；Windows `bern build --target windows --release` 通过；短路径隔离实例夹具远端歌单原生点选第 2 行后队列 3 首且第 2 行 active、`next-track` 移到第 3 行，重启后队列与 active 保持，再次 `next-track` 回到第 1 行并触发网关解析；**夹具未实现真实取流，未验证真实在线音频连续播放/自动续播与缓存；未 Android/Linux 实测；已提交（2027-01-01）**。

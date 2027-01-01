@@ -16,6 +16,14 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2027-01-01 修复 Android 首页标题竖排（用户已确认并提交）
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-092] Android 真机首页“首页”标题被折成竖排、刷新按钮紧贴标题，而 `vibe_images/sulafat-android-native-*` 预览正常 → 根因是 Bern 0.7.4 Compose 运行时的 `BernAdaptive` 固定为 `BoxWithConstraints(Modifier.fillMaxWidth())`，作为首页页头 `Row` 的未加权子项会吃掉整行宽度；左侧标题被折进 `weight(1f)` 的 `Box` 后份额为 0，文字按单字换行。修复为页头不再用 `Adaptive`，改为按 `window.compact` 直接选择 `IconButton`（id `home_rescan_compact`）或 `Button`（id `home_rescan`），紧凑端只渲染固定宽度的图标按钮（影响范围：`lilt/lilt-ui/src/lib.rs`、`vibe_images/sulafat-android-home-header-fix-preview.png`；验证口径：`bern eject --target android` 生成 `HomePage.kt` 确认行内为 `Box(Modifier.weight(1f))` + 直接条件按钮、无 `BernAdaptive`；用 release 证书 `7abfdce0...` 重打包 versionCode `402203` 的 APK，经 adb 覆盖安装到 Redmi K70 真机并重启，原生截图确认标题“首页”横排、刷新按钮位于右上角；该 APK 复用修改前同源码构建的 Rust 引擎 `libbern_app.so`，仅重编 Kotlin，**未跑单元测试/clippy/deny；`cargo fmt --all --check` 与 `git diff --check` 通过；UI 预览已由用户确认（2027-01-01）并随本次提交纳入**）。
+
 ## 2027-01-01 在线歌单曲目进入播放队列
 
 **新增功能**

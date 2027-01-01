@@ -1338,13 +1338,10 @@ pub fn home_page(app: lilt::Client) -> impl View {
                         }
                     }
                 }
-                Adaptive(id: home_rescan_control) {
-                    Layout(size: compact) {
-                        IconButton(id: home_rescan, icon: "arrow.clockwise", label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, prominence: plain, enabled: !app.scanning) => app.rescan()
-                    }
-                    Layout(size: expanded) {
-                        Button(id: home_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
-                    }
+                if window.compact {
+                    IconButton(id: home_rescan_compact, icon: "arrow.clockwise", label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, prominence: plain, enabled: !app.scanning) => app.rescan()
+                } else {
+                    Button(id: home_rescan, label: tr! { "zh-Hans" => "重新扫描", "en" => "Rescan" }, icon: "arrow.clockwise", enabled: !app.scanning) => app.rescan()
                 }
             }
             // Deterministic daily album recommendations, presented as four
