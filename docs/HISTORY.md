@@ -4,7 +4,102 @@
 
 ---
 
-## 一、AGENTS.md 逐轮更新记录（至 v0.4.1-alpha.5）
+## 一、AGENTS.md 逐轮更新记录（2026-12-28 补归档）
+
+## 2026-12-28 本地曲目在线补全分页匹配修复
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-055] 播放缺少封面/歌词的本地曲目时在线补全常提示“没有找到匹配的在线歌词”或不补封面（真实 `sulafat.netease` 搜索中，本地《晴天》前 10 条全是翻唱/伴奏/其他版本，原曲排在第 67 条，严格匹配全部拒绝）→ `lookup_local_media_worker` 改为按 `local_media_search_queries` 依次尝试原标题+歌手、标题+歌手+专辑、标题+专辑、纯标题查询；`search_lyric_song_entry` 每页 30 条、最多收集 90 条候选后再统一执行 `pick_online_song_entry` 严格匹配（精确标题、歌手、时长差 ≤10 秒、专辑一致加分），避免第一页 Live 干扰项压过后续页原曲；仍只在播放缺少封面/歌词的本地曲目时后台触发，不补 ID3、不回写音频文件（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `local_media_lookup_pages_past_decoy_results_and_prefers_the_original` 单测、扩展查询候选断言；离线 `cargo test --locked --offline --workspace` **163 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check` 通过；Windows release 重构建 + 隔离实例真实 `sulafat.netease` 插件实测：播放无封面/无内嵌歌词的《晴天》本地 MP3（269 秒）约 4 秒后 `has_cover=true`、`has_lyrics=true`、`lyric_source=在线来源 · 网易云音乐`，生成 `covers/online_local_d604218d020b50bc.png`（1,913,288 字节）与 `lyrics/online_local_d604218d020b50bc.json`（6,335 字节）；未做 Android/Linux 实机与 `sulafat.bilibili` 实机回归）。
+
+## 2026-12-28 曲库内容去重（保留 / 移入回收站）
+
+**新增功能**
+- [FEAT-036] 扫描曲库时检测文件名不同但内容相同的歌曲，并让用户在设置→存储选择保留或移入系统回收站 → 扫描阶段先按文件大小分组，仅对同大小文件计算 SHA-256 内容哈希（`scan_folder`/`scan_saf_folder` 均支持，SAF 也读取 `Entry.size`），按 `(size, sha256)` 分组；每组默认保留文件名更干净的一首（不含 `(1)`/`（1）`/`[1]`/`副本`/`copy` 后缀优先，其次文件名更短、路径更浅、字典序稳定）；`Snapshot` 新增 `has_duplicates`/`duplicates_removable`/`duplicate_rows`/`duplicate_summary`/`duplicate_note`，命令新增 `keep_duplicates()`（持久化 `kept_duplicate_hashes`，之后扫描不再提示）与 `remove_duplicates()`（把非保留重复文件移入系统回收站：Windows `SHFileOperationW` 走回收站，Linux/Unix 按 XDG Trash 规范写 `.trashinfo` 并支持跨挂载点 `$topdir/.Trash-$uid`；Android 返回不支持并隐藏删除按钮）；已导入曲库的重复行移除后更新 `library/by_id`、停止被删当前曲目并重建视图；Windows/Linux 界面在设置→存储新增「重复歌曲」面板，列出每组保留/重复文件、摘要、`保留重复项` 与带确认的 `移入回收站`（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-core/src/lib.rs`、`lilt/lilt-backend/src/{lib.rs,trash.rs}`、`lilt/lilt-ui/src/lib.rs`；验证口径：新增 `duplicate_groups_prefer_clean_file_name_and_skip_kept_hashes`、`scan_folder_hashes_identical_content_with_different_names`、`trash_info_path_is_percent_encoded` 单测通过，离线 `cargo test --locked --offline --workspace` **162 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`bern check --target windows`/`--target android` 49 components / 3 windows 通过；Windows release 构建 + 隔离实例 `LILT_DATA_DIR`/`LILT_LIBRARY_DIR` 实测扫描出 1 组重复并生成预览 `vibe_images/sulafat-storage-duplicates-preview.png`，CLI `lilt remove-duplicates` 成功把夹具重复文件移入回收站并更新为 2 首/无重复；**UI 改动待用户预览确认；未点击 UI 确认弹窗按钮，未在 Linux 实机验证 XDG Trash / Android SAF 去重流程**）。
+
+## 2026-12-28 修复 Linux GTK LazyGrid/LazyRow 悬空父指针崩溃
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-054] Linux Flatpak 0.4.1-alpha.6 浏览界面多次 SIGSEGV（`sulafat-crash-report-0.4.1-alpha.6.md`，GTK finalize 警告 `Finalizing BernLazyGrid ..., but it still has children left`，崩溃在 `g_object_unref`/`gtk_widget_unparent`）→ 根因是 Bern 0.7.1 `bern-gtk` 的 `LazyGrid`/`LazyRow` 在 `on_cleanup`/`set_trimmed`/`update_sliced` 把行 `holder` 移入 `DEFERRED_QUEUE` 时仍是容器子控件，而 `ObjectImpl::dispose()` 只清理 `built`/`leaving`，容器带着已入队子控件 finalize 后队列再访问残留的失效 parent 指针（Use-After-Free，非 double free）；仓库内新增 `lilt/vendor/bern-gtk`（Bern 0.7.1 源码，仅去掉 `../bern-*` path 依赖并保留 MIT LICENSE，`pictures.rs` 的测试夹具 `faulty_server` 一并收入以保持 crate 测试可编译），在 `LazyGrid`/`LazyRow` 的 `dispose()` 末尾补 `while let Some(child) = self.obj().first_child() { child.unparent(); }`；新增回归测试 `cleanup_drained_rows_are_unparented_when_parent_destroys_before_idle` 并注册到 `on_a_display()`，精确模拟 `on_cleanup` 已把 `built` 移入 `DEFERRED_QUEUE`、GLib idle 尚未执行时销毁父/网格，验证 `dispose()` 解除子控件 parent、延迟队列随后释放 owner 与强引用不崩溃；`DeferredItem` 强引用与 1.2 ms/frame 分片逻辑未改；新增 `scripts/linux-cargo-wrapper.sh`（CI Linux/Android 的 cargo wrapper 改为调用它）对生成的 `target/bern/*/app/Cargo.toml` 注入 `[patch.crates-io] bern-gtk`（影响范围：`lilt/vendor/bern-gtk/{Cargo.toml,LICENSE,src/{lazy.rs,pictures.rs,lib.rs},tests/faulty_server/mod.rs}`、`scripts/linux-cargo-wrapper.sh`、`.github/workflows/multiplatform-beta.yml`；验证口径：`bash -n` 与 cargo shim 注入/幂等模拟通过（Linux 清单注入 1 次、Android 清单 0 次），`cargo metadata` 实测 `bern-gtk 0.7.1` 解析为 `source=null` 且 `manifest_path` 指向 `lilt/vendor/bern-gtk/Cargo.toml`，`rustfmt --edition 2024 --check` 通过；Bern pin `BERN_VERSION=0.7.1`、`lilt/Cargo.toml`/`Cargo.lock` 未改；**新增 GTK 回归测试需 GTK display/Xvfb 未在本机运行，未在 Linux/Flatpak 实机构建复现验证，需触发 CI 验证 GTK 构建与运行**）。
+
+## 2026-12-28 Linux 目录本地化与 Flatpak 打包修复
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-051] Linux 默认曲库文件夹硬编码 `$HOME/Music`，在本地化目录或 Flatpak（仅授权 `xdg-music`）下扫不到实际音乐目录并提示“文件夹不存在” → 非 Android 默认音乐目录改为按 `XDG_MUSIC_DIR` → `$XDG_CONFIG_HOME/user-dirs.dirs`（展开 `$HOME`/`${HOME}`，忽略禁用项 `$HOME/`）→ `$HOME/Music` 顺序解析并优先已存在目录，`LILT_LIBRARY_DIR` 仍优先；新增 `music_folder_follows_xdg_localized_user_directory` 单测（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **159 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（仅上游 duplicate 警告）、`bern check --target windows` 49 components / 3 windows 通过；**未在 Linux 桌面/Flatpak 实机验证**）。
+- [FIX-052] Flatpak 默认 `command` 与桌面 `Exec` 指向 802 KB CLI，导致 `flatpak run` 与桌面菜单只打印用法后退出；且缺少托盘 D-Bus 权限使最小化到托盘后无法找回窗口 → 新增 `/app/bin/sulafat` 链接到 GUI `/app/opt/dev.lilt.player/lilt`，`command: sulafat`、桌面 `Exec=sulafat %U`，保留 `/app/bin/lilt` 作为 CLI（`flatpak run --command=lilt dev.lilt.player ...`）；finish-args 增加 `--talk-name=org.kde.StatusNotifierWatcher` 与 `--own-name=org.kde.StatusNotifierItem-2-1`，同步发行说明（影响范围：`packaging/flatpak/dev.lilt.player.yml`、`.github/workflows/multiplatform-beta.yml`；验证口径：YAML 解析通过与代码审阅；**未构建 Flatpak，未在 Linux 实机验证桌面启动/托盘**）。
+- [FIX-053] Flatpak 使用已 EOL 的 `org.gnome.Platform//48`（用户报告在 Linux Mint 上提示 2026-03-24 停止支持） → 清单与 CI 升级到 GNOME Platform/SDK `50`，发行说明同步为 GNOME 50（影响范围：`packaging/flatpak/dev.lilt.player.yml`、`.github/workflows/multiplatform-beta.yml`；验证口径：YAML 解析通过；**未在 CI/本地实际构建 Flatpak，需触发 CI 验证 SDK 50 依赖**）。
+- 未在本仓库修复的 Linux 崩溃：用户崩溃报告 `sulafat-crash-report-0.4.1-alpha.6.md` 的 3 次 SIGSEGV 根因为 Bern 0.7.1 GTK 后端 `LazyGrid`/`LazyRow` 的 `on_cleanup` 把已构建行 `holder` 放入 `DEFERRED_QUEUE` 时未先 `unparent`，网格 finalize 时报 `Finalizing BernLazyGrid ..., but it still has children left`，空闲 `dispose_deferred_item` 再对已销毁父控件 `unparent`/`g_object_unref` 造成 UAF/双释放；Bern 0.7.1 与上游 0.7.4 原始 `lazy.rs` 仍为同一实现，需上游修复（建议 `defer_dispose` 入队时立即 `widget.unparent()`，或在网格 dispose 时清理延迟队列中的子项），见 `TODO.md`。
+
+## 2026-12-28 设置新增「网络」分区
+
+**新增功能**
+- [FEAT-035] 「允许 Fake-IP」开关错放在设置→存储页 → `SettingsSection` 新增 `Network`（网络/Network），设置总览新增「网络」卡片（副标题仅「代理」，不在主页面暴露 Fake-IP 字样），新建二级网络页承载「代理与 Fake-IP」说明与开关，并从存储页移除该分组；存储页仅保留曲库、缓存上限与下载相关项（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`；验证口径：用户已确认预览 `vibe_images/sulafat-settings-network-overview-preview.png`、`vibe_images/sulafat-settings-network-section-preview.png`，Windows release 构建 + 隔离实例 CLI 点击进入网络页实拍通过，`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **158 passed / 4 ignored**、Android `cargo check`、`bern check` 双端 49 components / 3 windows、`cargo deny --offline check` 通过；未在 Android 真机复测）。
+
+**修复**
+- 无。
+
+## 2026-12-28 在线播放流式下载断点续传
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-050] Windows 在线播放中途报 `decode failed: 音频下载失败：network: HTTPS read failed … os error 10054`，一次 CDN TCP 重置就整曲播放失败 → `stream_online_media` 对可重试传输错误最多尝试 3 次：保留已写前缀，以 `Range: bytes=<written>-` 请求续传，要求 206 且校验 `Content-Range` 起始偏移后追加到同一缓存文件（非 206/范围不符即失败，避免破坏正在解码的增长文件）；`stream_online_to_file` 对可重试传输错误最多重跑 3 次；本地磁盘错误、HTTP 非 2xx、取消均不重试；新增 `media_retry_helpers_classify_transient_and_range_errors` 单测（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：真实网易 CDN 实测 Range 请求返回 206 且 10 次整曲下载全部成功，离线 `cargo test --locked --offline --workspace` **158 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`、`cargo deny check` 通过；**未复现 10054 断流本身，也未在原生播放中注入断流验证续传恢复**）。
+
+## 2026-12-28 修复 Android 在线请求证书加载
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-049] Android `host.http` 全部请求失败、插件会话/搜索在诊断日志里只显示“上游请求失败” → `lilt-lua/http.rs` 新增 `parse_certificates`（解析 PEM 证书块，无 PEM 时回退原始 DER），Android `platform_root_ders` 从 `/apex/com.android.conscrypt/cacerts`、`/apex/com.android.runtime/etc/security/cacerts`、`/system/etc/security/cacerts` 读取系统根证书并按 PEM 解码为 DER（原先直接把 AOSP `cacerts/*.0` 的 PEM 文本当 DER，导致 `RootCertStore` 加载 0 张证书、`tls_config` 返回 “no system CA certificates found”，插件 `wire.lua` 把传输失败折叠为 `Request failed`，应用显示“上游请求失败”）；Linux CA bundle 复用同一解析器（影响范围：`lilt/crates/lilt-lua/src/http.rs`；验证口径：新增 `parse_certificates_reads_pem_bundles_and_raw_der` 单测通过、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **157 passed / 4 ignored**、Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`、`cargo deny check` 通过；**未在 Android 真机验证在线请求恢复**）。
+
+## 2026-12-28 发布 v0.4.1-alpha.6
+
+**新增功能**
+- 无（发布准备：应用版本 `lilt/Bern.toml`、GitHub Actions 默认版本标签与本地打包脚本默认标签升至 `0.4.1-alpha.6`，刷新 `docs/BETA-RELEASE.md`）。
+
+**修复**
+- 无（本版汇总 `FIX-034`–`FIX-047` 与 `FEAT-033`/`FEAT-034`；验证口径：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **156 passed / 4 ignored**、`cargo deny check`、Android `cargo check`、双端 `bern check` **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS 冒烟通过；本次发布仅版本/文档变更，未重跑本地打包与原生界面/真机测试，CI 产物待 tag 推送后构建）。
+
+## 2026-12-28 Bug 修复、需求补齐与安全审计整改
+
+**新增功能**
+- [FEAT-033] 存储页缺少缓存/下载上限与 SAF 导出设置 → `lilt-protocol` 新增 `CacheLimit`（256 MB/512 MB/1 GB/2 GB/4 GB）、`Snapshot.cache_limit/cache_usage/download_folder_label/allow_fake_ip` 与命令 `set_cache_limit`/`clear_stream_cache`/`set_download_folder`/`clear_download_folder`，持久化 `cache_limit_mb`/`download_folder`；`stream_cache` 配额改为运行时可调（修改即按 LRU 驱逐未租用条目）并新增 `clear()` 清理未播放缓存；Android 下载与诊断日志导出优先写入 SAF 下载/导出文件夹（回退媒体库 SAF 文件夹），桌面下载目标保持原逻辑；设置→存储新增缓存上限 Picker、占用/上限文案、清理在线缓存按钮、Android SAF 下载/导出文件夹选择与清除（影响范围：`lilt-protocol`、`lilt-core`、`lilt-backend`、`lilt-ui`；验证口径：离线测试、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、Android `cargo check`、双端 `bern check` 通过；新增 `stream_cache` 配额/清理单测；**UI 改动待用户预览确认，未在原生窗口/Android 真机实测 SAF 选择与导出**）。
+- [FEAT-034] 本地歌曲缺失封面/歌词时自动从可用在线源补全并本机缓存 → 合并原在线歌词查找为 `lookup_local_media_worker`：一次严格匹配后按需下载封面（≤4 MiB，存 `<data>/covers/online_local_<key>.<ext>`）与抓取歌词（存 `<data>/lyrics/online_local_<key>.json`），播放本地曲目缺封面或歌词时后台触发并回填当前/库内封面与歌词，扫描与启用 Lua 时从磁盘恢复匹配媒体，关闭 Lua 时隐藏在线补全封面/歌词（磁盘缓存保留）；`IndexedTrack.online_cover` 与 `effective_cover` 接入缩略图/当前封面/专辑聚类（影响范围：`lilt-backend`；验证口径：离线测试、clippy、Android `cargo check` 通过；**未用真实插件/真实在线源验证封面下载、歌词匹配与关闭 Lua 隐藏流程**）。
+
+**修复**
+- [FIX-034] 在线“我喜欢”只同步第一页（网关单页上限 100 首） → `run_online_favorites_worker` 改为按 `limit=100` 递增 `offset` 翻页直到短页/空页（最多 50 页），去重后返回全部在线喜欢（影响范围：`lilt-backend`；验证口径：编译与离线单测通过；**未用真实账号联网验证 >100 首喜欢同步**）。
+- [FIX-035] 每日推荐冷启动或候选缺失时只出现 1–2 个板块 → `recommendation::generate_daily` 冷启动把 8 张专辑轮流分配到四类（`RecommendationReason::DailyPick`），非冷启动在严格分类后为不足配额的板块从未选加权池补齐，每日缓存校验四类齐全否则当日重算（影响范围：`lilt-backend/recommendation.rs`；验证口径：离线单测 `quotas_fill_two_per_category_when_candidates_exist`、`cold_start_samples_eight_and_prefers_distinct_artists`、`spare_slots_are_backfilled_into_categories_with_candidates` 通过；未在原生界面复查首页四张卡片）。
+- [FIX-036] 在线歌词/封面匹配到翻唱或版本不符 → 新增 `pick_online_song_entry`：精确标题优先于包含匹配、歌手冲突（归一化后无包含/无 token 重叠）直接拒绝、时长差 >10 秒拒绝、时长接近/专辑一致加分；封面从同一匹配条目 `coverUrl` 下载，避免音画/歌词跨曲（影响范围：`lilt-backend`；验证口径：`lyric_query_and_match_helpers_pick_the_right_song` 扩展错误歌手/时长不符/精确优先断言通过；未联网回归真实搜索结果）。
+- [FIX-037] 本地歌曲正在播放页仍显示下载按钮 → `now_actions`/`now_actions_stacked`/`now_actions_compact` 仅在 `current_online` 时显示下载按钮，本地曲目隐藏（影响范围：`lilt-ui`；验证口径：`bern check` 双端通过；**UI 改动待预览确认**）。
+- [FIX-038] Android 我喜欢列表行内红心/更多按钮被长标题挤小或挤没、当前行高亮错位 → `track_row` 尾部收藏按钮与更多菜单放入固定宽度列（44/40），避免 `Button(width: fill)` 内容挤压（影响范围：`lilt-ui`；验证口径：`bern check` 双端通过；**UI 改动待预览确认，未在 Android 真机复测**）。
+- [FIX-039] Android 导出错误日志写到普通文件管理器不可见的 `Android/data/.../files/lilt/logs` → 新增 `finish_log_export`：Android 上先生成脱敏日志，再通过 `bern::platform::export_path` 写入已选 SAF 下载/导出文件夹（未选时回退媒体库 SAF 文件夹），结果显示可访问路径；未选 SAF 文件夹时提示到设置→存储选择并保留应用目录副本；关于页补充提示（影响范围：`lilt-backend`、`lilt-ui`；验证口径：Android `cargo check`、`bern check` 通过；**未在 Android 真机验证 SAF 写入与文件管理器可见性**）。
+- [FIX-040] 安全审计 H-1/L-1：DNS 预检与实际连接地址不一致（Windows/Android 丢弃已验证地址）且应用自身 `app_https_get` 跳过 DNS 预检 → 直连传输统一为「一次解析+全部地址校验（显式 Fake-IP 策略）→ 固定 IP TCP + rustls，使用原始域名做 SNI 与证书主机名校验」，Windows 从系统 ROOT 证书库（`CertOpenStore`/`CertEnumCertificatesInStore`）、Android 从系统 `cacerts` 目录、Linux 从系统 CA bundle 加载根证书；Windows/Android 检测到静态系统代理/PAC 时保留 WinHTTP/HttpURLConnection 代理传输（仍做域名白名单、URL 解析与目标地址预检，代理端解析域名的信任边界在文档注明）；`app_https_get` 恢复公网 DNS 预检（影响范围：`lilt-lua/http.rs`、`lilt-lua/Cargo.toml`、`lilt-backend`；验证口径：离线测试/clippy/Android `cargo check` 通过；Windows 本机 `live_https_permission_smoke`（music.163.com，固定 IP 直连 rustls）`status=200` 通过；**未实测 Windows 系统代理路径、Android/Linux 真机路径，Windows proxy bypass 仍由平台代理决定解析**）。
+- [FIX-041] 安全审计 M-1：`Cookie`/`Authorization`/`X-Api-Key` 可随任意白名单主机请求发出且 `CROSS_ORIGIN_STRIP_HEADERS` 为死代码 → `http.rs` 新增 `strip_cross_origin_credentials`：敏感头仅发送到插件首个显式网络主机所属 registrable domain 的主机，跨域时按 `CROSS_ORIGIN_STRIP_HEADERS` 剥离（影响范围：`lilt-lua/http.rs`、`lilt-lua/manifest.rs`；验证口径：`credential_headers_only_reach_the_primary_domain` 单测通过）。
+- [FIX-042] 安全审计 M-2：198.18.0.0/15 fake-IP 无条件放行且环境变量回环代理/网卡推断不能证明实际透明代理 → 改为显式策略：默认 `deny`；设置→存储新增「允许 Fake-IP (198.18.0.0/15)」开关（持久化 `allow_fake_ip`，通过 `lilt_lua::set_fake_ip_allow_198_18` 生效）；环境变量 `LILT_FAKE_IP_POLICY=deny|configured|allow_all` 与 `LILT_FAKE_IP_RANGES=<CIDR,...>` 可配置 CIDR（configured 默认 198.18.0.0/15）；回环/私网/链路本地/CGNAT/组播/保留地址始终硬拦截；移除环境代理与 `/sys/class/net`、Win32 网卡检测的自动授权（影响范围：`lilt-lua/http.rs`、`lilt-protocol`、`lilt-backend`、`lilt-ui`；验证口径：`explicit_fake_ip_policy_controls_resolved_address_validation`、`fake_ip_range_is_allowed_as_proxy_resolution` 等单测通过；UI 开关待预览确认）。
+- [FIX-043] 安全审计 M-3：`PUBLIC_SUFFIXES` 仅 10 项（`*.workers.dev` 等可被通配符授权绕过） → 扩充常见 gTLD、两级 ccTLD 与免费托管域（`workers.dev`、`pages.dev`、`github.io`、`vercel.app`、`netlify.app`、`cloudfront.net` 等），新增 `registrable_domain`/`primary_credential_domain` 供通配符校验与凭据域隔离复用（影响范围：`lilt-lua/manifest.rs`；验证口径：`manifest_auth_and_network_rules` 新增 `*.workers.dev`/`*.pages.dev`/`*.github.io` 拒绝断言与 `registrable_domain_and_credential_scope_use_public_suffixes` 通过）。
+- [FIX-044] 安全审计 L-1：插件商店下载无完整性校验 → `parse_store_tree` 解析 git tree 的 blob SHA-1 并要求 40 位十六进制，`fetch_store_entries` 校验 `manifest.json`，`install_store_entry` 对每个下载文件校验 `git blob SHA-1` 后才写入暂存与原子替换（影响范围：`lilt-backend`、`lilt-backend/Cargo.toml` 新增直接依赖 `sha1 0.10`；验证口径：`store_tree_groups_plugin_files_and_rejects_unsafe_paths` 更新并通过；**仍为 GitHub 仓库/TLS 信任模型，无 tag 签名或已知-good hash 列表**）。
+- [FIX-045] 安全审计 L-2：Lua 控制台可提交超长代码，需确认 Android 无 Intent 暴露控制台入口 → `run_lua_console` 限制输入 ≤64 KiB；核对生成的 `AndroidManifest.xml` 仅 `MainActivity`（LAUNCHER）exported=true，FileProvider 与 `BernPlaybackService` exported=false，且无控制台 Intent 入口（影响范围：`lilt-backend`、Android 清单生成结果；验证口径：编译/清单检查；未做 Android 真机测试）。
+- [FIX-046] 安全审计 L-3：在线下载整曲缓冲到内存（最高 48 MiB）且 Windows 状态持久化替换失败时先删除旧文件可能丢失整份数据 → 在线下载改为 `download_media_stream` 直接流式写入临时文件+`sync_all`+原子替换，封面下载维持 4 MiB 上限；`state.json`/`recommendation.json`/插件 `storage.json` 写入改为临时文件同步后原子替换，失败不再删除旧目标；`stream_cache::atomic_replace` 移除失败时 remove+rename 数据丢失回退；新增 `runtime_limit_shrink_and_clear_respect_leases` 单测（影响范围：`lilt-backend`、`stream_cache.rs`、`recommendation.rs`、`lilt-lua/host.rs`；验证口径：离线测试/clippy 通过；**未做 Windows 崩溃注入与真实在线下载实测**）。
+- [FIX-047] GitHub Release 发布说明只有「本版本要点」且混有旧边界描述 → CI `release` 作业的发布正文改为「功能更新」「Bug 修复」两个板块，补齐本轮 FIX/FEAT，删除“各平台成熟度不同，请按下方说明选择包；”，并把已过时的 Linux HTTPS/Android SAF 边界描述更新为当前实现（影响范围：`.github/workflows/multiplatform-beta.yml`；验证口径：仅发布说明文本与 YAML 编辑，未触发 CI）。
+- [FIX-048] CI 构建提示 `rustls::crypto::ring::default_provider` 与 `ClientConfig::builder` 弃用警告 → `tls_config` 改为 `ClientConfig::builder_with_provider(Arc::new(ring_provider())).with_safe_default_protocol_versions()...with_root_certificates(roots)`，仅对离线依赖锁定的 ring provider 构造保留 `#[allow(deprecated)]`（影响范围：`lilt-lua/http.rs`；验证口径：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`platform_tls_config_loads_system_roots` 与 Windows 本机 `live_https_permission_smoke`（status=200）通过；未重新触发本地打包）。
+
+## 2026-12-28 工作区与文档整理
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-033] AGENTS.md/TODO.md 逐轮历史堆积、过时结论混杂，旧版发布归档、历史截图与本地预览占用工作区和上下文 → 把 `2026-12-27` 及更早的逐轮记录、旧工作树说明与历史基线归档到新建 `docs/HISTORY.md`，AGENTS.md/TODO.md 精简为当前事实/任务并修正过时结论（Linux HTTPS、Android HTTP、队列/推荐/缓存现状、项目路径 `Player`、测试基线）；删除旧版 `docs/BETA-RELEASE-0.2.0-beta.1.md` 至 `0.4.1-alpha.4.md` 归档、除最新 20261227 外的历史 `artifacts/` 截图、本地 `artifacts/release/` 暂存与旧 `vibe_images/` 预览；工作区历史压缩为单个初始提交（影响范围：`AGENTS.md`、`TODO.md`、`README.md`、`docs/`、`artifacts/`、本地忽略目录；验证口径：仅文档与文件整理，未改代码，未重跑构建测试）。
 
 ## 2026-12-27 发布 v0.4.1-alpha.5
 

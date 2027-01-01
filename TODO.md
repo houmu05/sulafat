@@ -11,6 +11,10 @@
 - **后续**：本任务已由用户确认并提交；验证命令见 `AGENTS.md` §6.2。Windows 测试版在 `C:\Users\houmu\sulafat-local-2`；未验证边界见下方 FIX-073/FIX-074 记录。
 - **未验证/边界**：Android/Linux 只在 `bern check` 级别通过，未真机/模拟器实测；二级菜单：Android 仅校验 0.7.4 生成 Kotlin 的形状 14dp + 容器 88% 透明度补丁及幂等，未编译 APK/真机；Linux 仅核对 libadwaita 1.7.6 CSS（15px 圆角），未原生实拍，Linux 弹层仍为原生主题背景不透明；Windows 的亚克力/圆角依赖生成运行时补丁（0.7.4 下已重新构建并通过原生截图验证）。真实在线流的三态进度条原生显示未实拍；在线专辑解析只用通用 Lua 夹具单测；未做 Linux 原生窗口验证。
 
+## 2027-01-01 补归档 2026-12-28 历史记录
+
+- [x] **[FIX-075] 补归档并恢复 AGENTS 截断**：从 `72733ed` 恢复 `AGENTS.md` 的完整 `2026-12-29 发布 v0.4.1-alpha.7` 条目与第 1–9 节当前事实（含 Bern 0.7.4 当前事实更新）；将 10 个 `2026-12-28` 历史章节补归档到 `docs/HISTORY.md`，归档切点改为 `2026-12-28` 及更早。验证：10 个标题可在 HISTORY 检索、AGENTS 无截断、`git diff --check` 通过（仅文档变更）。
+
 ## 2027-01-01 升级 Bern 依赖到 0.7.4
 
 - [~] **[FIX-074] Bern 0.7.1 → 0.7.4 依赖升级**：`bern = "=0.7.4"`，同步 `lilt/Cargo.lock`、`packaging/windows/{glue,tools}-Cargo.lock`、CI `BERN_VERSION`/步骤名、本地 `.tools/bern-cli`、`scripts/linux-cargo-wrapper.sh` 的固定规则、Android/WinUI 补丁脚本版本说明与 `lilt/vendor/bern-gtk`（0.7.4 + `LazyGrid`/`LazyRow` dispose 补丁与回归测试）；同步当前文档版本说明（`AGENTS.md`、`TODO.md`、`docs/BETA-RELEASE.md`、`docs/ARCHITECTURE.md`）。验证：隔离副本用 crates.io 0.7.4 解析并编译测试 **193 passed / 4 ignored**、fmt/clippy/deny 与 Android target check 通过，`bern build --target windows`（0.7.4 debug）成功，Android `bern eject` 补丁与 versionCode 幂等；本工作树 fmt/clippy/deny/test 与三端 `bern check`（56 components / 3 windows）通过。**未在 Linux 编译 vendored GTK、未构建 Android APK；与并行 UI 改动同批提交（2027-01-01）**。
