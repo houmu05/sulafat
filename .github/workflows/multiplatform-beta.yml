@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.2-beta2)
+        description: Release version label (for example 0.4.2-beta3)
         required: true
-        default: 0.4.2-beta2
+        default: 0.4.2-beta3
         type: string
   push:
     tags:
@@ -452,14 +452,17 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 正在播放页重做：新增已播放/已缓冲/未缓存三态进度条与拖动时间预览；艺术家与专辑同行可点击打开对应页面；空歌词居中提示。"
-          echo "- 在线曲目可打开在线专辑：按标题与艺术家严格匹配解析后异步加载曲目，并复用在线播放与缓存链路。"
-          echo "- 升级 Bern 到 0.7.4：Windows 弹层圆角/半透明与遮罩交互修复，Linux GTK 运行时色板优先于 KDE 强调色，Android 生成 Kotlin 拆分；保留 Linux GTK LazyGrid/LazyRow 修复与构建期补丁。"
+          echo "- 新增曲目右键（与「更多操作」菜单）「在资源管理器中打开 / 删除此文件」：删除前弹出原生确认框，删除会把文件移入系统回收站并同步清理曲库、播放队列、本地喜欢与歌词缓存。"
+          echo "- 统一三端曲库分类目录：Windows/Linux 曲库根自动创建 \`Logs/\`、\`Sulafat Download/\`、\`Local Music/\`、\`Lyrics/\`；在线下载写入 \`Sulafat Download/\`，下载与补全歌词写入 \`Lyrics/<歌手 - 歌名>.lrc\`，桌面错误日志导出到曲库根 \`Logs/\`；旧 \`Sulafat Downloads/\` 安全合并（同内容去重、不同内容编号 \`(2)\`、不覆盖）；桌面与 Android SAF 扫描均从 \`Lyrics/\` 按文件名或元数据关联同名 LRC。"
+          echo "- 正在播放页空歌词区区分“正在查找歌词 / 纯音乐 / 未找到歌词”：新增查找中与纯音乐状态，插件 \`lyrics\` 候选的 \`pureMusic\` 与 LRCLIB instrumental 作为明确纯音乐结果缓存，未找到时显示具体原因。"
           echo "### Bug 修复"
           echo
-          echo "- 修复 B 站 AAC/M4A（DASH audio/mp4）在容器未声明声道时被误判为 0 声道而拒绝播放的问题；未知声道改为按解码包实际声道数复核，并同步在线播放错误状态。"
-          echo "- 修复正在播放页信息层级与操作语义混乱：艺术家/专辑同行同字号，播放/循环/队列/音量控制分级，无歌词提示居中，移除重复的专辑四宫格入口。"
-          echo "- 修复 Windows 二级菜单直角/弹层不透明与 Android 菜单仅 4dp 圆角的问题：模式与音质菜单改为圆角菜单行，选中项使用强调色反馈，弹层支持半透明。"
+          echo "- 修复本地曲目歌词/翻译补全：优先使用映射插件与 \`remote_id\` 直接取歌词，失败回退其余启用网关；已有原词缺翻译时只接受含翻译的结果并按时间戳合并；下载/导出 LRC 合并翻译。"
+          echo "- 修复收藏同步误包含视频平台收藏：改为遍历所有启用且声明普通 \`favorites\` 的网关，并排除 \`favorites-as-playlists\` 网关。"
+          echo "- 修复 Windows 将 Sulafat 设为默认打开方式后资源管理器显示应用图标而非媒体缩略图：为 \`dev.lilt.player.file\` 注册系统媒体缩略图处理器（大/中图标视图生效，详细信息视图为系统限制）。"
+          echo "- 修复 WinUI 图片解码池释放槽位崩溃：Bern 生成的 \`DecodePool::ReleaseSlotLocked\` 等待者迭代器在删除 stale waiter 后失效导致访问冲突，改为索引遍历/删除；补丁加固为 \`shared_ptr\` 拷贝保活，构建期补丁脚本改为 fail-closed。"
+          echo "- 修复 Android 升级后 \`Sulafat Download\` 与旧 \`Sulafat Downloads\` 并存的问题：导出补丁把旧目录文件移入新目录（同名编号、不覆盖），旧目录清空后删除，失败保留旧目录不丢文件。"
+          echo "- 清理 \`artifacts/\` 中混入的测试/验证截图，只保留 README 使用的产品展示图，新增目录说明并移除 \`.gitignore\` 过期规则。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
@@ -471,7 +474,7 @@ jobs:
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
           echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
           echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
-          echo "  - 本版 Android versionCode 为 402202（0.4.2-beta2），高于 0.4.2-beta1 的 402201，同一签名可直接覆盖升级。"
+          echo "  - 本版 Android versionCode 为 402203（0.4.2-beta3），高于 0.4.2-beta2 的 402202，同一签名可直接覆盖升级。"
           echo "  - **签名**：优先使用 Sulafat release keystore 签名（CI 会校验证书 SHA-256 指纹）；若未配置密钥 secret 则回退为 debug 签名。可直接侧载，不能上架应用商店；跨构建升级需同一签名，切换签名前先卸载。"
           echo
           echo "### 安装 Flatpak 单文件包"

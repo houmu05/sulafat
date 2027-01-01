@@ -9,6 +9,10 @@
 - [ ] **视频平台收藏夹不进入我喜欢（Android 真机剩余）**：后端 `favorite_gateways` 过滤与单测已完成（FIX-077），但 Android 真机部分尚未开始：构建/安装新 APK、把 `sulafat.bilibili` 从 v0.1.0 升级到仓库 v0.1.1、重新加载插件，再验证 885 条哔哩哔哩收藏不再进入“我喜欢”以及普通音乐源红心同步。需要重新启用无线调试。
 - [ ] **打开方式关联后曲目显示封面（详细信息视图）**：已确认 Windows 11 资源管理器“详细信息”视图不支持缩略图，仍显示关联应用图标；已注册 ShellEx 仅让大/中图标等视图使用内嵌封面（FIX-078），未实现自定义图标处理器。若要在详细信息列表也显示封面，需要另案设计/实现 Shell 图标处理器并实测。
 
+## 2027-01-01 发布 v0.4.2-beta3
+
+- [~] **发布 `v0.4.2-beta3`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-beta3`（并恢复脚本 UTF-8 BOM），刷新 `docs/BETA-RELEASE.md`；CI 发布正文与发行标签描述仅保留本版「功能更新」「Bug 修复」两板块（按自 `v0.4.2-beta2` 起的 commit 生成，e515ffb + 3cf11f2），汇总 `FEAT-057`/`FEAT-058`/`FEAT-059` 与 `FIX-076`–`FIX-082`；tag 使用 `v0.4.2-beta3`（与 beta2 同命名规则，Android versionCode 402203）。验证：发布准备重跑 fmt/clippy/离线测试 **204 passed / 4 ignored**/deny 通过；未重跑本地打包、`bern check` 与原生/真机测试，CI 产物与发布状态待 tag 推送后构建。
+
 ## 2027-01-01 清理 artifacts 测试截图
 
 - [x] **[FIX-082] artifacts 只保留产品展示图**：删除 `artifacts/lyrics-status-20270101/`、`artifacts/native-now-playing-credits-20270101/`、`artifacts/native-now-playing-rework-20270101/` 以及本地忽略目录 `artifacts/native-now-playing-20261227/`；保留 README 展示图 `artifacts/native-recommendations-20261227/home.png`；新增 `artifacts/README.md` 说明目录用途；更新 AGENTS.md 验证截图存放口径、清理 `.gitignore` 过期规则并同步 `docs/UI-UX-PLAN.md`。验证：仅文件/文档整理，未改代码、未重跑测试；历史提交仍保留已删除对象，未改写历史。
@@ -242,7 +246,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.2-beta2` 发布准备完成（tag `v0.4.2-beta2`，CI 产物待 tag 推送后构建）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.2-beta3` 发布准备完成（tag `v0.4.2-beta3`，CI 产物待 tag 推送后构建）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。

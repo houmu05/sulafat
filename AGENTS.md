@@ -16,6 +16,14 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2027-01-01 发布 v0.4.2-beta3
+
+**新增功能**
+- 无（发布准备：应用版本 `lilt/Bern.toml`、GitHub Actions 默认版本标签与本地打包脚本默认标签升至 `0.4.2-beta3`，刷新 `docs/BETA-RELEASE.md`；CI 发布正文与发行标签描述仅保留本版「功能更新」「Bug 修复」两个板块，内容按自 `v0.4.2-beta2` 起的 commit 生成，汇总 `FEAT-057`/`FEAT-058`/`FEAT-059` 与 `FIX-076`–`FIX-082`；tag 名使用 `v0.4.2-beta3`，与上一枚 `v0.4.2-beta2` 保持同一命名规则；另恢复 `scripts/build-windows-beta.ps1` 的 UTF-8 BOM；CI 产物待 tag 推送后构建）。
+
+**修复**
+- 无（验证口径：发布准备重跑 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **204 passed / 4 ignored**、`cargo deny --offline check` 均通过；`git diff --check` 通过；未重跑本地打包、`bern check` 与原生/真机测试）。
+
 ## 2027-01-01 清理 artifacts 测试截图，仅保留产品展示
 
 **新增功能**
@@ -286,9 +294,9 @@
   - `TODO.md`：AI 向的任务列表（`[x]` 已实测、`[~]` 部分实现或缺验证、`[ ]` 未做）。
   - `docs/BETA-RELEASE.md`：当前版本验收记录；`docs/HISTORY.md`：历史逐轮记录归档（不默认加载）。
 
-## 2. 当前版本基线（v0.4.2-beta2，2027-01-01）
+## 2. 当前版本基线（v0.4.2-beta3，2027-01-01）
 
-- 当前发行标签：`v0.4.2-beta2`（`lilt/Bern.toml` 应用版本 `0.4.2-beta2`，验收见 `docs/BETA-RELEASE.md`）；历史版本序列：`v0.4.2-beta1`、`v0.4.2-alpha.3`、`v0.4.2-alpha.1`、`v0.4.1-alpha.8`、`v0.4.1-alpha.7`、`v0.4.1-alpha.6`、`v0.4.1-alpha.5`、`v0.4.1-alpha.4`、`v0.4.1-alpha.3`、`v0.4.1-alpha.2`、`v0.4.1-alpha`、`v0.3.4-rc1`、`v0.3.3`、`v0.3.2-beta.2`、`v0.3.2-beta.1`、`v0.3.1`、`v0.3.0-beta.6`。平台：Windows x64、Linux x86_64/arm64、Android arm64；工具链：rustc 1.100.1 / cargo 1.100.1 / Bern 0.7.4。
+- 当前发行标签：`v0.4.2-beta3`（`lilt/Bern.toml` 应用版本 `0.4.2-beta3`，验收见 `docs/BETA-RELEASE.md`）；历史版本序列：`v0.4.2-beta2`、`v0.4.2-beta1`、`v0.4.2-alpha.3`、`v0.4.2-alpha.1`、`v0.4.1-alpha.8`、`v0.4.1-alpha.7`、`v0.4.1-alpha.6`、`v0.4.1-alpha.5`、`v0.4.1-alpha.4`、`v0.4.1-alpha.3`、`v0.4.1-alpha.2`、`v0.4.1-alpha`、`v0.3.4-rc1`、`v0.3.3`、`v0.3.2-beta.2`、`v0.3.2-beta.1`、`v0.3.1`、`v0.3.0-beta.6`。平台：Windows x64、Linux x86_64/arm64、Android arm64；工具链：rustc 1.100.1 / cargo 1.100.1 / Bern 0.7.4。
 - 当前能力摘要：本地曲库扫描与两级缩略图、专辑聚类/分页、队列分页与拖拽排序、全量歌词跟随、歌词三层视觉状态（FEAT-029）、确定性每日专辑推荐（FEAT-030，四类板块补齐）与播放队列意图/持久化（FEAT-031）、本地缺失封面/歌词自动在线补全（FEAT-034）、系统“打开方式”/外部文件直接播放、Android SAF 媒体库与下载/导出文件夹选择（无所有文件访问权限）、音频输出流断开自动重建、Lua 插件管理（启用开关、卸载、网络授权、商店哈希校验、控制台）、外部 `sulafat.netease`/`sulafat.bilibili` 插件、在线播放边下边播与完整缓存秒开（FEAT-027）、在线流缓存治理/运行时可调配额与清理（FEAT-032/033）、按 Lua 来源分组的远程歌单同步与按需曲目缓存（FEAT-053）、Windows/Linux/Android 直连固定 IP + rustls HTTPS 与平台代理传输（FEAT-028/FIX-040）、显式 Fake-IP 策略与存储设置、导出错误日志到 SAF、检查更新。
 - 发行包由 `.github/workflows/multiplatform-beta.yml` 构建并发布到 GitHub Releases；本地 `artifacts/release/` 只是未入库暂存，可随时清理。
 
@@ -378,7 +386,7 @@ Player/
 - **在线能力**：外部插件提供搜索/歌词/取流/音质选择/二维码与 Cookie 登录；边下边播（约 10 秒预缓冲）与完整缓存秒开 + FEAT-032 流缓存治理；Linux HTTPS / Android JNI HTTPS。
 - **Lua 插件**：设置→Lua 插件含启用开关、重载、网络授权、商店、控制台、卸载；示例在 [`examples/plugins`](examples/plugins)。
 
-## 5. 当前边界与未验证（v0.4.2-beta2）
+## 5. 当前边界与未验证（v0.4.2-beta3）
 
 - **在线能力依赖外部插件**：应用默认不随包分发任何在线插件；纯本地模式不发起在线请求；本地与在线结果未做统一来源去重；写入类操作（歌单增删改/收藏/评论/推荐等）仍只暴露给插件，未接 UI，界面只接公开搜索、歌词、取流、登录与远程歌单只读同步。
 - **登录与凭据**：真实二维码扫码端到端登录与会话识别未做完整联网实测；VIP/SVIP 音质提升仅由插件层联网探针验证，应用内下载/播放页未重新点击复查；短信/密码/导出 Cookie 未接界面。
@@ -408,7 +416,7 @@ cd "C:\Users\houmu\Documents\deepseek-harness\Player"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta.ps1
 ```
 
-- 脚本默认版本标签 `0.4.2-beta2`（应用版本从 `lilt/Bern.toml` 读取）：Rust 单元测试 → `bern check --target windows` → `bern build --target windows --release` → 组装便携目录 → 隔离数据目录冒烟（3 首 WAV 夹具、进度推进、暂停/继续、随机模式、Lua 启停、截图）→ ZIP + `.sha256`。同名发布拒绝覆盖；改 `-Version` 或先清理旧产物。**脚本含中文字面量，必须保持 UTF-8 with BOM 与 CRLF**；不能用 Git Bash 默认 `/tmp` 作 `TEMP`（需传短 Windows 路径如 `TEMP='C:\Users\houmu\s3' TMP='C:\Users\houmu\s3'`）。
+- 脚本默认版本标签 `0.4.2-beta3`（应用版本从 `lilt/Bern.toml` 读取）：Rust 单元测试 → `bern check --target windows` → `bern build --target windows --release` → 组装便携目录 → 隔离数据目录冒烟（3 首 WAV 夹具、进度推进、暂停/继续、随机模式、Lua 启停、截图）→ ZIP + `.sha256`。同名发布拒绝覆盖；改 `-Version` 或先清理旧产物。**脚本含中文字面量，必须保持 UTF-8 with BOM 与 CRLF**；不能用 Git Bash 默认 `/tmp` 作 `TEMP`（需传短 Windows 路径如 `TEMP='C:\Users\houmu\s3' TMP='C:\Users\houmu\s3'`）。
 
 ### 6.1a 跨平台 GitHub Actions 构建
 
@@ -456,15 +464,15 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 - 应用 exe 与生成 CLI 都要从短 ASCII 目录运行；控制套接字路径限制见 §1。`cargo test --locked --offline -p …` 可用（本地 registry 缓存完整时）；`cargo fmt --all`。
 - 演示请自备本地曲库（旧演示库已移除）；打包冒烟自建 3 首 WAV 夹具，不触碰个人曲库/个人状态目录。
 
-### 6.3 当前发行产物（v0.4.2-beta2）
+### 6.3 当前发行产物（v0.4.2-beta3）
 
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.2-beta2>（prerelease，CI 产物待 tag 推送后构建）；验收与限制见 `docs/BETA-RELEASE.md`。
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.2-beta3>（prerelease，CI 产物待 tag 推送后构建）；验收与限制见 `docs/BETA-RELEASE.md`。
 - 资产：Windows x64 `setup.exe` 与便携 ZIP；Linux x86_64/arm64 `.deb`/`.flatpak`/`.tar.gz`；Android arm64 APK；每个文件附 `.sha256` 与 `SHA256SUMS.txt`。
 - 本地 `artifacts/release/` 只是临时暂存（未入库、可清理）；发行以 GitHub Release 与 CI 产物为准。
 
 ## 7. 测试与验证口径
 
-- 当前基线（v0.4.2-beta2 / FEAT-058/059、FIX-080/081 后）：离线 `cargo test --locked --offline --workspace` **204 passed / 4 ignored**（audio 7、backend 131、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因；仅上游 duplicate 告警）通过；双端 `bern check`（56 components / 3 windows）与 Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）通过；Windows release 重构建（Bern 0.7.4 CLI，经 shim 注入 FIX-081 新版解码池补丁并重建 PCH）成功；本机 Windows 构建时若 PATH 含畸形条目（如带未闭合引号的 `C:\Program Files\dotnet"`）会使 `vcvarsall.bat` 解析失败（`\Windows was unexpected at this time.`），用清理后的 PATH 可构建，与代码无关。Windows release 隔离实例验证播放页重做、三态进度条拖动、二级菜单圆角/半透明与音量弹层（见 FEAT-055/056、FIX-072/073/074）。Windows live HTTPS 冒烟与真实在线账号歌单同步保持为未验证/历史记录。
+- 当前基线（v0.4.2-beta3 / FEAT-058/059、FIX-080/081 后）：离线 `cargo test --locked --offline --workspace` **204 passed / 4 ignored**（audio 7、backend 131、core 4、domain 5、lua 57 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因；仅上游 duplicate 告警）通过；双端 `bern check`（56 components / 3 windows）与 Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）通过；Windows release 重构建（Bern 0.7.4 CLI，经 shim 注入 FIX-081 新版解码池补丁并重建 PCH）成功；本机 Windows 构建时若 PATH 含畸形条目（如带未闭合引号的 `C:\Program Files\dotnet"`）会使 `vcvarsall.bat` 解析失败（`\Windows was unexpected at this time.`），用清理后的 PATH 可构建，与代码无关。Windows release 隔离实例验证播放页重做、三态进度条拖动、二级菜单圆角/半透明与音量弹层（见 FEAT-055/056、FIX-072/073/074）。Windows live HTTPS 冒烟与真实在线账号歌单同步保持为未验证/历史记录。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；`LILT_BILIBILI_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture`；网络/Schannel 需要正常权限进程。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要读取 Lazer 的 `lua_plugin_data`。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”；未验证项写进 `TODO.md` 与 §5。`artifacts/` 只放产品展示图（README/发行页展示用），**不要放测试/验证截图**；本地验证截图放忽略目录（如 `.tmp/`、`.tools/tmp/`、`vibe_images/`）且不要提交。冒烟与测试使用独立临时数据目录和短 ASCII 路径。
 - 许可证核验口径：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`），`cargo metadata --no-deps` 中 7 个 workspace 包许可均为 `GPL-3.0-or-later`。历史验证细节见 `docs/HISTORY.md`。
@@ -472,14 +480,14 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 ## 8. 上下文重启后的第一件事
 
 1. 先读本文件、[`TODO.md`](TODO.md)、当前 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；需要时再读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/UI-UX-PLAN.md`](docs/UI-UX-PLAN.md)、[`docs/PLUGINS-NETEASE.md`](docs/PLUGINS-NETEASE.md)、[`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)。**不要默认读取 `docs/HISTORY.md`**（仅在需要追溯旧变更时检索）。
-2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 204 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（56 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.2-beta2`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
+2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 204 passed / 4 ignored），再按需 `bern check --target windows` / `--target android`（56 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.2-beta3`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
 3. 开发调试：按 §6.2；应用与 CLI 从短 ASCII 目录运行，启动用 `UseShellExecute=false`；TEMP/TMP 不要过长。不要删除 `.tools/`。
 4. **下一步**：源码主线仍是 `lilt/` Rust + Bern 原生单二进制（无 WebView/Chromium/Node）；不把 Lua 子集称为“完整 Lazer 兼容”，闭源插件源码严禁打进包。当前任务见 [`TODO.md`](TODO.md)（含等待用户决定外观 DPI 与播放引擎方向、Android 真机验证、真实账号联网回归等）。
 
 ## 9. 文档与历史归档索引
 
 - [`TODO.md`](TODO.md)：当前任务清单、下一步与已确认产品边界。
-- [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)：当前 `v0.4.2-beta2` 发布的变更、CI/产物、已知限制。
+- [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)：当前 `v0.4.2-beta3` 发布的变更、CI/产物、已知限制。
 - [`docs/HISTORY.md`](docs/HISTORY.md)：`2026-12-28` 及更早的逐轮更新记录、旧工作树说明、历史实测基线与 TODO 历史（不默认加载）。
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：共享后端架构设计记录（早期时点细节，当前状态以本文件为准）。
 - [`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)：Lazer Lua API v1 取证、差距与当前子集边界。
