@@ -4,10 +4,39 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-01 艺术家多艺人查询与在线头像（用户已确认并提交）
+
+- [x] **[FIX-087] 艺术家页把“雨良 雨衣”当成单个名字查询在线来源**：本地 FLAC 标签 `雨良 雨衣`（空格分隔）被整串发给网关 artists 搜索，网易云/哔哩哔哩均返回空；网易云真实艺人是 `雨良 Amala`（59372743）与 `雨衣`（97136660），单拆 `雨良` 还会选中同名无关艺人 99824667 → `artist_search_queries` 在整串之外，仅当空白拆出的 2–4 段全为 ≥2 字纯汉字名时追加分段查询（`Taylor Swift`/`星野 源`/`宇多田 ヒカル` 不拆）；艺术家在线 worker 先用该艺术家本地匹配曲目的 `local_online_links`（最多 3 条）调用通用 `song` 详情取网关真实艺人名并只保留与本地 credit 匹配者，取不到再回退拆分词。验证：新增 `artist_online_worker_prefers_linked_remote_artist_names` 并扩展查询/匹配单测；离线 workspace **208 passed / 4 ignored**、fmt/clippy/deny、Windows `bern check`/release 构建通过；真实插件 live 探针得到 487 首/154 张且含 `愛 Love U (feat. 雨衣)`（`雨良 Amala / 雨衣`）；短路径隔离实例原生 `open_artist("雨良 雨衣")` 后 `artist_meta=1 首歌曲 · 1 张专辑 · 在线 487 首歌曲 · 154 张专辑`、在线第 10 行是该曲；哔哩哔哩探针返回“当前歌曲或音质不可用”（该来源 artistSongs 受限，与本修复无关）；未 Android/Linux 实测；已随本次提交纳入。
+- [x] **[FEAT-060] 艺术家头像（Lua 已提供 `coverUrl`，Sulafat 原先未接；用户已确认并提交）**：网易云 `model.artist()` 与哔哩哔哩 `artist_row()/artist_detail()` 都输出 `coverUrl`，问题在 Sulafat 协议/后端/UI 没有 artist avatar 字段与显示（头部写死 ♪）→ `Snapshot` 新增 `artist_cover`/`has_artist_cover`；后端从匹配到的 artists 搜索结果取所选 artist 的 `coverUrl`（仅 https），`download_media`（≤4 MiB）下载后原子缓存到 `covers/artist_online_<hash>.<ext>`；`build_artist_detail` 在 Lua 开启时先加载缓存，否则回退本地匹配曲目的 384px 封面；在线回填时替换；关闭 Lua/重载/清空在线结果时清除；UI 头部改为 `Image(84×84, fit cover, corner 13)`，无头像保留 ♪。验证：离线 workspace **208 passed / 4 ignored**、fmt/clippy/deny、`bern check`/Windows release 构建通过；真实插件 live 探针下载头像 67,576 字节；隔离实例原生 `has_artist_cover=true` 且截图确认头部头像（临时改生成物 bundle_id 避开用户运行实例）；**预览 `vibe_images/sulafat-artist-avatar-preview.png` 已由用户确认（2027-01-01）并随本次提交纳入；未 Android 真机/Linux 验证；用户安装版仍是 beta3 旧构建，未重新安装**。
+
+## 2027-01-01 修复单测写真实数据目录与二维码登录联网授权提示
+
+- [x] **[FIX-085] 后端单测把夹具写入真实 `%LOCALAPPDATA%\Lilt\state.json`**：`remote_playlists_group_by_lua_source_and_keep_cache_on_failure` 等测试经 `apply_remote_playlist_sync` 触发 `save_persist()`，默认数据目录指向本机真实用户目录，19:28 实测真实状态被写成仅含 `test.remote.alpha/beta` 的 2 KB 夹具，原有 1.6 MB 状态数据被覆盖 → `#[cfg(test)]` 下 `resolve_data_dir()` 固定返回 `%TEMP%\lilt-test-data-<pid>`、`cache_root()` 固定落在该测试目录；新增 `unit_tests_never_use_the_real_user_data_directory`。验证：离线 `cargo test --workspace` **207 passed / 6 ignored**、`cargo fmt --all --check` 通过，修复后测试不再修改真实状态文件；**旧状态已丢失的收藏、在线喜欢缓存、本地-在线链接无法恢复**。
+- [x] **[FIX-086] 插件未获联网授权时二维码登录误报“上游请求失败”** → `start_qr_login_internal` 在启动 worker 前检查所选登录插件的 `plugin_network_grants`，缺失或拒绝时直接给出联网权限提示并重新打开授权弹窗；新增 `qr_login_without_network_grant_reopens_consent_instead_of_upstream_error`。验证：离线测试与 fmt 通过；真实数据目录经 CLI `lilt start-qr-login` 已生成二维码（`qr_state=waiting`）且两个插件 `network_allowed=true`；`cargo clippy --locked --offline --workspace -- -D warnings` 通过，`cargo deny --offline check` 因沙箱无法取 advisory 数据库锁未完成（非策略失败）；**Android 真机未复验；已提交（2027-01-01）**。
+
+## 2027-01-01 修复 Android 锁屏期间二维码轮询中止
+
+- [x] **[FIX-088] Android 二维码在锁屏/后台时一次轮询失败即作废**：真机 0.4.2-beta3 上 19:49 二维码生成成功、联网授权均为 true，熄灭屏幕约 2 分钟后 19:52 唤醒即复现“扫码登录失败：上游请求失败” → `run_qr_login_worker` 的 `qrCheck` 失败改为继续轮询，连续 2 次失败发 `QrEvent::Retrying` 只显示“网络不稳定，正在重试…”，二维码与 generation 保留；新增 `qr_poll_survives_transient_check_failures_until_success`。验证：离线测试 208 passed / 4 ignored、fmt/clippy 通过；真机复现旧版问题；**修复尚未打包安装到手机，需新 APK 真机复测锁屏恢复**。
+
 ## 2027-01-01 待继续（重启 context 后从这里开始）
 
 - [ ] **视频平台收藏夹不进入我喜欢（Android 真机剩余）**：后端 `favorite_gateways` 过滤与单测已完成（FIX-077），但 Android 真机部分尚未开始：构建/安装新 APK、把 `sulafat.bilibili` 从 v0.1.0 升级到仓库 v0.1.1、重新加载插件，再验证 885 条哔哩哔哩收藏不再进入“我喜欢”以及普通音乐源红心同步。需要重新启用无线调试。
 - [ ] **打开方式关联后曲目显示封面（详细信息视图）**：已确认 Windows 11 资源管理器“详细信息”视图不支持缩略图，仍显示关联应用图标；已注册 ShellEx 仅让大/中图标等视图使用内嵌封面（FIX-078），未实现自定义图标处理器。若要在详细信息列表也显示封面，需要另案设计/实现 Shell 图标处理器并实测。
+
+## 2027-01-01 移除不属于本项目的 Lazer 网易云导入脚本
+
+- [x] **[FIX-084] 删除 `scripts/install-lazer-netease.ps1` 及打包/文档引用**：该脚本从本机 Lazer 复制闭源 `lazer.netease`，不是本项目的东西 → 删除脚本；`scripts/build-windows-beta.ps1` 移除 `tools/` 目录创建与脚本复制；`AGENTS.md`、`docs/PLUGINS-NETEASE.md`、`docs/LAZER-LUA-REFERENCE.md` 去掉导入脚本/回退表述；`docs/HISTORY.md` 历史归档保留不改。验证：仅删除脚本与文档/打包清理，未改 Rust 代码，未重跑 cargo 构建测试；打包脚本 PowerShell 语法解析通过且 BOM 保留，全仓库搜索确认无 `install-lazer-netease` 残留引用（历史归档除外）。
+
+## 2027-01-01 依赖更新待评估（未开始）
+
+- [ ] **评估 Bern 0.7.4 → 0.8.1**：Cargo 提示 `bern-ffi v0.7.4 (available: v0.8.1)`、`bern-adapter-cli v0.7.4 (available: v0.8.1)`（Bern 0.8.0/0.8.1 于 2026-12-31 发布；crates.io 上 0.7.4 之后没有 0.7.5）。已查官方 release notes：
+  - 0.8.0：`Menu` 动态子节点（`if`/`if let`/`match`/`ForEach`）；`Button`/`IconButton` 按住连发 `repeat`；`TextInput`/`Search` 的 `auto_focus` 与统一 `Esc`/IME 分发；无边框多实例 `utility` 悬浮工具窗（iOS/iPadOS、Android、Web、Qt 6、GPUI）；`Window(keep_screen_on:)`；`WebPage(init_script:)`（Qt 6 补 Cookie/UA、GPUI 纯 Wayland 网页嵌入）；统一 Tooltip 与 `ScrollView(clip:)`；`photo` 文件类别、`save_video`、剪贴板图像探测、Android `install_packages` 权限与 `open_path` APK 安装引导；tvOS/Android TV 支持；`bern-protocol` 多文件协议子模块递归加载与多 trait 命令/查询/事件合并、胶水依赖精确锁定 `=x.y.z` 与 `release-plan.py`；以及 WinUI 3 `Stack` 悬停/无障碍、GTK 菜单栏、Qt 6 布局振荡等修复。
+  - 0.8.1：全七端 `Stack` 悬停 `scale` + `shadow` 统一（WinUI 3 `Wrap`+`MoveTo` 弹簧缩放与外层阴影、GTK 4 `MotionBox`、Compose、Qt 6、GPUI、Web 等，含 `settle`、减少动态效果与禁用态复位）；Windows 凭据存储改为 DPAPI 加密文件并自动迁移旧 Credential Manager 条目。
+  - `bern-adapter-cli` 自身在 0.7.4 → 0.8.1 无源码变更（`crates/bern-adapter-cli` 最后提交 2026-12-21 #412，早于 0.7.4；两版 `Cargo.toml` 一致；crates.io 三版均 1730 行/3 文件），行为变化来自底层 `bern-protocol`/`bern-command`/`bern-runtime` 等。
+  - 升级范围（未实施）：`lilt/Cargo.toml`、`lilt/Cargo.lock`、`packaging/windows/{glue,tools}-Cargo.lock`、`.tools/bern-cli`、CI `BERN_VERSION`、`scripts/linux-cargo-wrapper.sh` 的 `=0.7.4` 规则（0.8.0 起 Bern 自己把胶水依赖锁成 `=x.y.z`，sed 可能需调整）、`lilt/vendor/bern-gtk`（重新 vendor 0.8.1 并重打 LazyGrid/LazyRow dispose 补丁与回归测试）、`deny.toml` 的 zbus/chrono 豁免待核、README/docs 版本说明。
+  - 风险（假设，待升级时验证）：`scripts/patch-winui-runtime.py` 与 `scripts/patch-android-runtime.py` 的文本锚点按 0.7.4 生成运行时编写且 fail-closed，而 0.8.0/0.8.1 改动了 WinUI `Stack` 悬停/渲染与 GTK `Layers`/Android runtime，需先验证锚点与补丁仍生效。`bern-adapter-cli` 只出现在 `packaging/windows/{tools,glue}-Cargo.lock`，须随整套一起升。
+- [ ] **target-lexicon 0.13.5 → 0.13.6（非 Sulafat 直接依赖）**：Cargo 提示 `target-lexicon v0.13.5 (available: v0.13.6)`；`F:\Player` 的 `lilt/Cargo.lock` 与 `packaging/windows/{glue,tools}-Cargo.lock` 均不含该 crate，本机 `.tools` registry 缓存为 0.13.5，来源应为工具链或其他工程。0.13.6（2026-11-13，前版 0.13.5 为 2026-02-15）仅新增目标三元组：`Aarch64Architecture::Arm64_32`（`arm64_32-apple-watchos`）、z/OS（`OperatingSystem::Zos`、`BinaryFormat::Goff`、`CallingConvention::ZosXplink64`）与 `OperatingSystem::Hyperlight`；无既有目标行为改动，仅需注意下游对相关 enum 的穷举 `match`。不影响 Sulafat 运行时；如决定升，在对应工程执行 `cargo update -p target-lexicon` 即可。
+- 来源：[Bern v0.8.0](https://github.com/AimesSoft/Bern/releases/tag/v0.8.0)、[Bern v0.8.1](https://github.com/AimesSoft/Bern/releases/tag/v0.8.1)、[crates.io bern-ffi versions](https://crates.io/api/v1/crates/bern-ffi/versions)、[crates/bern-adapter-cli](https://github.com/AimesSoft/Bern/tree/v0.8.1/crates/bern-adapter-cli)、[target-lexicon v0.13.5...v0.13.6](https://github.com/bytecodealliance/target-lexicon/compare/v0.13.5...v0.13.6)。
 
 ## 2027-01-01 发布 v0.4.2-beta3
 

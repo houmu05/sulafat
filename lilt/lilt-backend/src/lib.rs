@@ -78,6 +78,10 @@ const REMOTE_PLAYLIST_REFRESH_SECS: u64 = 300;
 const FAVORITES_AS_PLAYLISTS_CAPABILITY: &str = "favorites-as-playlists";
 const ARTIST_ONLINE_PAGE_SIZE: usize = 100;
 const ARTIST_ONLINE_MAX_PAGES: usize = 10;
+/// Linked local tracks inspected for their real online artist credit.
+const ARTIST_LINK_HINTS_MAX: usize = 3;
+/// Maximum bytes downloaded for a cached artist avatar.
+const ARTIST_AVATAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(test))]
 const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 200;
 #[cfg(test)]
@@ -444,11 +448,21 @@ struct OnlineArtistAlbum {
     song_count: u64,
 }
 
+/// A local track's linked online song, used to recover the real artist credit
+/// carried by the gateway when the local tag joins several artists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtistLinkHint {
+    plugin_id: String,
+    remote_id: String,
+}
+
 /// Result of resolving one artist across every search-capable Lua gateway.
 struct ArtistOnlineOutcome {
     artist: String,
     songs: Vec<OnlineSong>,
     albums: Vec<OnlineArtistAlbum>,
+    /// Newly downloaded cached avatar for the matched online artist.
+    avatar: Option<PathBuf>,
     providers: usize,
     problems: Vec<String>,
     /// True when a page cap stopped a catalog before it ended.
@@ -549,6 +563,9 @@ struct RemotePlaylistSourceOutcome {
 enum QrEvent {
     Ticket(Result<PathBuf, String>),
     Check(i64),
+    /// The check missed (network hiccup while the phone slept or the app was
+    /// backgrounded); keep the QR alive and keep polling.
+    Retrying,
     Error(String),
 }
 
@@ -1056,6 +1073,11 @@ fn resolve_cache_root(
 /// device transfer exclude; `LILT_DATA_DIR` keeps isolated instances inside
 /// their redirected directory.
 fn cache_root() -> PathBuf {
+    // Unit tests must never touch the platform cache either: they run with
+    // the per-process test data directory below, so keep the cache inside it.
+    #[cfg(test)]
+    let data_override = true;
+    #[cfg(not(test))]
     let data_override = std::env::var_os("LILT_DATA_DIR").is_some_and(|v| !v.is_empty());
     resolve_cache_root(&data_dir(), data_override, bern::storage::cache_dir())
 }
@@ -1076,23 +1098,35 @@ fn resolve_data_dir() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
-    #[cfg(target_os = "android")]
-    if let Some(ext) = bern::platform::external_files_dir() {
-        return ext.join("lilt");
-    }
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(dir).join("Lilt");
-    }
-    #[cfg(unix)]
+    // Tests that exercise commands which persist state (remote playlist sync,
+    // account sync, plugin consent, ...) used to write straight into the
+    // developer's real %LOCALAPPDATA%\Lilt\state.json and wipe personal
+    // libraries. Always give the test process its own scratch directory
+    // unless LILT_DATA_DIR explicitly selects one above.
+    #[cfg(test)]
     {
-        if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir).join("lilt");
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join(".local/share/lilt");
-        }
+        return std::env::temp_dir().join(format!("lilt-test-data-{}", std::process::id()));
     }
-    PathBuf::from(".lilt-data")
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "android")]
+        if let Some(ext) = bern::platform::external_files_dir() {
+            return ext.join("lilt");
+        }
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(dir).join("Lilt");
+        }
+        #[cfg(unix)]
+        {
+            if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(dir).join("lilt");
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(home).join(".local/share/lilt");
+            }
+        }
+        PathBuf::from(".lilt-data")
+    }
 }
 
 /// Sort bucket for the library: letters first A–Z (including romanised Han),
@@ -2383,6 +2417,8 @@ impl Default for Backend {
                 detail_has_cover: false,
                 artist_name: String::new(),
                 artist_meta: String::new(),
+                artist_cover: MediaSource::new(""),
+                has_artist_cover: false,
                 artist_online_status: String::new(),
                 has_artist_online_tracks: false,
                 artist_online_tracks: Vec::new(),
@@ -4462,6 +4498,21 @@ impl Backend {
             albums.insert(self.library[i].track.display_album());
         }
         self.state.artist_name = selected_name;
+        let avatar_key = artist_avatar_cache_key(&self.state.artist_name);
+        let online_avatar = self
+            .lua_enabled
+            .then(|| artist_cover_path(&avatar_key))
+            .flatten();
+        let avatar = online_avatar.or_else(|| {
+            indices
+                .iter()
+                .copied()
+                .find_map(|index| display_cover(&self.library[index], THUMB_GRID_SIDE))
+        });
+        if let Some(path) = avatar {
+            self.state.artist_cover = MediaSource::file(&path);
+            self.state.has_artist_cover = true;
+        }
         let local_meta = if indices.is_empty() {
             String::new()
         } else {
@@ -5524,6 +5575,8 @@ impl Backend {
         self.state.artist_online_albums.clear();
         self.state.has_artist_online_albums = false;
         self.state.artist_online_status.clear();
+        self.state.artist_cover = MediaSource::new("");
+        self.state.has_artist_cover = false;
         self.online_album_generation = self.online_album_generation.wrapping_add(1);
         self.online_album_requested.clear();
         self.online_album_songs.clear();
@@ -5548,6 +5601,8 @@ impl Backend {
         self.state.has_artist_online_tracks = false;
         self.state.artist_online_albums.clear();
         self.state.has_artist_online_albums = false;
+        self.state.artist_cover = MediaSource::new("");
+        self.state.has_artist_cover = false;
         if !self.lua_enabled {
             self.state.artist_online_status = "Lua 插件已关闭，仅显示本地曲库。".into();
             return;
@@ -5559,13 +5614,37 @@ impl Backend {
         }
         let generation = self.artist_online_generation;
         let artist = artist.to_string();
+        let selected_key = artist_group_key(&artist);
+        let mut link_hints: Vec<ArtistLinkHint> = Vec::new();
+        for item in &self.library {
+            if artist_group_key(item.track.display_artist()) != selected_key {
+                continue;
+            }
+            let Some(link) = self.persist.local_online_links.get(&item.track.id) else {
+                continue;
+            };
+            if link.remote_id.trim().is_empty() {
+                continue;
+            }
+            let hint = ArtistLinkHint {
+                plugin_id: link.plugin_id.clone(),
+                remote_id: link.remote_id.clone(),
+            };
+            if link_hints.contains(&hint) {
+                continue;
+            }
+            link_hints.push(hint);
+            if link_hints.len() >= ARTIST_LINK_HINTS_MAX {
+                break;
+            }
+        }
         self.state.artist_online_status = "正在加载在线来源…".into();
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
         let spawned = thread::Builder::new()
             .name("lilt-artist-online".into())
             .spawn(move || {
-                let outcome = run_artist_online_worker(gateways, artist);
+                let outcome = run_artist_online_worker(gateways, artist, link_hints);
                 let _ = tx.send(OnlineTaskResult::Artist {
                     generation,
                     outcome,
@@ -5581,6 +5660,10 @@ impl Backend {
 
     fn apply_artist_online(&mut self, outcome: ArtistOnlineOutcome) {
         self.state.artist_online_status = artist_online_status_text(&outcome);
+        if let Some(path) = outcome.avatar.as_ref() {
+            self.state.artist_cover = MediaSource::file(path);
+            self.state.has_artist_cover = true;
+        }
         self.artist_online_songs = outcome.songs;
         self.artist_online_albums = outcome.albums;
         self.state.artist_online_tracks = online_track_rows(&self.artist_online_songs);
@@ -6578,6 +6661,11 @@ impl Backend {
                         self.state.qr_status = "二维码已过期或失效，请刷新二维码".into();
                         self.state.qr_has_image = false;
                         self.state.qr_image = MediaSource::new("");
+                    }
+                    QrEvent::Retrying => {
+                        if self.state.qr_state == "waiting" || self.state.qr_state == "scanned" {
+                            self.state.qr_status = "网络不稳定，正在重试…".into();
+                        }
                     }
                     QrEvent::Error(message) => {
                         self.state.qr_state = "error".into();
@@ -7858,6 +7946,30 @@ impl Backend {
             self.state.qr_image = MediaSource::new("");
             return Err(CommandError::new("plugin_missing", message));
         };
+        // Without an explicit network grant the plugin runtime is built with an
+        // empty host allow-list, so qrKey fails with a generic upstream error.
+        // Explain the real cause and reopen the consent prompt instead.
+        let plugin_id = gateway.plugin_id.clone();
+        let grant = self.persist.plugin_network_grants.get(&plugin_id).copied();
+        if grant != Some(true) {
+            let message = if grant == Some(false) {
+                format!(
+                    "{} 的联网权限已关闭，请在 设置 → Lua 插件 中开启后重试",
+                    gateway.plugin_name
+                )
+            } else {
+                format!(
+                    "{} 尚未获得联网权限，请在弹窗中允许联网后重试",
+                    gateway.plugin_name
+                )
+            };
+            self.state.qr_state = "error".into();
+            self.state.qr_status = message.clone();
+            self.state.qr_has_image = false;
+            self.state.qr_image = MediaSource::new("");
+            let _ = <Backend as lilt::Commands>::open_plugin_consent(self, plugin_id);
+            return Err(CommandError::new("plugin_network_required", message));
+        }
         self.qr_login_generation = self.qr_login_generation.wrapping_add(1);
         let generation = self.qr_login_generation;
         self.qr_live_generation.store(generation, Ordering::Relaxed);
@@ -8574,10 +8686,26 @@ fn local_media_cache_key(track: &Track) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn local_online_cover_path(key: &str) -> Option<PathBuf> {
+fn cover_file_extension(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        Some("jpg")
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("png")
+    } else if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
+        Some("webp")
+    } else if data.starts_with(b"GIF8") {
+        Some("gif")
+    } else if data.starts_with(b"BM") {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn find_cover_file(prefix: &str, key: &str) -> Option<PathBuf> {
     let dir = data_dir().join("covers");
     for ext in ["jpg", "png", "webp", "gif", "bmp"] {
-        let path = dir.join(format!("online_local_{key}.{ext}"));
+        let path = dir.join(format!("{prefix}_{key}.{ext}"));
         if path.is_file() {
             return Some(path);
         }
@@ -8585,28 +8713,16 @@ fn local_online_cover_path(key: &str) -> Option<PathBuf> {
     None
 }
 
-fn save_local_online_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
+fn save_cover_file(prefix: &str, key: &str, data: &[u8]) -> Option<PathBuf> {
     if data.is_empty() {
         return None;
     }
-    let ext = if data.starts_with(&[0xFF, 0xD8]) {
-        "jpg"
-    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "png"
-    } else if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
-        "webp"
-    } else if data.starts_with(b"GIF8") {
-        "gif"
-    } else if data.starts_with(b"BM") {
-        "bmp"
-    } else {
-        return None;
-    };
+    let ext = cover_file_extension(data)?;
     let dir = data_dir().join("covers");
     fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("online_local_{key}.{ext}"));
+    let path = dir.join(format!("{prefix}_{key}.{ext}"));
     let temp = dir.join(format!(
-        ".online_local_{key}.{ext}.tmp-{}-{}",
+        ".{prefix}_{key}.{ext}.tmp-{}-{}",
         std::process::id(),
         NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed)
     ));
@@ -8621,6 +8737,28 @@ fn save_local_online_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
         }
     }
     Some(path)
+}
+
+fn local_online_cover_path(key: &str) -> Option<PathBuf> {
+    find_cover_file("online_local", key)
+}
+
+fn save_local_online_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
+    save_cover_file("online_local", key, data)
+}
+
+fn artist_avatar_cache_key(artist: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    lilt_domain::normalize(artist).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn artist_cover_path(key: &str) -> Option<PathBuf> {
+    find_cover_file("artist_online", key)
+}
+
+fn save_artist_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
+    save_cover_file("artist_online", key, data)
 }
 
 fn local_online_lyric_path(key: &str) -> PathBuf {
@@ -9215,24 +9353,13 @@ fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
 
 /// Search phrases for an artist credit. The exact credit is tried first;
 /// explicit collaboration separators and parenthesised aliases then provide
-/// individual names. Whitespace alone never splits a name.
+/// individual names. Whitespace only separates artists when every part is a
+/// standalone Han name (for example "雨良 雨衣"); names such as "Taylor Swift"
+/// stay intact.
 fn artist_search_queries(artist: &str) -> Vec<String> {
     let full = artist.trim();
     let mut queries: Vec<String> = Vec::new();
-    let mut push = |text: &str| {
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        let normalized = lilt_domain::normalize(text);
-        if !queries
-            .iter()
-            .any(|existing| lilt_domain::normalize(existing) == normalized)
-        {
-            queries.push(text.to_string());
-        }
-    };
-    push(full);
+    push_artist_query(&mut queries, full);
     let mut current = String::new();
     let mut chars = full.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -9240,10 +9367,10 @@ fn artist_search_queries(artist: &str) -> Vec<String> {
             ch,
             ',' | '，' | '、' | '/' | '／' | '&' | '＆' | ';' | '；' | '|' | '｜'
         ) {
-            push(&current);
+            push_artist_credit_queries(&mut queries, &current);
             current.clear();
         } else if matches!(ch, '(' | '（') {
-            push(&current);
+            push_artist_credit_queries(&mut queries, &current);
             current.clear();
             for inner in chars.by_ref() {
                 if matches!(inner, ')' | '）') {
@@ -9254,8 +9381,57 @@ fn artist_search_queries(artist: &str) -> Vec<String> {
             current.push(ch);
         }
     }
-    push(&current);
+    push_artist_credit_queries(&mut queries, &current);
     queries
+}
+
+fn push_artist_query(queries: &mut Vec<String>, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let normalized = lilt_domain::normalize(text);
+    if !queries
+        .iter()
+        .any(|existing| lilt_domain::normalize(existing) == normalized)
+    {
+        queries.push(text.to_string());
+    }
+}
+
+fn push_artist_credit_queries(queries: &mut Vec<String>, segment: &str) {
+    push_artist_query(queries, segment);
+    for part in han_artist_parts(segment) {
+        push_artist_query(queries, &part);
+    }
+}
+
+/// Space-joined credits whose parts are all Han names list separate artists.
+/// A single name that merely contains a space is left alone.
+fn han_artist_parts(segment: &str) -> Vec<String> {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    if !(2..=4).contains(&tokens.len()) {
+        return Vec::new();
+    }
+    if tokens
+        .iter()
+        .all(|token| token.chars().count() >= 2 && token.chars().all(is_han_char))
+    {
+        tokens.into_iter().map(str::to_string).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_han_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EBEF
+            | 0x30000..=0x323AF
+    )
 }
 
 fn artist_name_match_score(query: &str, candidate: &str) -> u8 {
@@ -9304,11 +9480,18 @@ fn contains_artist_name(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// The selected artist and the avatar URL the gateway supplied for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OnlineArtistPick {
+    id: String,
+    cover_url: Option<String>,
+}
+
 /// Pick the best artist result for one search phrase. Exact names win over
 /// reordered collaboration credits, which win over bounded containment.
-fn pick_online_artist_id(value: &serde_json::Value, query: &str) -> Option<String> {
+fn pick_online_artist(value: &serde_json::Value, query: &str) -> Option<OnlineArtistPick> {
     let items = value.get("artists").and_then(serde_json::Value::as_array)?;
-    let mut best: Option<(u8, String)> = None;
+    let mut best: Option<(u8, OnlineArtistPick)> = None;
     for item in items {
         let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
             continue;
@@ -9324,10 +9507,22 @@ fn pick_online_artist_id(value: &serde_json::Value, query: &str) -> Option<Strin
             .as_ref()
             .is_none_or(|(best_score, _)| score > *best_score)
         {
-            best = Some((score, id.to_string()));
+            let cover_url = item
+                .get("coverUrl")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|url| url.starts_with("https://"))
+                .map(str::to_string);
+            best = Some((
+                score,
+                OnlineArtistPick {
+                    id: id.to_string(),
+                    cover_url,
+                },
+            ));
         }
     }
-    best.map(|(_, id)| id)
+    best.map(|(_, pick)| pick)
 }
 
 fn gateway_call_failure_text(failure: GatewayCallFailure) -> String {
@@ -9556,15 +9751,83 @@ fn run_online_album_lookup_worker(
     Ok((album, songs))
 }
 
+/// Recover the remote artist names carried by a linked online song. The
+/// gateway's own credit ("雨良 Amala / 雨衣") is more accurate than a guessed
+/// split of the local tag ("雨良 雨衣"); only names that still match the local
+/// credit are kept, so co-performers do not leak onto the page.
+fn linked_artist_queries(
+    runtime: &mut PluginRuntime,
+    gateway: &OnlineGateway,
+    hints: &[ArtistLinkHint],
+    artist: &str,
+) -> Vec<String> {
+    let credits = artist_search_queries(artist);
+    let mut queries: Vec<String> = Vec::new();
+    for hint in hints
+        .iter()
+        .filter(|hint| hint.plugin_id == gateway.plugin_id)
+        .take(ARTIST_LINK_HINTS_MAX)
+    {
+        let Ok(value) = retry_gateway_call(
+            || runtime.call("song", serde_json::json!({ "id": hint.remote_id })),
+            thread::sleep,
+        ) else {
+            continue;
+        };
+        let Some(artists) = value.get("artists").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for item in artists {
+            let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty()
+                || !credits
+                    .iter()
+                    .any(|credit| artist_name_match_score(credit, name) > 0)
+            {
+                continue;
+            }
+            push_artist_query(&mut queries, name);
+        }
+        if linked_queries_cover_credit(&queries, &credits) {
+            break;
+        }
+    }
+    queries
+}
+
+/// Whether the remote names already cover every individual credit part.
+fn linked_queries_cover_credit(queries: &[String], credits: &[String]) -> bool {
+    let parts: Vec<&String> = if credits.len() > 1 {
+        credits.iter().skip(1).collect()
+    } else {
+        credits.iter().collect()
+    };
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            queries.iter().any(|query| {
+                lilt_domain::normalize(query) == lilt_domain::normalize(part)
+                    || artist_name_match_score(part, query) > 0
+            })
+        })
+}
+
 /// Resolve one artist across every search-capable gateway: find matching
 /// artist ids by name, then page through their songs and albums.
-fn run_artist_online_worker(gateways: Vec<OnlineGateway>, artist: String) -> ArtistOnlineOutcome {
-    let queries = artist_search_queries(&artist);
+fn run_artist_online_worker(
+    gateways: Vec<OnlineGateway>,
+    artist: String,
+    link_hints: Vec<ArtistLinkHint>,
+) -> ArtistOnlineOutcome {
     let mut songs = Vec::new();
     let mut albums = Vec::new();
     let mut problems = Vec::new();
     let mut providers = 0usize;
     let mut truncated = false;
+    let avatar_key = artist_avatar_cache_key(&artist);
+    let mut avatar: Option<PathBuf> = None;
     for gateway in gateways {
         providers += 1;
         let mut runtime =
@@ -9575,8 +9838,15 @@ fn run_artist_online_worker(gateways: Vec<OnlineGateway>, artist: String) -> Art
                     continue;
                 }
             };
+        let linked = linked_artist_queries(&mut runtime, &gateway, &link_hints, &artist);
+        let queries = if linked.is_empty() {
+            artist_search_queries(&artist)
+        } else {
+            linked
+        };
         let mut artist_ids: Vec<String> = Vec::new();
         let mut lookup_failed: Option<String> = None;
+        let mut avatar_url: Option<String> = None;
         for (index, query) in queries.iter().enumerate() {
             if index > 0 {
                 thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
@@ -9586,10 +9856,13 @@ fn run_artist_online_worker(gateways: Vec<OnlineGateway>, artist: String) -> Art
                 thread::sleep,
             ) {
                 Ok(value) => {
-                    if let Some(id) = pick_online_artist_id(&value, query)
-                        && !artist_ids.contains(&id)
-                    {
-                        artist_ids.push(id);
+                    if let Some(pick) = pick_online_artist(&value, query) {
+                        if avatar_url.is_none() {
+                            avatar_url = pick.cover_url;
+                        }
+                        if !artist_ids.contains(&pick.id) {
+                            artist_ids.push(pick.id);
+                        }
                     }
                 }
                 Err(failure) => lookup_failed = Some(gateway_call_failure_text(failure)),
@@ -9602,6 +9875,12 @@ fn run_artist_online_worker(gateways: Vec<OnlineGateway>, artist: String) -> Art
                 lookup_failed.unwrap_or_else(|| "未找到匹配的艺术家".into())
             ));
             continue;
+        }
+        if avatar.is_none()
+            && let Some(url) = avatar_url.as_deref()
+            && let Ok(bytes) = runtime.download_media(url, BTreeMap::new(), ARTIST_AVATAR_MAX_BYTES)
+        {
+            avatar = save_artist_cover(&avatar_key, &bytes);
         }
         let mut failed = false;
         for id in &artist_ids {
@@ -9629,6 +9908,7 @@ fn run_artist_online_worker(gateways: Vec<OnlineGateway>, artist: String) -> Art
         artist,
         songs,
         albums,
+        avatar,
         providers,
         problems,
         truncated,
@@ -11612,6 +11892,11 @@ fn qr_check_code(value: &serde_json::Value) -> Option<i64> {
     })
 }
 
+#[cfg(test)]
+const QR_POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(not(test))]
+const QR_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 fn run_qr_login_worker(
     generation: u64,
     gateway: OnlineGateway,
@@ -11729,32 +12014,36 @@ fn run_qr_login_worker(
     }
     send_qr_event(&tx, &wake, generation, QrEvent::Ticket(Ok(path)));
     let mut last_sent: Option<i64> = None;
+    let mut transient_failures = 0usize;
     for _ in 0..150 {
-        thread::sleep(Duration::from_millis(2_000));
+        thread::sleep(QR_POLL_INTERVAL);
         if live.load(Ordering::Relaxed) != generation {
             return;
         }
         let value = match runtime.call("qrCheck", serde_json::json!({"key": key})) {
             Ok(value) => value,
-            Err(error) => {
-                send_qr_event(
-                    &tx,
-                    &wake,
-                    generation,
-                    QrEvent::Error(network_error_text(&error.to_string())),
-                );
-                return;
+            Err(_) => {
+                // A phone that just locked its screen (or moved to the
+                // background) can lose network for a few seconds. The QR code
+                // is still valid on the server, so a failed poll must not end
+                // the login session; keep polling until the key expires.
+                transient_failures += 1;
+                if transient_failures == 2 {
+                    last_sent = None;
+                    send_qr_event(&tx, &wake, generation, QrEvent::Retrying);
+                }
+                continue;
             }
         };
         if value.get("error").is_some() {
-            send_qr_event(
-                &tx,
-                &wake,
-                generation,
-                QrEvent::Error(gateway_error_text(&value)),
-            );
-            return;
+            transient_failures += 1;
+            if transient_failures == 2 {
+                last_sent = None;
+                send_qr_event(&tx, &wake, generation, QrEvent::Retrying);
+            }
+            continue;
         }
+        transient_failures = 0;
         let Some(code) = qr_check_code(&value) else {
             send_qr_event(
                 &tx,
@@ -18796,6 +19085,29 @@ mod tests {
             artist_search_queries("林俊杰 / 林俊杰"),
             vec!["林俊杰 / 林俊杰", "林俊杰"]
         );
+        assert_eq!(
+            artist_search_queries("雨良 雨衣"),
+            vec!["雨良 雨衣", "雨良", "雨衣"]
+        );
+        assert_eq!(
+            artist_search_queries("周杰伦 方文山"),
+            vec!["周杰伦 方文山", "周杰伦", "方文山"]
+        );
+        // Space-containing single names must stay whole.
+        assert_eq!(artist_search_queries("Taylor Swift"), vec!["Taylor Swift"]);
+        assert_eq!(artist_search_queries("星野 源"), vec!["星野 源"]);
+        assert_eq!(
+            artist_search_queries("宇多田 ヒカル"),
+            vec!["宇多田 ヒカル"]
+        );
+        assert!(!linked_queries_cover_credit(
+            &["雨良 Amala".into()],
+            &artist_search_queries("雨良 雨衣")
+        ));
+        assert!(linked_queries_cover_credit(
+            &["雨良 Amala".into(), "雨衣".into()],
+            &artist_search_queries("雨良 雨衣")
+        ));
 
         assert_eq!(artist_name_match_score("周杰伦", "周杰伦"), 3);
         assert_eq!(artist_name_match_score("周杰伦", "周杰伦 (Jay Chou)"), 1);
@@ -18810,19 +19122,27 @@ mod tests {
 
         let value = serde_json::json!({ "artists": [
             { "id": "1", "name": "周杰伦翻唱" },
-            { "id": "2", "name": "周杰伦" },
+            { "id": "2", "name": "周杰伦", "coverUrl": "https://example.com/artist.jpg" },
             { "id": "3", "name": "周杰伦 (Jay Chou)" }
         ]});
         assert_eq!(
-            pick_online_artist_id(&value, "周杰伦").as_deref(),
+            pick_online_artist(&value, "周杰伦")
+                .map(|pick| pick.id)
+                .as_deref(),
             Some("2")
+        );
+        let pick = pick_online_artist(&value, "周杰伦").unwrap();
+        assert_eq!(pick.id, "2");
+        assert_eq!(
+            pick.cover_url.as_deref(),
+            Some("https://example.com/artist.jpg")
         );
         let unrelated = serde_json::json!({ "artists": [
             { "id": "1", "name": "Someone Else" }
         ]});
-        assert_eq!(pick_online_artist_id(&unrelated, "周杰伦"), None);
+        assert_eq!(pick_online_artist(&unrelated, "周杰伦"), None);
         let missing = serde_json::json!({ "error": { "code": 70 } });
-        assert_eq!(pick_online_artist_id(&missing, "周杰伦"), None);
+        assert_eq!(pick_online_artist(&missing, "周杰伦"), None);
     }
 
     #[test]
@@ -18933,7 +19253,7 @@ return {
             },
         };
 
-        let outcome = run_artist_online_worker(vec![gateway.clone()], "林俊杰".into());
+        let outcome = run_artist_online_worker(vec![gateway.clone()], "林俊杰".into(), Vec::new());
         assert_eq!(outcome.artist, "林俊杰");
         assert_eq!(outcome.songs.len(), 105);
         assert_eq!(outcome.albums.len(), 3);
@@ -18954,13 +19274,15 @@ return {
         assert!(artist_online_status_text(&outcome).contains("105 首歌曲 · 3 张专辑"));
 
         // A collaboration credit resolves each side and de-duplicates rows.
-        let both = run_artist_online_worker(vec![gateway.clone()], "林俊杰 / JJ Lin".into());
+        let both =
+            run_artist_online_worker(vec![gateway.clone()], "林俊杰 / JJ Lin".into(), Vec::new());
         assert_eq!(both.songs.len(), 105);
         assert_eq!(both.albums.len(), 3);
         assert!(both.problems.is_empty());
 
         // Unknown names become a source problem instead of failing the page.
-        let none = run_artist_online_worker(vec![gateway.clone()], "Nobody Here".into());
+        let none =
+            run_artist_online_worker(vec![gateway.clone()], "Nobody Here".into(), Vec::new());
         assert!(none.songs.is_empty() && none.albums.is_empty());
         assert_eq!(none.problems.len(), 1);
         assert!(none.problems[0].contains("未找到匹配的艺术家"));
@@ -18969,6 +19291,112 @@ return {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, "test.artist:song:as1");
         assert_eq!(tracks[1].title, "Album Song 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artist_online_worker_prefers_linked_remote_artist_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-artist-linked-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("plugin-data")).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "id": "test.linked",
+                "name": "Linked test gateway",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "type": "gateway",
+                "provider": "test_linked",
+                "entry": "entry.lua",
+                "capabilities": ["search"],
+                "permissions": {
+                    "network": [],
+                    "media": [],
+                    "storage": false,
+                    "filesystem": false,
+                    "data": []
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.lua"),
+            r#"return {
+    call = function(operation, args)
+        args = args or {}
+        if operation == "song" then
+            return {
+                id = args.id,
+                title = "Love U",
+                artists = {
+                    { id = "59372743", name = "雨良 Amala" },
+                    { id = "0", name = "雨衣" },
+                    { id = "999", name = "方文山" },
+                },
+            }
+        elseif operation == "search" then
+            local query = args.query
+            if query == "雨良 Amala" then
+                return { artists = { { id = "59372743", name = "雨良 Amala" } } }
+            elseif query == "雨衣" then
+                return { artists = { { id = "97136660", name = "雨衣" } } }
+            elseif query == "雨良" then
+                return { artists = { { id = "99824667", name = "雨良" } } }
+            end
+            return { artists = {} }
+        elseif operation == "artistSongs" then
+            return { {
+                id = "s-" .. tostring(args.id),
+                title = "Song " .. tostring(args.id),
+                artists = { { id = args.id, name = "Artist " .. tostring(args.id) } },
+                albumName = "Album",
+                durationMs = 180000,
+            } }
+        elseif operation == "artistAlbums" then
+            return {}
+        end
+        error("unsupported operation: " .. tostring(operation))
+    end,
+}"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let gateway = OnlineGateway {
+            plugin_id: "test.linked".into(),
+            provider: "test_linked".into(),
+            plugin_name: "Linked test gateway".into(),
+            source,
+            options: RuntimeOptions {
+                data_dir: Some(dir.join("plugin-data")),
+                ..RuntimeOptions::default()
+            },
+        };
+        let hints = vec![ArtistLinkHint {
+            plugin_id: "test.linked".into(),
+            remote_id: "3347184129".into(),
+        }];
+
+        // The linked song's remote credit wins over the ambiguous local split.
+        let outcome =
+            run_artist_online_worker(vec![gateway.clone()], "雨良 雨衣".into(), hints.clone());
+        assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+        let ids: Vec<&str> = outcome.songs.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["test.linked:song:s-59372743", "test.linked:song:s-97136660"]
+        );
+
+        // Without a linked song the same credit falls back to its split parts.
+        let fallback = run_artist_online_worker(vec![gateway], "雨良 雨衣".into(), Vec::new());
+        let ids: Vec<&str> = fallback.songs.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["test.linked:song:s-99824667", "test.linked:song:s-97136660"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -19011,6 +19439,7 @@ return {
                 artist: "周杰伦".into(),
                 song_count: 12,
             }],
+            avatar: None,
             providers: 1,
             problems: Vec::new(),
             truncated: false,
@@ -19035,6 +19464,23 @@ return {
                 .state
                 .artist_online_status
                 .contains("1 首歌曲 · 1 张专辑")
+        );
+
+        // A downloaded avatar from the online lookup reaches the snapshot.
+        let avatar = std::env::temp_dir().join("lilt-artist-avatar.jpg");
+        backend.apply_artist_online(ArtistOnlineOutcome {
+            artist: "周杰伦".into(),
+            songs: Vec::new(),
+            albums: Vec::new(),
+            avatar: Some(avatar),
+            providers: 1,
+            problems: Vec::new(),
+            truncated: false,
+        });
+        assert!(backend.state.has_artist_cover);
+        assert_eq!(
+            backend.state.artist_cover.file_name().as_deref(),
+            Some("lilt-artist-avatar.jpg")
         );
     }
 
@@ -20041,6 +20487,187 @@ return {
         assert!(error.message.contains("Lua"));
         assert_eq!(backend.state.qr_state, "error");
         assert!(!backend.state.qr_has_image);
+    }
+
+    #[test]
+    fn unit_tests_never_use_the_real_user_data_directory() {
+        if std::env::var_os("LILT_DATA_DIR").is_some_and(|value| !value.is_empty()) {
+            return;
+        }
+        let dir = data_dir();
+        assert!(
+            dir.starts_with(std::env::temp_dir()),
+            "test data dir escaped the temp dir: {}",
+            dir.display()
+        );
+        assert!(
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("lilt-test-data-")),
+            "unexpected test data dir: {}",
+            dir.display()
+        );
+        assert!(cache_root().starts_with(&dir));
+    }
+
+    #[test]
+    fn qr_login_without_network_grant_reopens_consent_instead_of_upstream_error() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-qr-consent-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            r#"{"id":"test.qr.network","name":"QR Network Probe","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"qrprobe","entry":"entry.lua","capabilities":[],"auth":["qr"],"permissions":{"network":["music.163.com"],"storage":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("entry.lua"),
+            r#"return {
+  call = function(operation)
+    if operation == "describe" then
+      return { providers = { { id = "qrprobe", name = "QR Network Probe", auth = { "qr" } } } }
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}
+"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&root).unwrap();
+        let mut runtime = PluginRuntime::new(&source).unwrap();
+        let described = runtime.describe().unwrap();
+        let info = parse_provider_describe(&described, Some("qrprobe"))
+            .expect("describe should expose the qr provider");
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend
+            .plugin_provider_info
+            .insert("test.qr.network".into(), info);
+        backend.plugin_runtimes.push(runtime);
+        backend.plugin_network_info.insert(
+            "test.qr.network".into(),
+            PluginNetworkInfo {
+                meta: "QR Network Probe".into(),
+                hosts: vec!["music.163.com".into()],
+                storage: false,
+            },
+        );
+
+        let error = <Backend as lilt::Commands>::start_qr_login(&mut backend).unwrap_err();
+        assert!(
+            error.message.contains("尚未获得联网权限"),
+            "{}",
+            error.message
+        );
+        assert_eq!(backend.state.qr_state, "error");
+        assert!(backend.state.qr_status.contains("尚未获得联网权限"));
+        assert!(backend.state.plugin_consent_pending);
+        assert_eq!(backend.state.plugin_consent_id, "test.qr.network");
+        assert!(backend.state.plugin_consent_allow);
+        assert!(!backend.state.qr_has_image);
+
+        backend.state.plugin_consent_pending = false;
+        backend
+            .persist
+            .plugin_network_grants
+            .insert("test.qr.network".into(), false);
+        let error = <Backend as lilt::Commands>::start_qr_login(&mut backend).unwrap_err();
+        assert!(
+            error.message.contains("联网权限已关闭"),
+            "{}",
+            error.message
+        );
+        assert!(backend.state.plugin_consent_pending);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qr_poll_survives_transient_check_failures_until_success() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-qr-poll-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            r#"{"id":"test.qr.poll","name":"QR Poll Probe","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"qrprobe","entry":"entry.lua","capabilities":[],"auth":["qr"],"permissions":{"network":[],"storage":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("entry.lua"),
+            r#"local checks = 0
+return {
+  call = function(operation, args)
+    if operation == "qrKey" then
+      return { key = "test-key" }
+    end
+    if operation == "qrUrl" then
+      return { url = "https://music.163.com/login?codekey=" .. tostring(args.key) }
+    end
+    if operation == "qrCheck" then
+      checks = checks + 1
+      if checks <= 2 then
+        return { error = { reason = "Request failed" } }
+      end
+      if checks == 3 then
+        return { code = 802 }
+      end
+      return { code = 803 }
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}
+"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&root).unwrap();
+        let mut options = RuntimeOptions::default();
+        options.data_dir = Some(root.join("data"));
+        let gateway = OnlineGateway {
+            plugin_id: "test.qr.poll".into(),
+            provider: "qrprobe".into(),
+            plugin_name: "QR Poll Probe".into(),
+            source,
+            options,
+        };
+        let generation = 7u64;
+        let live = Arc::new(AtomicU64::new(generation));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle =
+            std::thread::spawn(move || run_qr_login_worker(generation, gateway, live, tx, None));
+        let mut saw_ticket = false;
+        let mut saw_retrying = false;
+        let mut saw_scanned = false;
+        let mut saw_success = false;
+        let mut error = None;
+        while let Ok(OnlineTaskResult::Qr { event, .. }) = rx.recv_timeout(Duration::from_secs(5)) {
+            match event {
+                QrEvent::Ticket(Ok(_)) => saw_ticket = true,
+                QrEvent::Retrying => saw_retrying = true,
+                QrEvent::Check(802) => saw_scanned = true,
+                QrEvent::Check(803) => {
+                    saw_success = true;
+                    break;
+                }
+                QrEvent::Error(message) => {
+                    error = Some(message);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.join().unwrap();
+        assert_eq!(error, None, "poll errors must stay recoverable");
+        assert!(saw_ticket);
+        assert!(saw_retrying);
+        assert!(saw_scanned);
+        assert!(saw_success);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

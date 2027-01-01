@@ -145,7 +145,6 @@ try {
   New-Item -ItemType Directory -Path (Join-Path $stage 'skills\lilt') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $stage 'licenses') -Force | Out-Null
-  New-Item -ItemType Directory -Path (Join-Path $stage 'tools') -Force | Out-Null
 
   $appExe = Join-Path $buildDir 'Lilt\lilt.exe'
   if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) { throw "Native app was not built: $appExe" }
@@ -171,7 +170,6 @@ try {
   Copy-Item -LiteralPath (Join-Path $root 'docs\HISTORY.md') -Destination (Join-Path $stage 'docs\HISTORY.md')
   Copy-Item -LiteralPath (Join-Path $root 'docs\UI-UX-PLAN.md') -Destination (Join-Path $stage 'docs\UI-UX-PLAN.md')
   Copy-Item -LiteralPath (Join-Path $root 'docs\PLUGINS-NETEASE.md') -Destination (Join-Path $stage 'docs\PLUGINS-NETEASE.md')
-  Copy-Item -LiteralPath (Join-Path $root 'scripts\install-lazer-netease.ps1') -Destination (Join-Path $stage 'tools\install-lazer-netease.ps1')
   Copy-Item -LiteralPath (Join-Path $root 'examples') -Destination (Join-Path $stage 'examples') -Recurse
   foreach ($license in Get-ChildItem -LiteralPath (Join-Path $root 'licenses') -File) {
     Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $stage 'licenses')

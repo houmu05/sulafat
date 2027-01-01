@@ -551,6 +551,10 @@ pub mod lilt {
         pub artist_name: String,
         #[content]
         pub artist_meta: String,
+        /// Artist avatar: the matched online artist's picture when available,
+        /// otherwise a local album cover fallback.
+        pub artist_cover: MediaSource,
+        pub has_artist_cover: bool,
         /// Status line for the artist page's online (Lua gateway) lookup.
         #[content]
         pub artist_online_status: String,

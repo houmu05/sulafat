@@ -2619,9 +2619,13 @@ pub fn artist_detail_page(app: lilt::Client) -> impl View {
                 Text(content: app.status, style: caption, emphasis: secondary)
             }
             Row(gap: 18, align: center) {
-                Stack(variant: logo) {
-                    Column(width: 84, height: 84, align: center, padding_y: 24) {
-                        Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title2, color: accent, bold: true)
+                if app.has_artist_cover {
+                    Image(source: app.artist_cover, label: app.artist_name, width: 84, height: 84, fit: cover, corner: 13)
+                } else {
+                    Stack(variant: logo) {
+                        Column(width: 84, height: 84, align: center, padding_y: 24) {
+                            Text(content: tr! { "zh-Hans" => "♪", "en" => "♪" }, style: title2, color: accent, bold: true)
+                        }
                     }
                 }
                 Column(gap: 4) {

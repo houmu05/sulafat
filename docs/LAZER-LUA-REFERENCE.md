@@ -763,7 +763,7 @@ Lazer 没有规定 Sulafat 的内部快照结构；但它的以下事实应作�
 - **`host.http` 已实现（Windows）**：WinHTTP HTTPS，仅允许 manifest `permissions.network` 内的 host+port；DNS 预检拒绝非公网 IP；自动重定向关闭；请求 2 MiB / 响应 8 MiB 限制；请求头过滤与 CRLF 校验。其它平台返回不可用；socket/WebSocket/timer/player/UI/data 权限、文件沙箱仍未实现。
 - **`host.crypto` 补上 AES-128/192/256 CBC+ECB（PKCS7）与 `rsa_modpow`**；可用于网易云 WEAPI/EAPI。KRC/AES/RSA 之外未实现，`host.add_setting` 仍缺。
 - **预算单位校准**：Luau interrupt 每回调计 1（原每回调 1000 过严，真实插件请求会误超时）；250,000 单位 / 40s / 64 MiB 的默认约束保留，无限循环/墙钟超时并重建 VM 的测试仍通过。
-- **第一个真实插件**：本机 Lazer 已安装的 `lazer.netease 1.3.8`（closed-source / Private，**不随 Sulafat 包分发**；安装脚本只从本机 Lazer 导入）。实际运行时测试通过：`describe`、公开搜索“周杰伦”（6 首）、歌词候选、`stream(low)`（`audio/mpeg`, `m801.music.126.net` 在 `*.music.126.net` 白名单内）。
+- **第一个真实插件**：本机 Lazer 已安装的 `lazer.netease 1.3.8`（closed-source / Private，**不属于本项目、不随 Sulafat 包分发**，仓库不提供其导入/安装脚本）。实际运行时测试通过：`describe`、公开搜索“周杰伦”（6 首）、歌词候选、`stream(low)`（`audio/mpeg`, `m801.music.126.net` 在 `*.music.126.net` 白名单内）。
 - **GUI/后端入口**：新增“网易云搜索”与“网易云”tab；结果元数据入 Snapshot，点击后缓存 128 kbps 流到 `<data>/streams/netease` 并交既有音频引擎；插件歌词/封面走同一运行时；设置→账户有 Cookie 登录/检查/退出（安全输入、Cookie 不进入快照/事件/日志）。
 - **仍不能称完整 Lazer 兼容**：语言仍是 Luau（Lazer 用 Lua 5.3），无 ZIP 安装/自动提升、无账号扫码/密码 UI、无写歌单/收藏/评论/排行榜/首页/一起听/播放上报 UI；仅实现了 `call`/describe/search/lyrics/stream helper 与网易云的公开搜索、缓存播放、歌词、Cookie 登录路径。
 - **验证限制**：真实网络测试是在插件运行时层面完成；当前测试会话对短路径副本窗口的 CLI 控制通道发现不稳定，完整 GUI→联网搜索→缓存→播放链路仍需在最终 beta.3 包由用户实际复核。**不要把运行时 live 测试通过等同于 GUI 端到端已验收。**

@@ -16,6 +16,47 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2027-01-01 修复 Android 锁屏/后台期间二维码轮询一次失败即中止
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-088] Android 真机（Redmi K70 / 23113RKC6C，已装 0.4.2-beta3）在账户页生成二维码后锁屏约 2 分钟再唤醒，界面变为“扫码登录失败：上游请求失败”、二维码作废 → 真机复现：19:49 刷新后生成 `login_qr_14.png` 并显示“等待扫码”（`state.json` 中 `sulafat.netease`/`sulafat.bilibili` 联网授权均为 true，故不是权限问题），随后让屏幕熄灭，19:52 唤醒即复现该报错；根因是 `run_qr_login_worker` 对 `qrCheck` 的任意 `Err` 或 `{error}` 都立即发送 `QrEvent::Error` 并退出轮询，息屏/后台时的一次瞬时网络失败直接作废二维码。修复为轮询错误继续下一次（保留二维码与 generation），连续 2 次失败时发送新增的 `QrEvent::Retrying`，仅把 `qr_status` 改为“网络不稳定，正在重试…”并在下一次正常状态恢复；轮询间隔抽成 `QR_POLL_INTERVAL`（测试 10ms / 正式 2s）；新增 `qr_poll_survives_transient_check_failures_until_success` 模拟前两次检查失败后 802/803 仍成功登录（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **208 passed / 4 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 通过；真机复现旧版问题并确认二维码可生成/联网授权正常；**修复后未构建或安装新的 Android APK，未在真机验证锁屏恢复，未在 PC 重测；已提交（2027-01-01）**）。
+
+## 2027-01-01 修复艺术家页多艺人查询并接入在线艺术家头像（用户已确认并提交）
+
+**新增功能**
+- [FEAT-060] 艺术家页头部始终显示固定 ♪ 占位、不显示艺术家头像（网易云 `ncm/model.lua` 的 `artist()` 与哔哩哔哩 `bili/models.lua` 的 `artist_row()/artist_detail()` 都已输出 `coverUrl`，Lua 已提供；Sulafat 只是没接） → `Snapshot` 新增 `artist_cover: MediaSource`/`has_artist_cover`；后端在 artists 搜索匹配时同时取所选 artist 的 `coverUrl`（仅 https），用 `runtime.download_media`（≤4 MiB）下载并原子写入 `covers/artist_online_<hash>.<ext>`（键为规范化艺术家名的 64 位哈希），在线结果回填后更新快照；`build_artist_detail` 在 Lua 开启时优先加载该缓存，否则回退本地匹配曲目的 384px 封面；`clear_online_results`、`ensure_artist_online` 重载与关闭 Lua 时清除；`lilt-ui` 的 `artist_detail_page` 头部改为可选项 `Image(84×84, fit cover, corner 13)`，无头像保留原 ♪ 占位（影响范围：`lilt/lilt-protocol/src/lib.rs`、`lilt/lilt-backend/src/lib.rs`、`lilt/lilt-ui/src/lib.rs`、`vibe_images/sulafat-artist-avatar-preview.png`（用户已确认）；验证口径：`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **208 passed / 4 ignored**、`cargo deny --offline check` 通过（仅上游 duplicate 告警）；`bern check --target windows` 与 Windows release 构建通过；真实 `sulafat.netease`+`sulafat.bilibili` 插件 live 探针（本地映射歌曲 3347184129）下载头像 67,576 字节；隔离实例（临时改生成物 bundle_id 以避开用户运行中的实例）原生实测 `open_artist("雨良 雨衣")` 后 `has_artist_cover=true`、`在线 487 首歌曲 · 154 张专辑`，截图确认头部头像；**头像 UI 预览已由用户确认（2027-01-01）并随本次提交纳入；未在 Android 真机/Linux 实测；用户安装版仍是 beta3 旧构建，未重新安装**）。
+
+**修复**
+- [FIX-087] 艺术家页把空格分隔的合作艺人（本地 FLAC 标签 `雨良 雨衣`）当成一个名字查询在线来源，网易云/哔哩哔哩 artists 搜索都返回空，状态显示“未找到匹配的艺术家” → `artist_search_queries` 在整串查询之外，仅当空白拆出的 2–4 段全部是 ≥2 字的纯汉字名时追加分段查询（`雨良 雨衣`→`雨良`、`雨衣`；`Taylor Swift`/`星野 源`/`宇多田 ヒカル` 不拆）；艺术家在线 worker 先用该艺术家本地匹配曲目的 `local_online_links`（最多 3 条）调用通用 `song` 详情，取回网关真实艺人名（本例为 `雨良 Amala`、`雨衣`），仅保留与本地 credit 匹配的名字作为查询；取不到或无联动时回退 `artist_search_queries`。原因：网易云按整串 `雨良 雨衣` 搜索无结果，单拆 `雨良` 会命中同名无关艺人 99824667，而 `local_online_links → song 3347184129` 的真实 credit `雨良 Amala / 雨衣` 才能稳定匹配 59372743/97136660；`Taylor Swift` 等含空格单名不受影响（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：新增 `artist_online_worker_prefers_linked_remote_artist_names` 并扩展 `artist_name_matching_and_queries_are_conservative`，离线 workspace 测试 **208 passed / 4 ignored**、fmt/clippy/deny、Windows `bern check`/release 构建通过；真实 `sulafat.netease` live 探针 `雨良 雨衣` 返回 487 首/154 张并含 `愛 Love U (feat. 雨衣)`；隔离实例原生打开艺术家页 `artist_meta=1 首歌曲 · 1 张专辑 · 在线 487 首歌曲 · 154 张专辑`、`artist_online_status=在线来源返回 487 首歌曲 · 154 张专辑`、在线歌曲第 10 行是该曲（`雨良 Amala / 雨衣`）；**哔哩哔哩 live 探针返回“当前歌曲或音质不可用”（该来源 artistSongs 受限，与本查询修复无关），未在已登录账号验证；未 Android/Linux 实测；已随本次提交纳入**）。
+
+## 2027-01-01 修复后端单测污染真实用户状态与二维码登录联网授权提示
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-085] 后端单元测试会经 `apply_remote_playlist_sync` 等路径调用 `save_persist()`，默认 `data_dir()` 解析到开发者真实的 `%LOCALAPPDATA%\Lilt`，2027-01-01 19:28 本机实测真实 `state.json` 被写成仅含 `test.remote.alpha`/`test.remote.beta` 夹具遥控歌单的 2 KB 文件（原 1.6 MB 状态中的收藏、在线喜欢缓存与本地-在线链接丢失） → `#[cfg(test)]` 下 `resolve_data_dir()` 固定返回 `%TEMP%\lilt-test-data-<pid>`，`cache_root()` 在该模式下固定使用测试目录内的 `cache/`，显式设置 `LILT_DATA_DIR` 时仍优先；新增 `unit_tests_never_use_the_real_user_data_directory` 回归测试（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：离线 `cargo test --locked --offline --workspace` **207 passed / 6 ignored**、`cargo fmt --all --check` 通过；修复后重跑测试确认真实 `state.json` 的大小与修改时间不变；**已丢失的旧状态数据无法由本修复恢复**）。
+- [FIX-086] 插件运行时因未获联网授权被清空网络白名单时，`qrKey` 经插件包装后只剩无 code 的请求失败，二维码登录显示“扫码登录失败：上游请求失败”，无法看出是权限问题 → `start_qr_login_internal` 在启动 worker 前检查所选登录插件的 `plugin_network_grants`：授权缺失时提示“尚未获得联网权限”、显式拒绝时提示“联网权限已关闭，请在 设置 → Lua 插件 中开启后重试”，并重新打开该插件的联网授权弹窗（`open_plugin_consent`）；新增 `qr_login_without_network_grant_reopens_consent_instead_of_upstream_error` 覆盖缺失与拒绝两种状态（影响范围：`lilt/lilt-backend/src/lib.rs`；验证口径：离线测试与 fmt 通过；修复后用真实数据目录经 CLI `lilt start-qr-login` 验证二维码生成成功、`qr_state=waiting` 且二维码写入 `%LOCALAPPDATA%\Lilt\qr`，`sulafat.netease`/`sulafat.bilibili` 均 `network_allowed=true`；`cargo clippy --locked --offline --workspace -- -D warnings` 通过；`cargo deny --offline check` 因 DSH 沙箱无法对 `.tools/cargo/advisory-dbs/db.lock` 取锁而未完成（非策略失败）；**未在 Android 真机复验；已提交（2027-01-01）**）。
+
+## 2027-01-01 移除不属于本项目的 Lazer 网易云导入脚本
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-084] 仓库仍保留从本机 Lazer 复制闭源 `lazer.netease` 到 Sulafat 插件目录的 `scripts/install-lazer-netease.ps1`，Windows 打包脚本还会把它复制进发行包 `tools/`，文档也把它描述为后备导入方式 → 删除该脚本；`scripts/build-windows-beta.ps1` 移除空的 `tools/` 目录创建与该脚本的 `Copy-Item`；`docs/PLUGINS-NETEASE.md`、`docs/LAZER-LUA-REFERENCE.md` 与 `AGENTS.md` 当前事实去掉导入脚本/回退表述，明确该闭源插件不属于本项目、不提供导入或安装入口；`docs/HISTORY.md` 作为历史记录保留不改（影响范围：`scripts/install-lazer-netease.ps1`（删除）、`scripts/build-windows-beta.ps1`、`docs/PLUGINS-NETEASE.md`、`docs/LAZER-LUA-REFERENCE.md`、`AGENTS.md`、`TODO.md`；验证口径：仅删除脚本与打包/文档清理，未改 Rust 代码，未重跑 cargo 构建测试；打包脚本通过 PowerShell 语法解析与 BOM 检查，全仓库搜索确认无 `install-lazer-netease`、`lazer.netease` 的当前功能引用（历史归档除外））。
+
+## 2027-01-01 记录 Bern 0.8.1 / target-lexicon 0.13.6 依赖更新待评估入 TODO
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-083] Cargo 提示 `bern-ffi`/`bern-adapter-cli` 0.7.4（可用 0.8.1）与 `target-lexicon` 0.13.5（可用 0.13.6），查得的更新日志只留在对话、未进入任务清单 → 在 `TODO.md` 新增「2027-01-01 依赖更新待评估（未开始）」小节：Bern 0.7.4 → 0.8.1（0.8.0：`Menu` 动态子节点、`Button`/`IconButton` 按住连发 `repeat`、`auto_focus` 与统一 `Esc`/IME 分发、无边框多实例 `utility` 悬浮窗、`Window(keep_screen_on:)`、`WebPage(init_script:)`、统一 Tooltip 与 `ScrollView(clip:)`、`photo`/`save_video`/剪贴板图像/Android `install_packages` 与 TV 支持、`bern-protocol` 多文件模块与多 trait 合并、胶水依赖精确 `=x.y.z`；0.8.1：七端 `Stack` 悬停 `scale`/`shadow`、Windows 凭据改 DPAPI 加密文件并自动迁移旧 Credential Manager；`bern-adapter-cli` 自身 0.7.4→0.8.1 无源码变更）与升级需同步的固定点及补丁锚点风险；target-lexicon 0.13.5 → 0.13.6（非 Sulafat 直接依赖，不在 `lilt/Cargo.lock` 与 `packaging/windows/{glue,tools}-Cargo.lock`；仅新增 `Arm64_32`/`arm64_32-apple-watchos`、z/OS 与 `Hyperlight` 三元组）；两项均标 `[ ]` 未开始（影响范围：`TODO.md`、`AGENTS.md`；验证口径：仅文档更新，未改代码、未跑构建测试；升级未实施，更新日志来自 Bern GitHub Release notes、crates.io API 与 target-lexicon `v0.13.5...v0.13.6` 对比）。
+
 ## 2027-01-01 发布 v0.4.2-beta3
 
 **新增功能**
@@ -287,7 +328,7 @@
 - **路径长度硬约束（约 100 字节）**：启动/调试/打包原生应用时，**不要**把可执行文件、生成的 CLI、`LILT_DATA_DIR`、夹具库或 `TEMP`/`TMP` 放在长路径下。Bern IPC 套接字位于 `%TEMP%\bern-<16hex>\`，路径超过约 100 字节会导致实例启动后立即退出（exit 0、无控制通道）、`os error 10013` 或 CLI 报 `no running engine was found`；这不是应用崩溃。运行原生应用时统一把 stage、夹具和 `TEMP`/`TMP` 放到短 ASCII 目录（例如 `%LOCALAPPDATA%\Temp\sv`），启动后用随包 `bin\lilt.exe state` 确认实例存活。控件的套接字路径还追加 `\bern-<16hex>\<14hex>.windows.sock`，自定义 `BERN_IPC_DIR` / 短临时目录自身必须 ≤50 字节。
 - **不要夸大能力**：Lua 支持只是 Lazer Lua API v1 的一个子集；Luau（mlua）不等价于 Lazer 使用的 Lua 5.3，不能称为“完整 Lazer 兼容”。只有经过真实原生构建、控件/UIA 操作或实测指标的项才可标 `[x]`；没做或没验证的写 `[~]`/`[ ]`，假设不得写成事实。
 - **平台只保留通用接口，具体平台实现交给 Lua 插件**：登录（含二维码/Cookie）、收藏、歌词、取流、搜索等能力由插件 `describe` 声明与通用 operation 驱动；平台侧不得硬编码某个音乐平台的协议、URL 或网关优先级。新增能力先扩展通用接口与插件声明，再由各平台 Lua 插件实现。
-- **闭源插件 `lazer.netease`（License: Private）不得复制进仓库或打进发行 ZIP**；仓库只提供从用户本机 Lazer 副本导入的脚本。
+- **闭源插件 `lazer.netease`（License: Private）不属于本项目，不得复制进仓库或打进发行 ZIP**；仓库不提供该插件的导入脚本、安装入口或回退支持，只维护 clean-room 的 `sulafat.netease`。
 - **文档分工**：
   - `README.md`：人类向，只写项目级、相对稳定的定位与特点。不写当前测试版的特定环境与前提、某个 beta 才有的界面细节、版本验证摘要、工程实现、测试边界、发行产物或构建命令。
   - `AGENTS.md`（本文件）：AI 向的工程事实、能力/边界、构建测试基线与重启指引。
@@ -344,7 +385,7 @@ Player/
 ### 3.4 网易云/哔哩哔哩等外部插件接入
 
 - **外部 clean-room 网关（不随 Sulafat 分发）**：`sulafat.netease`（provider `netease`，v0.2.1）与 `sulafat.bilibili`（provider `bilibili`，v0.1.1）位于独立仓库 `houmu05/sulafat-plugins`，本机工作区同级目录 `../sulafat-plugins`。Sulafat 仓库不内嵌/自动安装任何插件；用户把插件文件夹复制到 `%LOCALAPPDATA%\Lilt\plugins\`（或 `LILT_DATA_DIR/plugins/...`）后，在设置→Lua 插件启用总开关、重载并打开单插件开关。平台侧不硬编码平台协议/网关优先级：登录方式与能力按插件 `describe.providers[].auth` 声明，经 `gateway_supports_auth`/`account_gateway_index` 选择，多网关时账户页提供“登录平台”胶囊（FEAT-013/024）。插件商店经 GitHub tree/raw 列表安装（路径/扩展名/大小/ID 校验+原子替换）。`sulafat.bilibili` v0.1.1 声明 `favorites-as-playlists`：默认收藏夹与自定义收藏夹都通过 `playlists`/`playlistSongs` 作为远程歌单，默认收藏夹保留原名且不再进入「我喜欢」。
-- **Lazer 后备**：`lazer.netease` 1.3.8 为闭源 `Private`，不得入库或进发行 ZIP。`scripts/install-lazer-netease.ps1` 只复制允许的 Lua/JSON/Markdown/文本文件，跳过 `.network-enabled` 与 `lua_plugin_data` 凭据；它是可选的本机导入方式。
+- **闭源 Lazer 插件**：`lazer.netease` 1.3.8 为闭源 `Private`，不属于本项目，不得入库、不得进发行 ZIP；仓库不提供其导入脚本、安装入口或回退选择，发行包不再含 `tools/install-lazer-netease.ps1`。
 - **音质与会员**：`sulafat.netease` 的 `describe()` 暴露 `qualities = { levels, labels, default: "exhigh", caps: { free: "higher", vip: "lossless", svip: "hires" } }`；会员由 `vip_info_v2` 按 `expireTime > now` 判定（`vipType=110` 黑胶 VIP 兜底），stream 请求封顶并按 cap→低逐级回退，`freeTrialInfo` 返回错误码 70。应用协议 `OnlineQuality`（Standard/Higher/Exhigh/Lossless/Hires）→ `Snapshot.online_quality` + `set_online_quality`，默认 `Exhigh`，设置→音频 `online_quality_picker`。
 - **应用侧边界**：搜索页经插件搜索；只把规范化后的标题/歌手/专辑/时长/来源写入 `Snapshot.online_tracks`；播放走插件 `stream` + `<data>/streams/<provider>/` 缓存（FEAT-032 治理；缓存上限可在设置→存储调整并清理）；在线封面缓存 `<data>/covers/online_<id>.jpg` 并走色板提取；在线歌词取候选 `lrc` 交 `parse_lrc`。在线喜欢改为进入“我喜欢”页或会话刷新时按需同步（100/页翻页、页间 400ms、限流退避重试）；声明 `favorites-as-playlists` 的网关不参与该同步或本地喜欢写回，其旧在线喜欢缓存会在下次同步时清理，未声明能力的来源保持原行为（`sulafat.bilibili` v0.1.1 已声明）。本地曲目缺封面/歌词时经插件严格匹配（仅歌曲类搜索，精确标题优先、歌手冲突或时长差 >10s 拒绝）自动补全并缓存到 `covers/online_local_*` 与 `lyrics/online_local_*.json`，关闭 Lua 后隐藏。设置→账户页含二维码登录主卡片（`start_qr_login`/`cancel_qr_login`，约 2 秒轮询，状态 801/802/803/800/8821）、Cookie 备用卡片、检查会话/退出；`online_login` 只把 Cookie 转发给插件隔离 storage，不进入 Snapshot/事件/日志；`loginPassword/loginCaptcha/sendCaptcha/exportCookie` 已在插件内实现但未接界面。关闭 Lua/重载插件/切回本地搜索会清空在线结果；磁盘插件 storage 保留。
 - **艺术家页在线聚合（FEAT-052）**：`open_artist(artist)` 打开艺术家页后，本地歌曲/专辑按 `artist_group_key` 匹配，同时后台对每个已启用的 search-capable 网关执行 `search`（`types: ["artists"]`）→ `artistSongs`/`artistAlbums` 分页（每页 100、各最多 10 页）→ 在线专辑卡点击后 `open_album` 走 `albumSongs` 分页；结果存入快照 `artist_online_status/has_artist_online_tracks/artist_online_tracks/has_artist_online_albums/artist_online_albums/detail_is_online/detail_online_status/has_detail_online_tracks/detail_online_tracks`，`AlbumCard` 新增 `online/source` 字段；在线歌曲播放沿用 `play_online_track`（按 `online_songs`→`artist_online_songs`→`online_album_songs` 查找）；搜索/插件重载/关闭 Lua 时由 `clear_online_results` 一并失效；艺术家页 UI 为横向滚动专辑条 + 本地/在线歌曲区（FEAT-052，用户已确认，`a291db8`）。

@@ -6,7 +6,7 @@
 
 - Sulafat 的 Lua 插件**不随应用本体分发**。网易云网关位于独立的 Lua 插件仓库 [houmu05/sulafat-plugins](https://github.com/houmu05/sulafat-plugins)（本机工作区路径 `../sulafat-plugins`，结构 `plugins/sulafat.netease/`），Sulafat 仓库只保留加载器、插件设置页与示例插件。
 - `sulafat.netease` 是 clean-room 实现：按公开参考（[SPlayer-Dev/ncm-api-rs](https://github.com/SPlayer-Dev/ncm-api-rs) 等）实现网易云公开 `eapi` / `weapi` / `web` 加密封装与端点（AES-CBC/ECB、textbook RSA、md5 digest、设备 Cookie 仅注入 eapi 请求）。**不包含 `lazer.netease` 闭源代码**，也未读取、复制或迁移 Lazer 的 `lua_plugin_data`（Cookie/账号/设置）。
-- 闭源插件 `lazer.netease`（Lazer 插件市场标注 `closed-source` / `license: Private`，本机版本 `1.3.8`）**不得复制进本仓库、插件仓库或发行 ZIP**。Sulafat 的 `scripts/install-lazer-netease.ps1` 只作为用户本机导入后备保留；后端 `netease_runtime_index()` 优先选择 `sulafat.netease`，没有时回退到用户自行导入的 `lazer.netease`。
+- 闭源插件 `lazer.netease`（Lazer 插件市场标注 `closed-source` / `license: Private`，本机版本 `1.3.8`）**不属于本项目，不得复制进本仓库、插件仓库或发行 ZIP**。Sulafat 不提供该插件的导入脚本、安装入口或回退选择，只使用用户自行安装的 clean-room `sulafat.netease`。
 
 ## 2. 安装
 
@@ -98,7 +98,7 @@ sulafat-plugins/
 - 仅清单声明的 `permissions.network` 主机可用且必须 HTTPS；DNS 预检拒绝非公网 IP；禁用自动重定向；请求体 2 MiB / 响应体 8 MiB 上限；过滤危险头并拒绝 CRLF 注入（实现见 AGENTS.md §3.3）。
 - 流 URL 仅存在于单次后端调用栈；下载由后端 `download_media` 完成（同一 HTTPS 白名单策略，音频上限 48 MiB）；队列/Snapshot 不保存签名 URL、请求头或 Cookie。
 - Cookie 仅保存在插件隔离 storage（`plugin_data/sulafat.netease/storage.json`），不进入 Snapshot、事件、日志或测试输出。
-- 本仓库与插件仓库不包含 `lazer.netease` 源码；Sulafat 的后备导入脚本跳过 `.network-enabled` 与 `lua_plugin_data`。
+- 本仓库与插件仓库不包含 `lazer.netease` 源码，也不提供其导入/安装脚本。
 
 ## 8. 使用声明
 
