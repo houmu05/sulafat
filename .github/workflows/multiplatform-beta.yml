@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.2-alpha.3)
+        description: Release version label (for example 0.4.2-beta1)
         required: true
-        default: 0.4.2-alpha.3
+        default: 0.4.2-beta1
         type: string
   push:
     tags:
@@ -432,11 +432,14 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 在线下载歌曲完成后通过已启用的 Lua 网关补全标题、歌手、专辑、年份、歌词与封面并写入音频标签（FLAC/OGG/Opus 写 Vorbis Comments + PICTURE，MP3/WAV/AAC 写 ID3v2.3，M4A 写 MP4 ilst），元数据或写标签失败不阻断下载。"
+          echo "- 新增按 Lua 来源分组的远程歌单同步：从已启用且声明 \`playlists\` 能力的网关同步账号歌单/收藏夹（\`favorites-as-playlists\` 能力，\`sulafat.bilibili\` v0.1.1），歌单页分组浏览、详情按需缓存并复用在线播放链路。"
+          echo "- 正在播放页艺术家可点击进入艺术家页，聚合本地与所有已启用 Lua 网关的在线歌曲/专辑，在线专辑可查看详情并播放。"
+          echo "- Android 紧凑端统一视觉与正在播放改版：贴底播放台、统一画布/圆角/描边、四行歌词预览、\`…\` 菜单收纳封面/歌词/翻译/罗马音/歌曲信息，并新增歌词翻译与罗马音显示开关。"
+          echo "- 大图封面改用原图（首页拼图、专辑卡片、专辑详情、正在播放大封面），小展示位保留缩略图。"
+          echo "- Android SAF 根目录自动创建 \`Logs/\`、\`Sulafat Download/\`、\`Local Music/\`、\`Lyrics/\` 分类目录；在线下载与本地曲目在线歌词补全写入 \`.lrc\` 歌词（桌面为音频同目录同名侧车文件，Android 写入 \`Lyrics/\`）。"
           echo "### Bug 修复"
           echo
-          echo "- Android SAF 下载改为导出 \`Sulafat Downloads/\` 目录并在构建期修补 Bern Android runtime 复用已有目录，不再把文件直接写入选定目录根部。"
-          echo "- Linux/Flatpak 构建重新注入 vendored \`bern-gtk\` 补丁，修复 LazyGrid/LazyRow 销毁时的崩溃。"
+          echo "- 修复 Android 歌曲行红心大小不一致或被长标题压缩的问题，红心列与更多操作列恢复固定宽度。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："

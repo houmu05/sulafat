@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-01 发布 v0.4.2-beta1
+
+- [~] **发布 `v0.4.2-beta1`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-beta1`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文与发行标签描述仅保留本版「功能更新」「Bug 修复」两板块（按自 `v0.4.2-alpha.3` 起的 commit 生成），汇总 `FEAT-049`/`FEAT-050`/`FEAT-051`/`FEAT-052`/`FEAT-053`/`FEAT-054` 与 `FIX-069`；同步提交并推送插件仓库 `sulafat-plugins` 的 `sulafat.bilibili` v0.1.1 `favorites-as-playlists` 改动。验证：发布准备重跑 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **186 passed / 4 ignored**、`cargo deny --offline check` 均通过；未重跑本地打包、`bern check` 与原生/真机测试，新附注标签创建于升版提交，CI 产物与发布状态待 tag 推送后构建。
+
 ## 2026-12-31 Android 紧凑端统一视觉与正在播放改版（用户已确认并提交，2026-12-31）
 
 - [~] **[FEAT-054] Android 紧凑端统一视觉与正在播放改版（已实现并原生预览，用户已确认并提交，2026-12-31）**：贴底播放台（迷你条 + 五等分标签栏、强调色选中胶囊、无悬浮阴影）、统一页头“标题 + 一行摘要”、搜索分类自绘强调色胶囊、专辑/艺术家双列（艺术家紧凑竖排头像卡）、单页隐藏翻页条、音乐库去表头；正在播放紧凑页回到统一画布，280dp 大封面下显示 4 行歌词预览（当前行 + 后 3 行；`Snapshot.lyric_preview`、`has_lyrics_translation`、`has_lyrics_romanization`），曲目信息与工具行下移到进度条上方、进度与播放控件贴底，移除音量键与重复曲目行；右上角 `…` 改为 `PopoverButton`，收纳封面/歌词、翻译、罗马音、歌曲信息，其中「翻译」「罗马音」只在对应歌词轨道存在时显示，点击项后收起；无歌词时只显示大封面，不再有空歌词说明；在线歌词解析新增 `romanization`/`romanLyric`/`romaji`/`rlyric` 轨道并持久化显示开关（`set_lyrics_translation`/`set_lyrics_romanization`）；Android 构建期补丁去掉主窗口自动顶栏，Android palette roles 让状态栏/Scaffold 与画布同色。验证：`cargo fmt --all --check`、离线 `cargo test --locked --offline --workspace` **186 passed / 4 ignored**（backend 115、lua 57）、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、双端 `bern check`（52 components / 3 windows）、Android `cargo check`（backend/core/lua）通过；Windows release 以临时 412dp/紧凑断点隔离实例实拍首页/搜索/音乐库/歌单/设置/正在播放（4 行歌词预览、翻译开关、无歌词仅大封面）及深色，并 `ui inspect` 核对 `…` 弹出层条件项；预览 `vibe_images/sulafat-android-native-{light,dark}-preview.png` 与 `sulafat-android-unified-*` 用户已确认（2026-12-31）并提交；**未在 Android 真机/模拟器实测（含顶栏补丁与 palette 角色在真实构建中的显示），未用真实在线插件验证罗马音展示（仅单测/解析），未在 Linux 实测**；细节见 `docs/UI-UX-PLAN.md` §10.5。
@@ -174,7 +178,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-alpha.3` 已打 tag（CI 产物待构建完成）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-beta1` 已打 tag（CI 产物待构建完成）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
@@ -200,5 +204,5 @@
 
 完整重启指引（阅读顺序、构建/调试环境、短 ASCII 路径与 TEMP 限制、live 测试、下一步）见 [`AGENTS.md`](AGENTS.md) §6–§8。重启时先读 AGENTS.md、本文件与当前 `docs/BETA-RELEASE.md`；不要默认读 `docs/HISTORY.md`。
 
-- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **174 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **49 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
+- 工具链环境按 `AGENTS.md` §6.2 设置；当前测试基线 **186 passed / 4 ignored**、Android `cargo check`（`.tools/android-ndk-r30`）通过、`bern check` 双端 **52 components / 3 windows**、Windows 本机固定 IP rustls live HTTPS smoke 通过（详见 `AGENTS.md` §7）。
 - 应用 exe 与 CLI 都从短 ASCII 目录运行；不要删除 `.tools/`；旧 `legacy-desktop/` 已移除，不要重新接回构建或交付。
