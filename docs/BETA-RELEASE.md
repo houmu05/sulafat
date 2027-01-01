@@ -22,7 +22,7 @@
 ### 修复问题
 
 - `[FIX-069]` Android 歌曲列表行长标题时红心大小不一致或被压缩 → 长按上下文菜单从播放按钮移到行外层 `Stack`，播放按钮恢复 `weight(1f)`，红心列与更多操作列保持固定宽度；`IconButton.fav` 补 `padding: 10`，24dp 红心在 44dp 列内正常渲染而不再被 Bern 默认 16dp 横向内边距挤小。
-- `[FIX-070]` Android 已安装 `0.4.2-alpha.3`（或此前本地 `403` 签名构建）无法覆盖安装 `0.4.2-beta1`（提示降级） → Bern 0.7.1 的 `version_code()` 只取主/次/修订三段数字，忽略预发布后缀，导致官方 `0.4.2-alpha.3` 与 `0.4.2-beta1` APK 的 `versionCode` 均为 `402`；新增 `scripts/patch-android-version.py` 在 Gradle 读取 `build.gradle.kts` 前按 SemVer 预发布序重写 `versionCode`（`alpha=100+N`、`beta=200+N`、`rc=300+N`、其他预发布 `=500+N`、稳定 `=900`，基础值 `major*10_000_000 + minor*100_000 + patch*1_000`；`0.4.2-alpha.3=402103`、`0.4.2-beta1=402201`、`0.4.2-rc.1=402301`、`0.4.2=402900`、`0.4.3-alpha.1=403101`），由 `scripts/linux-cargo-wrapper.sh` 在 Android glue 编译时应用；Android CI 在 `bern check` 后显式应用、`bern package` 后 `--check` 并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`。
+- `[FIX-070]` Android 已安装 `0.4.2-alpha.3`（或此前本地 `403` 签名构建）无法覆盖安装 `0.4.2-beta1`（提示降级） → Bern 0.7.1 的 `version_code()` 只取主/次/修订三段数字，忽略预发布后缀，导致官方 `0.4.2-alpha.3` 与 `0.4.2-beta1` APK 的 `versionCode` 均为 `402`；新增 `scripts/patch-android-version.py` 在 Gradle 读取 `build.gradle.kts` 前按 SemVer 预发布序重写 `versionCode`（`alpha=100+N`、`beta=200+N`、`rc=300+N`、其他预发布 `=500+N`、稳定 `=900`，基础值 `major*10_000_000 + minor*100_000 + patch*1_000`；`0.4.2-alpha.3=402103`、`0.4.2-beta1=402201`、`0.4.2-rc.1=402301`、`0.4.2=402900`、`0.4.3-alpha.1=403101`），由 `scripts/linux-cargo-wrapper.sh` 在 `bern package` 的 Android glue 编译时应用；Android CI 在 `bern package` 后 `--check` 并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`。
 
 ## 2. 自动化与本地验证
 

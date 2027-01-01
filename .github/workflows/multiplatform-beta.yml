@@ -345,7 +345,6 @@ jobs:
           cd lilt
           rustup target add aarch64-linux-android
           bern check --target android
-          python3 ../scripts/patch-android-version.py target/bern/android/project/app/build.gradle.kts
           bern package --target android
           python3 ../scripts/patch-android-version.py --check target/bern/android/project/app/build.gradle.kts
           grep -q '// lilt: reuse existing export folder' target/bern/android/project/app/src/main/kotlin/dev/bern/runtime/BernRuntime.kt

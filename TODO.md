@@ -6,7 +6,7 @@
 
 ## 2027-01-01 修复 Android 预发布版本共用 versionCode 导致无法升级
 
-- [~] **[FIX-070] Android 预发布版本 versionCode 递增**：Bern 0.7.1 忽略预发布后缀（`0.4.2-alpha.3`/`0.4.2-beta1` 都是 402，本地 alpha.3 构建为 403），导致 beta1 被安装器判为降级；新增 `scripts/patch-android-version.py` 按 SemVer 预发布序重写生成工程的 `versionCode`（`major*10_000_000 + minor*100_000 + patch*1_000 + rank`，alpha 100+N、beta 200+N、rc 300+N、其他预发布 500+N、稳定 900；`0.4.2-beta1=402201`），`scripts/linux-cargo-wrapper.sh` 在 Gradle 构建前应用，Android CI 在 `bern check` 后显式应用、`bern package` 后 `--check` 并用 `aapt2 dump badging` 核对 APK。验证：版本映射断言（`alpha.3=402103 < beta1=402201 < rc.1=402301 < stable=402900 < 0.4.3-alpha.1=403101`）、脚本幂等与 `--check` 负例、wrapper 夹具集成、`bash -n`、Python 语法检查、fmt/clippy/离线测试 **186 passed / 4 ignored**/`cargo deny --offline check` 通过；**重建 APK 的实际 `versionCode`/签名与真机覆盖安装待 CI 重建与设备验证**。
+- [~] **[FIX-070] Android 预发布版本 versionCode 递增**：Bern 0.7.1 忽略预发布后缀（`0.4.2-alpha.3`/`0.4.2-beta1` 都是 402，本地 alpha.3 构建为 403），导致 beta1 被安装器判为降级；新增 `scripts/patch-android-version.py` 按 SemVer 预发布序重写生成工程的 `versionCode`（`major*10_000_000 + minor*100_000 + patch*1_000 + rank`，alpha 100+N、beta 200+N、rc 300+N、其他预发布 500+N、稳定 900；`0.4.2-beta1=402201`），`scripts/linux-cargo-wrapper.sh` 在 `bern package` 的 glue 编译时（Gradle 读取前）应用，Android CI 在 `bern package` 后 `--check` 并用 `aapt2 dump badging` 核对 APK。验证：版本映射断言（`alpha.3=402103 < beta1=402201 < rc.1=402301 < stable=402900 < 0.4.3-alpha.1=403101`）、脚本幂等与 `--check` 负例、wrapper 夹具集成、`bash -n`、Python 语法检查、fmt/clippy/离线测试 **186 passed / 4 ignored**/`cargo deny --offline check` 通过；**重建 APK 的实际 `versionCode`/签名与真机覆盖安装待 CI 重建与设备验证**。
 
 ## 2027-01-01 发布 v0.4.2-beta1
 
