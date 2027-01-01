@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-01 修复 Android 预发布版本共用 versionCode 导致无法升级
+
+- [~] **[FIX-070] Android 预发布版本 versionCode 递增**：Bern 0.7.1 忽略预发布后缀（`0.4.2-alpha.3`/`0.4.2-beta1` 都是 402，本地 alpha.3 构建为 403），导致 beta1 被安装器判为降级；新增 `scripts/patch-android-version.py` 按 SemVer 预发布序重写生成工程的 `versionCode`（`major*10_000_000 + minor*100_000 + patch*1_000 + rank`，alpha 100+N、beta 200+N、rc 300+N、其他预发布 500+N、稳定 900；`0.4.2-beta1=402201`），`scripts/linux-cargo-wrapper.sh` 在 Gradle 构建前应用，Android CI 在 `bern check` 后显式应用、`bern package` 后 `--check` 并用 `aapt2 dump badging` 核对 APK。验证：版本映射断言（`alpha.3=402103 < beta1=402201 < rc.1=402301 < stable=402900 < 0.4.3-alpha.1=403101`）、脚本幂等与 `--check` 负例、wrapper 夹具集成、`bash -n`、Python 语法检查、fmt/clippy/离线测试 **186 passed / 4 ignored**/`cargo deny --offline check` 通过；**重建 APK 的实际 `versionCode`/签名与真机覆盖安装待 CI 重建与设备验证**。
+
 ## 2027-01-01 发布 v0.4.2-beta1
 
 - [~] **发布 `v0.4.2-beta1`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-beta1`，刷新 `docs/BETA-RELEASE.md`，CI 发布正文与发行标签描述仅保留本版「功能更新」「Bug 修复」两板块（按自 `v0.4.2-alpha.3` 起的 commit 生成），汇总 `FEAT-049`/`FEAT-050`/`FEAT-051`/`FEAT-052`/`FEAT-053`/`FEAT-054` 与 `FIX-069`；同步提交并推送插件仓库 `sulafat-plugins` 的 `sulafat.bilibili` v0.1.1 `favorites-as-playlists` 改动。验证：发布准备重跑 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **186 passed / 4 ignored**、`cargo deny --offline check` 均通过；未重跑本地打包、`bern check` 与原生/真机测试，新附注标签创建于升版提交，CI 产物与发布状态待 tag 推送后构建。
@@ -178,7 +182,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-beta1` 已打 tag（CI 产物待构建完成）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-beta1` 已打 tag（FIX-070 修复预发布 versionCode 后移动 tag 重建，CI 产物待构建完成）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。

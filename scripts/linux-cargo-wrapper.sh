@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Cargo shim for Bern-generated glue: pin Bern crates to the CLI version and
-# point generated GTK apps at the vendored bern-gtk (LazyGrid/LazyRow dispose fix).
+# Cargo shim for Bern-generated glue: pin Bern crates to the CLI version,
+# point generated GTK apps at the vendored bern-gtk (LazyGrid/LazyRow dispose fix),
+# and patch the generated Android runtime and prerelease-aware versionCode.
 set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
@@ -46,16 +47,17 @@ has_bern_gtk() {
   grep -Eq '^(\[dependencies\.bern-gtk\]|bern-gtk[[:space:]]*=)' "$1"
 }
 
-patch_android_runtime() {
+patch_android_project() {
   local manifest="$1"
   case "${manifest//\\//}" in
     *target/bern/android/glue/Cargo.toml) ;;
     *) return 0 ;;
   esac
-  local glue_dir project_dir runtime python
+  local glue_dir project_dir runtime gradle python
   glue_dir="$(cd "$(dirname "$manifest")" && pwd)"
   project_dir="$glue_dir/../project"
   runtime="$project_dir/app/src/main/kotlin/dev/bern/runtime/BernRuntime.kt"
+  gradle="$project_dir/app/build.gradle.kts"
   if [ ! -f "$runtime" ]; then
     return 0
   fi
@@ -71,6 +73,9 @@ patch_android_runtime() {
     exit 1
   fi
   "$python" "$REPO_ROOT/scripts/patch-android-runtime.py" "$runtime"
+  if [ -f "$gradle" ]; then
+    "$python" "$REPO_ROOT/scripts/patch-android-version.py" "$gradle"
+  fi
 }
 
 case "$MANIFEST" in
@@ -84,7 +89,7 @@ case "$MANIFEST" in
         fi
         printf '\n[patch.crates-io]\nbern-gtk = { path = "%s" }\n' "$VENDOR" >> "$MANIFEST"
       fi
-      patch_android_runtime "$MANIFEST"
+      patch_android_project "$MANIFEST"
     fi
     ;;
 esac

@@ -16,6 +16,14 @@
 - **提交前代码质量门槛**：除 UI 方面（`lilt-ui` 界面/样式）的更改外，任何更改提交前必须运行并全部通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings` 与 `cargo deny check`（在 `lilt/` 目录下使用 `.tools` 工具链，依赖 `lilt/deny.toml`）；任一项失败不得提交。**上游告警例外**：仅由上游第三方依赖产生的 warning（如 `cargo deny` 的依赖重复版本 `duplicate` 等）可作为例外如实记录、不阻塞提交；本仓库自身代码的 warning/错误不可例外。
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 
+## 2027-01-01 修复 Android 预发布版本共用 versionCode 导致无法升级
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-070] 已安装 `0.4.2-alpha.3` 无法覆盖安装 `0.4.2-beta1`（Android 提示降级） → Bern 0.7.1 的 `version_code()` 只取主/次/修订三段数字，忽略预发布后缀，导致官方 `0.4.2-alpha.3` 与 `0.4.2-beta1` APK 的 `versionCode` 均为 `402`（此前真机使用的本地 `alpha.3` 签名构建为 `403`），Android 安装器按版本码判定降级；新增 `scripts/patch-android-version.py` 在 Gradle 读取 `build.gradle.kts` 前按 SemVer 预发布序重写 `versionCode`（`major*10_000_000 + minor*100_000 + patch*1_000 + rank`，`alpha=100+N`、`beta=200+N`、`rc=300+N`、其他预发布 `=500+N`、稳定 `=900`，`N≤99`；`0.4.2-alpha.3=402103`、`0.4.2-beta1=402201`、`0.4.2-rc.1=402301`、`0.4.2=402900`、`0.4.3-alpha.1=403101`，因此 beta1 高于官方 alpha.3 的 402 与此前本地 403，并保持后续稳定版可升级）；`scripts/linux-cargo-wrapper.sh` 在编译生成的 Android glue 时同时应用 runtime 与版本补丁；Android CI 在 `bern check` 后显式应用、`bern package` 后 `--check` 断言，并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`（影响范围：`scripts/patch-android-version.py`、`scripts/linux-cargo-wrapper.sh`、`.github/workflows/multiplatform-beta.yml`、`AGENTS.md`、`TODO.md`、`docs/BETA-RELEASE.md`；验证口径：版本映射断言、脚本幂等与 `--check` 负例、wrapper 夹具集成、`bash -n`、Python 语法检查、`cargo fmt --all --check`、离线 `cargo test --locked --offline --workspace` **186 passed / 4 ignored**、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check` 通过；**重建 APK 的实际 `versionCode`/签名与真机覆盖安装待 CI 重建与设备验证**）。
+
 ## 2027-01-01 发布 v0.4.2-beta1
 
 **新增功能**
@@ -414,6 +422,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta
 - 公开仓库 `github.com/houmu05/sulafat`；工作流 `.github/workflows/multiplatform-beta.yml`（`workflow_dispatch` 或 `v*` tag 触发）。`release` job 汇总产物生成 `SHA256SUMS.txt` 并创建/更新预发布 `v<version>`。
 - **Android STL**：`lilt/Bern.toml` `[targets.android]` 必须保持 `cxx_runtime = true`，否则 `libbern_app.so` 缺少 `libc++_shared.so` 启动崩溃；Android CI 解包 APK 用 NDK `llvm-readelf -d` 检查 DT_NEEDED 闭包。
 - **Bern glue 版本锁定**：CLI 固定 0.7.1，glue Cargo.toml 的 `^0.7.1` 会被解析到 0.7.3（Bern 0.7.2 增加必填 `window_drag` 导致 Header 不匹配）；CI 用 cargo wrapper 把 `lilt/target/bern/**` glue 的 `^0.7.1` 改为 `=0.7.1`（不要改 `--manifest-path` 斜杠）；Linux 与 Android 的 wrapper 现统一调用 `scripts/linux-cargo-wrapper.sh`，其中 Linux GTK app 清单（Bern `modules::configure` 会重写为 `[dependencies.bern-gtk]` 分表格式）会追加 `[patch.crates-io] bern-gtk = { path = "<repo>/lilt/vendor/bern-gtk" }`（修复 FIX-054/FIX-063），Linux 构建步骤显式把 shim 置于 `PATH` 最前并断言补丁已写入；本地 Linux 构建需使用同一脚本作为 cargo shim 或设置 `LILT_REAL_CARGO`。Windows 在 `bern check/package` 前复制仓库内 `packaging/windows/{glue,tools}-Cargo.lock`（`bern* v0.7.1`）。升级 Bern 时 CLI、`BERN_VERSION`、glue 与 `lilt/vendor/bern-gtk` 一起改。
+- **Android versionCode（FIX-070）**：Bern 0.7.1 原生 `version_code()` 忽略预发布后缀（`0.4.2-alpha.3`/`0.4.2-beta1` 都是 402），不能用于预发布升级；`scripts/linux-cargo-wrapper.sh` 在 Android glue 编译时调用 `scripts/patch-android-version.py` 重写 `target/bern/android/project/app/build.gradle.kts`（CI 在 `bern check` 后再显式调用一次，`bern package` 后 `--check` 并用 `aapt2 dump badging` 断言 APK），不要手工改生成工程。新增预发布/稳定版本时脚本会按 `versionName` 自动算码；本地通过 Gradle 直接打包也必须经过该脚本，否则仍是 402。
 - **release job 的 gh**：`cd upload` 后无 `.git`，需 `GH_REPO` 或 `gh release ... -R "$REPO"`。
 - 工具链：CI 从 `AimesSoft/Bern` v0.7.1 下载 CLI；Rust `1.100.1`；Gradle 9.5.0（AGP 9.3.3 要求，wrapper 9.4.0 失败）、JDK 21、Android SDK `platforms;android-37.0`、`build-tools;37.0.0`、`ndk;29.0.14206865`。
 - 产物：Windows x64 `setup.exe` + 便携 ZIP（`installer = "exe"`，每用户安装到 `%LOCALAPPDATA%\Programs\Lilt`，含卸载器与 HKCU 文件关联；CI 冒烟 CLI `--help` 与 GUI 体积）；Linux x86_64/arm64 `.tar.gz`/`.deb`/`.flatpak`（GTK 4.14 / libadwaita 1.5，依赖 `libsoup-3.0-dev`、`libdbus-1-dev`、gstreamer 等；Flatpak 基于 `packaging/flatpak/dev.lilt.player.yml` + GNOME 50 SDK，图标上限 512×512；默认命令 `sulafat` 指向 GUI，`lilt` 保留为 CLI）；Android arm64 APK。

@@ -345,13 +345,24 @@ jobs:
           cd lilt
           rustup target add aarch64-linux-android
           bern check --target android
+          python3 ../scripts/patch-android-version.py target/bern/android/project/app/build.gradle.kts
           bern package --target android
+          python3 ../scripts/patch-android-version.py --check target/bern/android/project/app/build.gradle.kts
           grep -q '// lilt: reuse existing export folder' target/bern/android/project/app/src/main/kotlin/dev/bern/runtime/BernRuntime.kt
+          expected_code=$(sed -n 's/^[[:space:]]*versionCode = \([0-9][0-9]*\)$/\1/p' target/bern/android/project/app/build.gradle.kts | head -n 1)
+          test -n "$expected_code"
           mkdir -p "$GITHUB_WORKSPACE/release-dist"
           apk=$(ls target/bern/dist/*-android*.apk | head -n 1)
           cp "$apk" "$GITHUB_WORKSPACE/release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
           cd "$GITHUB_WORKSPACE"
           apk="release-dist/Sulafat-${{ needs.prepare.outputs.version }}-android-arm64.apk"
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | head -n 1)
+          badging=$("$aapt2" dump badging "$apk" | head -n 1)
+          echo "$badging"
+          if ! echo "$badging" | grep -q "versionCode='${expected_code}' versionName='${{ needs.prepare.outputs.version }}'"; then
+            echo "ERROR: APK versionCode/versionName does not match patched build.gradle.kts (expected $expected_code)" >&2
+            exit 1
+          fi
           unzip -l "$apk" | grep "lib/arm64-v8a/.*\.so"
 
           # Signature guard: the release key (cert SHA-256 fingerprint below)
@@ -440,6 +451,7 @@ jobs:
           echo "### Bug 修复"
           echo
           echo "- 修复 Android 歌曲行红心大小不一致或被长标题压缩的问题，红心列与更多操作列恢复固定宽度。"
+          echo "- 修复 Android 预发布版本共用 versionCode 402 导致 beta1 无法覆盖 alpha.3（或本地 403 构建）安装的问题，按 SemVer 预发布序生成递增 versionCode（0.4.2-beta1 为 402201）。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
