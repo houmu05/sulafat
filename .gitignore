@@ -17,7 +17,6 @@
 # Local UI previews, verification evidence and agent tool state
 /.qoder/
 /vibe_images/
-/artifacts/native-now-playing-20261227/
 
 # Local diagnostics and audit logs
 *.log

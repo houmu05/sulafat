@@ -175,7 +175,7 @@
 
 ### 8.3 实测记录（Windows 原生）
 
-证据目录原为 `artifacts/native-now-playing-20261225/`（旧截图已于 2026-12-28 清理）；真实窗口截图为 1850×1150 px，应用、CLI 与隔离数据目录均置于短 ASCII 测试目录，使用隔离的 `LILT_DATA_DIR`。当前保留的最新原生截图为 `artifacts/native-now-playing-20261227/`。
+证据目录原为 `artifacts/native-now-playing-20261225/`（旧截图已于 2026-12-28 清理）；真实窗口截图为 1850×1150 px，应用、CLI 与隔离数据目录均置于短 ASCII 测试目录，使用隔离的 `LILT_DATA_DIR`。验证截图只保留在本机忽略目录，不提交到仓库；`artifacts/` 仅用于产品展示图。
 
 - 参考主图：`now-playing-idol-dark.png` / `now-playing-idol-light.png`（专辑《アイドル》，高饱和封面，亮暗各一张）。
 - 深色封面与歌词：`now-playing-lyrics-dark.png` / `now-playing-lyrics-light.png`（Enemy 封面；歌词来自隔离曲库里为排版测试准备的合成同名 LRC，不是实际歌词，也未联网）。
