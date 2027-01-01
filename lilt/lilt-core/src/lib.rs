@@ -324,6 +324,8 @@ delegate_commands! {
     fn rescan();
     fn keep_duplicates();
     fn remove_duplicates();
+    fn reveal_track_file(id: String);
+    fn delete_track_file(id: String);
     fn search(query: String);
     fn clear_search();
     fn next_page();

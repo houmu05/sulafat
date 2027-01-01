@@ -82,14 +82,15 @@ const ARTIST_ONLINE_MAX_PAGES: usize = 10;
 const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 200;
 #[cfg(test)]
 const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 0;
-const DOWNLOAD_FOLDER_NAME: &str = "Sulafat Downloads";
+const DOWNLOAD_FOLDER_NAME: &str = "Sulafat Download";
+/// Earlier releases used this folder name for local and SAF downloads. Its
+/// contents are folded into `Sulafat Download` (and `.lrc` files into
+/// `Lyrics`) instead of keeping a second copy of the download folder.
+const LEGACY_DOWNLOAD_FOLDER_NAME: &str = "Sulafat Downloads";
 const SAF_DOWNLOAD_FOLDER_NAME: &str = "Sulafat Download";
-#[cfg(any(target_os = "android", test))]
 const SAF_LOG_FOLDER_NAME: &str = "Logs";
-#[cfg(any(target_os = "android", test))]
 const SAF_LOCAL_MUSIC_FOLDER_NAME: &str = "Local Music";
 const SAF_LYRICS_FOLDER_NAME: &str = "Lyrics";
-#[cfg(any(target_os = "android", test))]
 const SAF_LAYOUT_DIRS: [&str; 4] = [
     SAF_LOG_FOLDER_NAME,
     SAF_DOWNLOAD_FOLDER_NAME,
@@ -108,7 +109,7 @@ struct LyricWord {
     text: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct LyricEntry {
     time_ms: u64,
     end_ms: u64,
@@ -306,6 +307,9 @@ struct OnlineLyric {
     lines: Vec<LyricEntry>,
     source: String,
     note: String,
+    /// The lyric source explicitly marked the track as pure music (`pureMusic`).
+    #[serde(default)]
+    instrumental: bool,
 }
 
 struct LyricLookupResult {
@@ -490,6 +494,12 @@ enum DownloadTarget {
         tree_uri: String,
         staging_root: PathBuf,
     },
+}
+
+/// Where an online lyric resolved for a local track is exported as a sidecar.
+enum LyricSidecarTarget {
+    SafTree(String),
+    Folder(PathBuf),
 }
 
 fn download_target_for(folder: &str, download_folder: Option<&str>) -> DownloadTarget {
@@ -2443,6 +2453,8 @@ impl Default for Backend {
                 queue_has_next: false,
                 lyric_source: String::new(),
                 lyric_note: "本地文件中没有找到逐行歌词。".into(),
+                lyrics_lookup_busy: false,
+                lyrics_instrumental: false,
                 current_lyric_id: String::new(),
                 lyric_scroll_tick: 0,
                 lyrics_show_translation: true,
@@ -2747,6 +2759,8 @@ impl Backend {
             return;
         }
         self.initialized = true;
+        #[cfg(all(target_os = "windows", not(test)))]
+        native_shell::register_audio_thumbnail_handler();
         if let Some(native) = bern::wake::waker() {
             let wake_waker = native.clone();
             self.wake = Some(Arc::new(move || {
@@ -2934,7 +2948,51 @@ impl Backend {
 
     #[cfg(not(target_os = "android"))]
     fn finish_log_export(&mut self, path: PathBuf) {
-        self.state.log_export_note = format!("已导出错误日志（已脱敏）：{}", path.display());
+        let folder = if self.state.folder.trim().is_empty() {
+            self.persist.library_folder.clone().unwrap_or_default()
+        } else {
+            self.state.folder.clone()
+        };
+        let root = PathBuf::from(folder.trim());
+        if folder.trim().is_empty() || !root.is_dir() {
+            self.state.log_export_note = format!(
+                "日志已保存在应用目录：{}；请先选择媒体库文件夹后重新导出",
+                path.display()
+            );
+            return;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("sulafat-diagnostic.log")
+            .to_string();
+        let logs_dir = root.join(SAF_LOG_FOLDER_NAME);
+        let exported = fs::create_dir_all(&logs_dir)
+            .map_err(|error| format!("无法创建日志目录：{error}"))
+            .and_then(|_| {
+                let target = numbered_target_path(&logs_dir, &name);
+                if fs::rename(&path, &target).is_ok() {
+                    return Ok(target);
+                }
+                fs::copy(&path, &target)
+                    .map(|_| {
+                        let _ = fs::remove_file(&path);
+                        target
+                    })
+                    .map_err(|error| format!("无法写入日志文件：{error}"))
+            });
+        match exported {
+            Ok(target) => {
+                self.state.log_export_note =
+                    format!("已导出错误日志（已脱敏）：{}", target.display());
+            }
+            Err(error) => {
+                self.state.log_export_note = format!(
+                    "无法写入日志文件夹（{error}），日志已保存在应用目录：{}",
+                    path.display()
+                );
+            }
+        }
     }
 
     fn save_recommendation(&self) {
@@ -4825,6 +4883,8 @@ impl Backend {
         self.reset_lyric_follow();
         self.state.lyric_source.clear();
         self.state.lyric_note.clear();
+        self.state.lyrics_lookup_busy = false;
+        self.state.lyrics_instrumental = false;
         self.state.has_lyrics = false;
         self.state.lyrics.clear();
         self.state.lyric_preview.clear();
@@ -4892,6 +4952,7 @@ impl Backend {
                 self.current_lyrics = lyric.lines.clone();
                 self.state.lyric_source = lyric.source.clone();
                 self.state.lyric_note = lyric.note.clone();
+                self.state.lyrics_instrumental = lyric.instrumental && lyric.lines.is_empty();
             } else if !info.lyric_note.is_empty() {
                 self.state.lyric_note = info.lyric_note.clone();
             }
@@ -4910,16 +4971,28 @@ impl Backend {
         self.refresh_lyric_flags();
         let is_online_track =
             online_info.is_some() || self.online_songs.iter().any(|song| song.id == track.id);
+        let has_online_link = !is_online_track
+            && self
+                .persist
+                .local_online_links
+                .get(&track.id)
+                .is_some_and(|link| !link.remote_id.trim().is_empty());
         if !is_online_track && self.lua_enabled {
             let cache_key = local_media_cache_key(&track);
-            if !self.state.has_lyrics {
+            let needs_translation =
+                self.state.has_lyrics && !self.state.has_lyrics_translation && has_online_link;
+            if !self.state.has_lyrics || needs_translation {
                 if !self.lyric_cache.contains_key(&track.id)
                     && let Some(lyric) = load_local_online_lyric(&cache_key)
                 {
                     self.lyric_cache.insert(track.id.clone(), lyric);
                 }
                 if let Some(lyric) = self.lyric_cache.get(&track.id).cloned() {
-                    self.apply_online_lyric(lyric);
+                    if !self.state.has_lyrics {
+                        self.apply_online_lyric(lyric);
+                    } else if !self.state.has_lyrics_translation {
+                        merge_lyric_translations(&mut self.current_lyrics, &lyric.lines);
+                    }
                 }
             }
             if !self.state.has_cover
@@ -4955,16 +5028,32 @@ impl Backend {
                 .by_id
                 .get(&track.id)
                 .is_some_and(|index| self.library[*index].cover.is_none());
-        let need_lyrics = !is_online_track && self.lua_enabled && !self.state.has_lyrics;
-        if need_cover || need_lyrics {
-            if !self.try_start_local_media_lookup(&track, need_cover, need_lyrics) && need_lyrics {
+        let need_lyrics = !is_online_track
+            && self.lua_enabled
+            && !self.state.has_lyrics
+            && !self.state.lyrics_instrumental;
+        let need_translation = !is_online_track
+            && self.lua_enabled
+            && self.state.has_lyrics
+            && !self.state.has_lyrics_translation
+            && has_online_link;
+        if need_cover || need_lyrics || need_translation {
+            if self.try_start_local_media_lookup(&track, need_cover, need_lyrics, need_translation)
+            {
+                if need_lyrics || need_translation {
+                    self.state.lyrics_lookup_busy = true;
+                }
+            } else if need_lyrics {
                 self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
             }
-        } else if !self.state.has_lyrics {
+        } else if !self.state.has_lyrics && !self.state.lyrics_instrumental {
             if is_online_track {
                 if self.state.lyric_note.is_empty() {
                     self.state.lyric_note = "正在获取在线歌词…".into();
                 }
+                // The online media worker resolves lyrics after audio starts.
+                self.state.lyrics_lookup_busy = self.lua_enabled
+                    && online_info.as_ref().is_none_or(|info| info.lyric.is_none());
             } else {
                 self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
             }
@@ -4979,28 +5068,76 @@ impl Backend {
     fn apply_online_lyric(&mut self, lyric: OnlineLyric) {
         self.current_lyrics = lyric.lines;
         self.lyric_cursor = -2;
-        self.state.has_lyrics = true;
+        self.state.has_lyrics = !self.current_lyrics.is_empty();
+        self.state.lyrics_instrumental = lyric.instrumental && self.current_lyrics.is_empty();
+        self.state.lyrics_lookup_busy = false;
         self.refresh_lyric_flags();
         self.state.lyric_source = lyric.source;
         self.state.lyric_note = lyric.note;
     }
 
-    fn media_gateway_index(&self, need_lyrics: bool) -> Option<usize> {
-        self.plugin_runtimes.iter().position(|runtime| {
+    fn local_media_gateways(
+        &self,
+        track: &Track,
+        need_cover: bool,
+        need_lyrics: bool,
+        need_translation: bool,
+    ) -> Vec<LocalMediaGateway> {
+        let linked = self.persist.local_online_links.get(&track.id);
+        let plugin_ids: Vec<String> = self
+            .plugin_runtimes
+            .iter()
+            .map(|runtime| runtime.manifest().id.clone())
+            .collect();
+        let order =
+            local_media_gateway_order(linked.map(|link| link.plugin_id.as_str()), &plugin_ids);
+        let needs_lyrics = need_lyrics || need_translation;
+        let mut gateways = Vec::new();
+        for index in order {
+            let runtime = &self.plugin_runtimes[index];
             let manifest = runtime.manifest();
-            let has_provider = manifest
+            let Some(provider) = manifest
                 .provider
-                .as_deref()
-                .is_some_and(|provider| !provider.is_empty());
-            if !has_provider || manifest.permissions.network.is_empty() {
-                return false;
+                .clone()
+                .filter(|provider| !provider.is_empty())
+            else {
+                continue;
+            };
+            if manifest.permissions.network.is_empty() {
+                continue;
             }
             let capabilities = manifest.normalized_capabilities();
-            let can_search = capabilities.iter().any(|capability| capability == "search");
-            let can_lyrics =
-                !need_lyrics || capabilities.iter().any(|capability| capability == "lyrics");
-            can_search && can_lyrics
-        })
+            let has_capability =
+                |name: &str| capabilities.iter().any(|capability| capability == name);
+            let remote_id = linked
+                .filter(|link| link.plugin_id == manifest.id && !link.remote_id.trim().is_empty())
+                .map(|link| link.remote_id.clone());
+            let search_needed = need_cover || (needs_lyrics && remote_id.is_none());
+            if search_needed && !has_capability("search") {
+                continue;
+            }
+            if needs_lyrics && !has_capability("lyrics") {
+                continue;
+            }
+            if !search_needed && !needs_lyrics {
+                continue;
+            }
+            let plugin_id = manifest.id.clone();
+            let plugin_name = self.provider_display_name(&plugin_id);
+            let source = runtime.source();
+            let options = RuntimeOptions {
+                data_dir: Some(data_dir().join("plugin_data").join(&plugin_id)),
+                ..RuntimeOptions::default()
+            };
+            gateways.push(LocalMediaGateway {
+                source,
+                options,
+                provider,
+                plugin_name,
+                linked_remote_id: remote_id,
+            });
+        }
+        gateways
     }
 
     /// Start a background lookup for a local track missing a cover or lyrics.
@@ -5011,33 +5148,34 @@ impl Backend {
         track: &Track,
         need_cover: bool,
         need_lyrics: bool,
+        need_translation: bool,
     ) -> bool {
-        if !need_cover && !need_lyrics {
+        if !need_cover && !need_lyrics && !need_translation {
             return false;
         }
-        let Some(index) = self.media_gateway_index(need_lyrics) else {
+        let gateways = self.local_media_gateways(track, need_cover, need_lyrics, need_translation);
+        if gateways.is_empty() {
             return false;
-        };
-        let runtime = &self.plugin_runtimes[index];
-        let manifest = runtime.manifest();
-        let Some(provider) = manifest.provider.clone() else {
-            return false;
-        };
-        let plugin_id = manifest.id.clone();
-        let plugin_name = self.provider_display_name(&plugin_id);
-        let source = runtime.source();
-        let options = RuntimeOptions {
-            data_dir: Some(data_dir().join("plugin_data").join(&plugin_id)),
-            ..RuntimeOptions::default()
-        };
+        }
         let title = track.title.clone();
         let artist = track.display_artist().to_string();
         let album = track.display_album().to_string();
         let duration_ms = track.duration_ms;
         let track_id = track.id.clone();
         let cache_key = local_media_cache_key(track);
-        let saf_tree = (is_saf_url(&self.state.folder) && is_saf_url(&track.id))
-            .then(|| self.state.folder.clone());
+        let sidecar_target = if is_saf_url(&self.state.folder) && is_saf_url(&track.id) {
+            Some(LyricSidecarTarget::SafTree(self.state.folder.clone()))
+        } else if !is_saf_url(&self.state.folder)
+            && !is_saf_url(&track.id)
+            && !self.state.folder.trim().is_empty()
+        {
+            let root = PathBuf::from(self.state.folder.trim());
+            Path::new(&track.id)
+                .starts_with(&root)
+                .then_some(LyricSidecarTarget::Folder(root))
+        } else {
+            None
+        };
         let generation = self.lyric_lookup_generation;
         let tx = self.lyric_tx.clone();
         let wake = self.wake.clone();
@@ -5045,18 +5183,16 @@ impl Backend {
             .name("lilt-local-media".into())
             .spawn(move || {
                 let outcome = lookup_local_media_worker(
-                    &source,
-                    options,
-                    &provider,
-                    &plugin_name,
+                    &gateways,
                     &title,
                     &artist,
                     &album,
                     duration_ms,
                     need_cover,
                     need_lyrics,
-                    &cache_key,
-                    saf_tree.as_deref(),
+                    need_translation,
+                    Some(&cache_key),
+                    sidecar_target.as_ref(),
                 );
                 let _ = tx.send(LyricLookupResult {
                     track_id,
@@ -5070,12 +5206,17 @@ impl Backend {
             });
         match spawned {
             Ok(_) => {
-                if need_lyrics {
+                if need_translation {
+                    self.state.lyric_note = "本地歌词缺少翻译，正在查找在线翻译…".into();
+                } else if need_lyrics {
                     self.state.lyric_note = "本地文件中没有逐行歌词，正在查找在线歌词…".into();
                 }
             }
             Err(error) => {
-                if need_lyrics {
+                if need_translation {
+                    self.state.lyric_note =
+                        format!("本地歌词缺少翻译，在线翻译查找未能启动：{error}");
+                } else if need_lyrics {
                     self.state.lyric_note =
                         format!("本地文件中没有逐行歌词，在线歌词查找未能启动：{error}");
                 }
@@ -5620,6 +5761,10 @@ impl Backend {
         if !self.state.has_current || self.state.current_online {
             return;
         }
+        self.state.lyrics_lookup_busy = false;
+        if !self.state.has_lyrics {
+            self.state.lyrics_instrumental = false;
+        }
         let current_id = self.state.current_id.clone();
         if let Some(index) = self.by_id.get(&current_id).copied() {
             let item = &self.library[index];
@@ -5642,6 +5787,7 @@ impl Backend {
             self.state.lyric_source.clear();
             self.state.current_lyric_id.clear();
             self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+            self.state.lyrics_instrumental = false;
         }
     }
 
@@ -6654,13 +6800,15 @@ impl Backend {
         }
         match lyric {
             Ok(lyric) => {
+                self.state.lyrics_lookup_busy = false;
                 if !self.state.has_lyrics {
                     self.apply_online_lyric(lyric);
                     self.sync_lyrics_forced(self.base_position_ms);
                 }
             }
             Err(message) => {
-                if !self.state.has_lyrics {
+                self.state.lyrics_lookup_busy = false;
+                if !self.state.has_lyrics && !self.state.lyrics_instrumental {
                     self.state.lyric_note = message;
                 }
             }
@@ -6922,27 +7070,30 @@ impl Backend {
     }
 
     fn favorite_gateways(&self, need_search: bool) -> Vec<OnlineGateway> {
-        let Some(index) = self.account_gateway_index() else {
-            return Vec::new();
-        };
-        let manifest = self.plugin_runtimes[index].manifest();
-        if manifest.provider.as_deref().is_none_or(str::is_empty) {
-            return Vec::new();
-        }
-        let capabilities = manifest.normalized_capabilities();
-        if !capabilities.iter().any(|item| item == "favorites") {
-            return Vec::new();
-        }
-        if manifest.has_capability(FAVORITES_AS_PLAYLISTS_CAPABILITY) {
-            // This gateway's favorites are ordinary playlist folders (for
-            // example a default favorites folder). They belong to the remote
-            // playlist group, not the separate "My Likes" view.
-            return Vec::new();
-        }
-        if need_search && !capabilities.iter().any(|item| item == "search") {
-            return Vec::new();
-        }
-        self.gateway_at(index).into_iter().collect()
+        self.plugin_runtimes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, runtime)| {
+                let manifest = runtime.manifest();
+                if manifest.provider.as_deref().is_none_or(str::is_empty) {
+                    return None;
+                }
+                let capabilities = manifest.normalized_capabilities();
+                if !capabilities.iter().any(|item| item == "favorites") {
+                    return None;
+                }
+                if manifest.has_capability(FAVORITES_AS_PLAYLISTS_CAPABILITY) {
+                    // This gateway's favorites are ordinary playlist folders
+                    // (for example a default favorites folder). They belong
+                    // to the remote playlist group, not "My Likes".
+                    return None;
+                }
+                if need_search && !capabilities.iter().any(|item| item == "search") {
+                    return None;
+                }
+                self.gateway_at(index)
+            })
+            .collect()
     }
 
     fn remote_playlist_gateways(&self) -> Vec<OnlineGateway> {
@@ -8172,6 +8323,54 @@ fn lyric_search_query(title: &str, artist: &str) -> String {
     }
 }
 
+fn local_media_gateway_order(linked_plugin: Option<&str>, plugin_ids: &[String]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(plugin_ids.len());
+    if let Some(linked_plugin) = linked_plugin
+        && let Some(index) = plugin_ids
+            .iter()
+            .position(|plugin_id| plugin_id == linked_plugin)
+    {
+        order.push(index);
+    }
+    for index in 0..plugin_ids.len() {
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
+    order
+}
+
+/// Fill missing translations on existing local lyric lines from an online
+/// lyric track. Original timestamps and text are never replaced.
+fn merge_lyric_translations(local: &mut [LyricEntry], online: &[LyricEntry]) -> bool {
+    let mut changed = false;
+    for line in local.iter_mut() {
+        if line.time_ms == 0
+            || line
+                .translation
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            continue;
+        }
+        if let Some(best) = online
+            .iter()
+            .filter(|item| item.time_ms > 0)
+            .min_by_key(|item| item.time_ms.abs_diff(line.time_ms))
+            && best.time_ms.abs_diff(line.time_ms) <= 1_000
+            && let Some(translation) = best
+                .translation
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        {
+            line.translation = Some(translation.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Search phrases for completing a local track's missing cover/lyrics, from
 /// the existing title+artist query to a title+album or title-only fallback.
 /// Gateways may rank covers and live versions above the original, so the
@@ -8624,123 +8823,227 @@ fn search_lyric_song_entry(
     ))
 }
 
+#[derive(Clone)]
+struct LocalMediaGateway {
+    source: PluginSource,
+    options: RuntimeOptions,
+    provider: String,
+    plugin_name: String,
+    linked_remote_id: Option<String>,
+}
+
+fn lyric_has_translation(lyric: &OnlineLyric) -> bool {
+    lyric.lines.iter().any(|line| {
+        line.translation
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    })
+}
+
 struct LocalMediaOutcome {
     cover: Option<PathBuf>,
     lyric: Option<Result<OnlineLyric, String>>,
 }
 
-/// Worker-side local media completion: rebuilds an isolated runtime from the
-/// package, searches the gateway once for the local track, downloads the
-/// matched cover when requested and asks `lyrics` for the matched id.
+/// Worker-side local media completion: tries the linked gateway first and
+/// falls back to the remaining enabled gateways until the requested cover or
+/// lyrics (with translation when only translation is missing) are found.
 #[allow(clippy::too_many_arguments)]
 fn lookup_local_media_worker(
-    source: &PluginSource,
-    options: RuntimeOptions,
-    provider: &str,
-    plugin_name: &str,
+    gateways: &[LocalMediaGateway],
     title: &str,
     artist: &str,
     album: &str,
     duration_ms: u64,
     need_cover: bool,
     need_lyrics: bool,
-    cache_key: &str,
-    saf_tree: Option<&str>,
+    need_translation: bool,
+    cache_key: Option<&str>,
+    sidecar_target: Option<&LyricSidecarTarget>,
 ) -> LocalMediaOutcome {
     let mut outcome = LocalMediaOutcome {
         cover: None,
         lyric: None,
     };
+    let mut last_error: Option<String> = None;
+    for gateway in gateways {
+        let part = lookup_local_media_gateway(
+            &gateway.source,
+            gateway.options.clone(),
+            &gateway.provider,
+            &gateway.plugin_name,
+            gateway.linked_remote_id.as_deref(),
+            title,
+            artist,
+            album,
+            duration_ms,
+            need_cover,
+            need_lyrics,
+            need_translation,
+            cache_key,
+            sidecar_target,
+        );
+        if outcome.cover.is_none() {
+            outcome.cover = part.cover;
+        }
+        if need_lyrics || need_translation {
+            match part.lyric {
+                Some(Ok(lyric)) => {
+                    let acceptable = need_lyrics || lyric_has_translation(&lyric);
+                    if acceptable {
+                        outcome.lyric = Some(Ok(lyric));
+                        break;
+                    }
+                    last_error = Some("在线来源没有提供翻译。".into());
+                }
+                Some(Err(error)) => last_error = Some(error),
+                None => last_error = Some("没有找到匹配的在线歌词。".into()),
+            }
+        } else {
+            break;
+        }
+    }
+    if (need_lyrics || need_translation) && outcome.lyric.is_none() {
+        outcome.lyric = Some(Err(
+            last_error.unwrap_or_else(|| "没有找到匹配的在线歌词。".into())
+        ));
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_local_media_gateway(
+    source: &PluginSource,
+    options: RuntimeOptions,
+    provider: &str,
+    plugin_name: &str,
+    linked_remote_id: Option<&str>,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+    need_cover: bool,
+    need_lyrics: bool,
+    need_translation: bool,
+    cache_key: Option<&str>,
+    sidecar_target: Option<&LyricSidecarTarget>,
+) -> LocalMediaOutcome {
+    let mut outcome = LocalMediaOutcome {
+        cover: None,
+        lyric: None,
+    };
+    let wants_lyrics = need_lyrics || need_translation;
     let mut runtime = match PluginRuntime::with_options(source, options) {
         Ok(runtime) => runtime,
         Err(error) => {
-            if need_lyrics {
+            if wants_lyrics {
                 outcome.lyric = Some(Err(format!("无法加载在线歌词插件：{error}")));
             }
             return outcome;
         }
     };
     let title = title.trim();
-    let queries = local_media_search_queries(title, artist, album);
-    if queries.is_empty() {
-        if need_lyrics {
-            outcome.lyric = Some(Err("歌曲缺少可用于在线搜索的歌名。".into()));
-        }
-        return outcome;
-    }
-    let mut entry = match search_lyric_song_entry(
-        &mut runtime,
-        provider,
-        &queries[0],
-        title,
-        artist,
-        album,
-        duration_ms,
-    ) {
-        Ok(entry) => entry,
-        Err(error) => {
-            if need_lyrics {
-                outcome.lyric = Some(Err(error));
+    let linked_remote_id = linked_remote_id.map(str::trim).filter(|id| !id.is_empty());
+    let mut entry = None;
+    let mut search_error: Option<String> = None;
+    if need_cover || (wants_lyrics && linked_remote_id.is_none()) {
+        let queries = local_media_search_queries(title, artist, album);
+        if queries.is_empty() {
+            if linked_remote_id.is_none() {
+                if wants_lyrics {
+                    outcome.lyric = Some(Err("歌曲缺少可用于在线搜索的歌名。".into()));
+                }
+                return outcome;
             }
+        } else {
+            match search_lyric_song_entry(
+                &mut runtime,
+                provider,
+                &queries[0],
+                title,
+                artist,
+                album,
+                duration_ms,
+            ) {
+                Ok(found) => entry = found,
+                Err(error) => search_error = Some(error),
+            }
+            for query in queries.iter().skip(1) {
+                if entry.is_some() {
+                    break;
+                }
+                entry = search_lyric_song_entry(
+                    &mut runtime,
+                    provider,
+                    query,
+                    title,
+                    artist,
+                    album,
+                    duration_ms,
+                )
+                .unwrap_or(None);
+            }
+            if let Some(found) = &entry
+                && need_cover
+                && let Some(url) = entry_cover_url(found)
+                && let Ok(bytes) = runtime.download_media(&url, BTreeMap::new(), 4 * 1024 * 1024)
+                && let Some(cache_key) = cache_key
+            {
+                outcome.cover = save_local_online_cover(cache_key, &bytes);
+            }
+        }
+    }
+    if wants_lyrics {
+        let remote_id = linked_remote_id.map(str::to_string).or_else(|| {
+            entry
+                .as_ref()
+                .and_then(|entry| entry.get("id").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        });
+        let Some(remote_id) = remote_id else {
+            outcome.lyric = Some(Err(
+                search_error.unwrap_or_else(|| "没有找到匹配的在线歌词。".into())
+            ));
             return outcome;
-        }
-    };
-    for query in queries.iter().skip(1) {
-        if entry.is_some() {
-            break;
-        }
-        entry = search_lyric_song_entry(
-            &mut runtime,
-            provider,
-            query,
-            title,
-            artist,
-            album,
-            duration_ms,
-        )
-        .unwrap_or(None);
-    }
-    let Some(entry) = entry else {
-        if need_lyrics {
-            outcome.lyric = Some(Err("没有找到匹配的在线歌词。".into()));
-        }
-        return outcome;
-    };
-    let remote_id = entry
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if need_cover
-        && let Some(url) = entry_cover_url(&entry)
-        && let Ok(bytes) = runtime.download_media(&url, BTreeMap::new(), 4 * 1024 * 1024)
-    {
-        outcome.cover = save_local_online_cover(cache_key, &bytes);
-    }
-    if need_lyrics {
+        };
         let result = (|| -> Result<OnlineLyric, String> {
-            if remote_id.is_empty() {
-                return Err("在线来源没有返回歌曲 ID。".into());
-            }
             let lyrics = retry_gateway_call(|| runtime.lyrics(provider, &remote_id), thread::sleep)
                 .map_err(local_media_lyrics_failure_message)?;
-            let lines = parse_online_lyrics_value(&lyrics);
-            if lines.is_empty() {
-                return Err("在线来源没有提供逐行歌词。".into());
-            }
+            let (lines, instrumental) = interpret_online_lyrics(&lyrics)?;
             Ok(OnlineLyric {
                 lines,
                 source: format!("在线来源 · {plugin_name}"),
-                note: format!("歌词由已启用的插件 {plugin_name} 在线提供。"),
+                note: if instrumental {
+                    format!("{plugin_name} 标记这首歌为纯音乐，没有歌词。")
+                } else {
+                    format!("歌词由已启用的插件 {plugin_name} 在线提供。")
+                },
+                instrumental,
             })
         })();
-        if let Ok(lyric) = &result {
-            save_local_online_lyric(cache_key, lyric);
-            if let Some(tree_uri) = saf_tree {
+        if let Ok(lyric) = &result
+            && (need_lyrics || lyric_has_translation(lyric))
+        {
+            if let Some(cache_key) = cache_key {
+                save_local_online_lyric(cache_key, lyric);
+            }
+            if let Some(target) = sidecar_target {
                 let lrc = lyric_entries_to_lrc(&lyric.lines);
                 let lrc_name = local_lyric_file_name(title, artist);
-                let _ = export_saf_lyrics(tree_uri, &lrc_name, &lrc);
+                match target {
+                    LyricSidecarTarget::SafTree(tree_uri) => {
+                        let _ = export_saf_lyrics(tree_uri, &lrc_name, &lrc);
+                    }
+                    LyricSidecarTarget::Folder(root) => {
+                        let _ = write_lyric_file_in_folder(
+                            &root.join(SAF_LYRICS_FOLDER_NAME),
+                            &lrc_name,
+                            &lrc,
+                        );
+                    }
+                }
             }
         }
         outcome.lyric = Some(result);
@@ -10014,16 +10317,233 @@ fn unique_download_path(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
     candidate
 }
 
-fn write_download_lyric_sidecar(audio_path: &Path, lyrics: &str) -> Result<(), String> {
-    let path = audio_path.with_extension("lrc");
+/// Write a lyric sidecar into a `Lyrics/` folder. Like Android's SAF export,
+/// an existing file with the same name is kept as is.
+fn write_lyric_file_in_folder(
+    lyrics_dir: &Path,
+    file_name: &str,
+    lyrics: &str,
+) -> Result<(), String> {
+    if lyrics.trim().is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(lyrics_dir).map_err(|error| format!("无法创建歌词文件夹：{error}"))?;
+    let path = lyrics_dir.join(file_name);
+    if path.exists() {
+        return Ok(());
+    }
     let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_extension(format!("lrc.tmp-{nonce}"));
+    let temp = lyrics_dir.join(format!(".{file_name}.tmp-{nonce}"));
     fs::write(&temp, lyrics.as_bytes()).map_err(|error| format!("写入歌词文件失败：{error}"))?;
     if stream_cache::atomic_replace(&temp, &path).is_err() {
         let _ = fs::remove_file(&temp);
         return Err("保存歌词文件失败".into());
     }
     Ok(())
+}
+
+/// The `Lyrics/` folder that belongs to a `Sulafat Download/` folder.
+fn download_lyrics_dir(download_dir: &Path) -> PathBuf {
+    download_dir
+        .parent()
+        .unwrap_or(download_dir)
+        .join(SAF_LYRICS_FOLDER_NAME)
+}
+
+fn numbered_target_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, suffix) = match name.rsplit_once('.') {
+        Some((stem, suffix)) if !stem.is_empty() && !suffix.is_empty() => (stem, Some(suffix)),
+        _ => (name, None),
+    };
+    let mut index = 2u32;
+    loop {
+        let file_name = match suffix {
+            Some(suffix) => format!("{stem} ({index}).{suffix}"),
+            None => format!("{stem} ({index})"),
+        };
+        let candidate = dir.join(file_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn files_identical(left: &Path, right: &Path) -> bool {
+    match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(a), Ok(b)) if a.len() == b.len() => fs::read(left).ok() == fs::read(right).ok(),
+        _ => false,
+    }
+}
+
+/// Move a legacy file into a category folder without replacing an existing
+/// file: identical content is dropped, different content gets a numbered name.
+fn move_legacy_file(source: &Path, target_dir: &Path) -> Option<PathBuf> {
+    let name = source.file_name()?.to_str()?.to_string();
+    let mut target = target_dir.join(&name);
+    if target.exists() {
+        if files_identical(source, &target) {
+            let _ = fs::remove_file(source);
+            return Some(target);
+        }
+        target = numbered_target_path(target_dir, &name);
+    }
+    if fs::rename(source, &target).is_ok() {
+        return Some(target);
+    }
+    if fs::copy(source, &target).is_ok() {
+        let _ = fs::remove_file(source);
+        return Some(target);
+    }
+    None
+}
+
+/// Fold the legacy `Sulafat Downloads/` folder into the current desktop
+/// layout: audio and other files go to `Sulafat Download/`, `.lrc` sidecars
+/// go to `Lyrics/`. Nothing is overwritten and the legacy folder is removed
+/// only once it is empty.
+fn migrate_legacy_local_downloads(root: &Path) {
+    let legacy = root.join(LEGACY_DOWNLOAD_FOLDER_NAME);
+    if !legacy.is_dir() {
+        return;
+    }
+    let download_dir = root.join(DOWNLOAD_FOLDER_NAME);
+    let lyrics_dir = root.join(SAF_LYRICS_FOLDER_NAME);
+    let mut files: Vec<PathBuf> = WalkDir::new(&legacy)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
+    files.sort();
+    for file in files {
+        let is_lyric = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lrc"));
+        let target_dir = if is_lyric { &lyrics_dir } else { &download_dir };
+        let _ = fs::create_dir_all(target_dir);
+        let _ = move_legacy_file(&file, target_dir);
+    }
+    for entry in WalkDir::new(&legacy)
+        .follow_links(false)
+        .contents_first(true)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_dir() {
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
+    let empty = fs::read_dir(&legacy)
+        .map(|mut dir| dir.next().is_none())
+        .unwrap_or(false);
+    if empty {
+        let _ = fs::remove_dir(&legacy);
+    }
+}
+
+/// Create the same category folders Android's SAF layout uses under a desktop
+/// library root and fold the legacy download folder into them.
+fn ensure_local_layout(root: &Path) {
+    for name in SAF_LAYOUT_DIRS {
+        let _ = fs::create_dir_all(root.join(name));
+    }
+    migrate_legacy_local_downloads(root);
+}
+
+fn push_unique_lrc(candidates: &mut Vec<String>, name: String) {
+    let key = name.to_lowercase();
+    if !candidates
+        .iter()
+        .any(|existing| existing.to_lowercase() == key)
+    {
+        candidates.push(name);
+    }
+}
+
+/// `Song (2)` → `Song`; the numbering used by duplicated downloads.
+fn strip_numbered_copy_suffix(stem: &str) -> Option<&str> {
+    let rest = stem.strip_suffix(')')?;
+    let open = rest.rfind(" (")?;
+    let number = &rest[open + 2..];
+    if number.is_empty()
+        || number == "0"
+        || number == "1"
+        || !number.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let base = rest[..open].trim_end();
+    (!base.is_empty()).then_some(base)
+}
+
+/// File names a lyric in the library's `Lyrics/` folder may use for a track:
+/// the audio file stem, its un-numbered stem, and the metadata-derived
+/// `歌手 - 歌名.lrc` written by the online lyric completion.
+fn lyrics_candidate_names(title: &str, artist: &str, file_stem: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    push_unique_lrc(&mut candidates, format!("{file_stem}.lrc"));
+    if let Some(base) = strip_numbered_copy_suffix(file_stem) {
+        push_unique_lrc(&mut candidates, format!("{base}.lrc"));
+    }
+    push_unique_lrc(&mut candidates, local_lyric_file_name(title, artist));
+    candidates
+}
+
+fn lyrics_folder_files(dir: &Path) -> HashMap<String, PathBuf> {
+    let mut files = HashMap::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lrc"))
+            {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            files.entry(name.to_lowercase()).or_insert(path);
+        }
+    }
+    files
+}
+
+fn apply_lyrics_folder_sidecars_local(root: &Path, tracks: &mut [ScannedTrack]) {
+    let lyrics = lyrics_folder_files(&root.join(SAF_LYRICS_FOLDER_NAME));
+    if lyrics.is_empty() {
+        return;
+    }
+    for track in tracks.iter_mut().filter(|track| track.lyrics.is_empty()) {
+        let stem = Path::new(&track.track.id)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+            .to_string();
+        for candidate in lyrics_candidate_names(&track.track.title, &track.track.artist, &stem) {
+            let Some(path) = lyrics.get(&candidate.to_lowercase()) else {
+                continue;
+            };
+            let lines = fs::read(path)
+                .ok()
+                .map(|bytes| parse_lrc(&decode_text(&bytes)))
+                .unwrap_or_default();
+            if !lines.is_empty() {
+                track.lyrics = lines;
+                track.lyric_source = "Lyrics 文件夹".into();
+                break;
+            }
+        }
+    }
 }
 
 fn clean_download_tag_text(value: Option<&str>, unknown: &[&str]) -> Option<String> {
@@ -10107,30 +10627,26 @@ fn download_lyrics_text(value: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .trim();
+    let translation = entry
+        .get("translation")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !translation.is_empty() {
+        let lines = parse_online_lyrics_value(entry);
+        let merged = lyric_entries_to_lrc(&lines);
+        let merged = merged.trim_end_matches('\n');
+        if !merged.is_empty() {
+            return Some(merged.to_string());
+        }
+    }
     if !lrc.is_empty() {
         return Some(lrc.to_string());
     }
     let lines = parse_online_lyrics_value(entry);
-    if lines.is_empty() {
-        return None;
-    }
-    let text = lines
-        .iter()
-        .map(|line| {
-            if line.time_ms > 0 {
-                format!(
-                    "{}{}",
-                    format_lrc_timestamp(line.time_ms),
-                    line.text.trim_end()
-                )
-            } else {
-                line.text.trim().to_string()
-            }
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    (!text.is_empty()).then_some(text)
+    let text = lyric_entries_to_lrc(&lines);
+    let text = text.trim_end_matches('\n');
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn gateway_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
@@ -10304,19 +10820,32 @@ fn enrich_download_file(
 fn lyric_entries_to_lrc(lines: &[LyricEntry]) -> String {
     let mut out = String::new();
     for line in lines {
-        let text = line.text.trim_end();
-        if text.trim().is_empty() {
-            continue;
+        append_lrc_line(&mut out, line.time_ms, &line.text);
+        if line.time_ms > 0
+            && let Some(translation) = line
+                .translation
+                .as_deref()
+                .map(str::trim)
+                .filter(|translation| !translation.is_empty())
+        {
+            append_lrc_line(&mut out, line.time_ms, translation);
         }
-        if line.time_ms > 0 {
-            out.push_str(&format_lrc_timestamp(line.time_ms));
-            out.push_str(text);
-        } else {
-            out.push_str(text.trim());
-        }
-        out.push('\n');
     }
     out
+}
+
+fn append_lrc_line(out: &mut String, time_ms: u64, text: &str) {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return;
+    }
+    if time_ms > 0 {
+        out.push_str(&format_lrc_timestamp(time_ms));
+        out.push_str(text);
+    } else {
+        out.push_str(text.trim());
+    }
+    out.push('\n');
 }
 
 fn local_lyric_file_name(title: &str, artist: &str) -> String {
@@ -10541,13 +11070,16 @@ fn run_online_download_worker(
                 return Err("无法保存下载文件".into());
             }
             let mut warning = enrichment.warning;
-            if let Some(lyrics) = enrichment.lyrics.as_deref()
-                && let Err(error) = write_download_lyric_sidecar(&path, lyrics)
-            {
-                warning = Some(match warning {
-                    Some(existing) => format!("{existing}；{error}"),
-                    None => error,
-                });
+            if let Some(lyrics) = enrichment.lyrics.as_deref() {
+                let lyrics_name = format!("{stem}.lrc");
+                if let Err(error) =
+                    write_lyric_file_in_folder(&download_lyrics_dir(dir), &lyrics_name, lyrics)
+                {
+                    warning = Some(match warning {
+                        Some(existing) => format!("{existing}；{error}"),
+                        None => error,
+                    });
+                }
             }
             let label = path.display().to_string();
             Ok(OnlineDownloadOutcome {
@@ -11641,14 +12173,16 @@ fn online_fetch_media_worker(
             thread::sleep,
         )
         .map_err(local_media_lyrics_failure_message)?;
-        let lines = parse_online_lyrics_value(&value);
-        if lines.is_empty() {
-            return Err("在线来源没有提供逐行歌词。".into());
-        }
+        let (lines, instrumental) = interpret_online_lyrics(&value)?;
         Ok(OnlineLyric {
             lines,
             source: format!("在线来源 · {lyric_name}"),
-            note: format!("歌词由已启用的插件 {lyric_name} 提供。"),
+            note: if instrumental {
+                format!("{lyric_name} 标记这首歌为纯音乐，没有歌词。")
+            } else {
+                format!("歌词由已启用的插件 {lyric_name} 提供。")
+            },
+            instrumental,
         })
     })();
     OnlineMediaOutcome {
@@ -12265,6 +12799,199 @@ mod native_window {
     }
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
+mod native_shell {
+    use std::ffi::c_void;
+
+    type Hkey = *mut c_void;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const RRF_RT_REG_SZ: u32 = 0x0002;
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0;
+    const SHCNF_FLUSH: u32 = 0x1000;
+    const PROG_ID: &str = "dev.lilt.player.file";
+    const THUMBNAIL_PROVIDER: &str = "{9DBD2C50-62AD-11D0-B806-00C04FD706EC}";
+    const THUMBNAIL_INTERFACE: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
+    const EXTRACT_IMAGE_INTERFACE: &str = "{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            desired: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            desired: u32,
+            security: *mut c_void,
+            result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: Hkey,
+            name: *const u16,
+            reserved: u32,
+            kind: u32,
+            data: *const u8,
+            size: u32,
+        ) -> i32;
+        fn RegGetValueW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
+    }
+
+    fn current_user() -> Hkey {
+        0x8000_0001usize as Hkey
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_value(sub_key: &str, name: Option<&str>) -> Option<String> {
+        let sub_key = wide(sub_key);
+        let name = name.map(wide);
+        let name = name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                current_user(),
+                sub_key.as_ptr(),
+                name,
+                RRF_RT_REG_SZ,
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if status != 0 || size < 2 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+        let status = unsafe {
+            RegGetValueW(
+                current_user(),
+                sub_key.as_ptr(),
+                name,
+                RRF_RT_REG_SZ,
+                &mut kind,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+
+    fn write_value(sub_key: &str, name: Option<&str>, value: &str) -> bool {
+        let sub_key = wide(sub_key);
+        let mut key: Hkey = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                current_user(),
+                sub_key.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null_mut(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        let name = name.map(wide);
+        let name = name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+        let data = wide(value);
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                name,
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        unsafe {
+            RegCloseKey(key);
+        }
+        status == 0
+    }
+
+    /// Make Explorer's album-art thumbnail handler available to files whose
+    /// default app is the per-user ProgID registered by our installer. Only
+    /// this application's ProgID is touched; the user's default app choice
+    /// stays untouched.
+    pub fn register_audio_thumbnail_handler() {
+        let base = format!("Software\\Classes\\{PROG_ID}");
+        let base_wide = wide(&base);
+        let mut key: Hkey = std::ptr::null_mut();
+        let status =
+            unsafe { RegOpenKeyExW(current_user(), base_wide.as_ptr(), 0, KEY_READ, &mut key) };
+        if status != 0 {
+            return;
+        }
+        unsafe {
+            RegCloseKey(key);
+        }
+        let mut changed = false;
+        for interface in [THUMBNAIL_INTERFACE, EXTRACT_IMAGE_INTERFACE] {
+            let key = format!("{base}\\ShellEx\\{interface}");
+            if read_value(&key, None).as_deref() != Some(THUMBNAIL_PROVIDER)
+                && write_value(&key, None, THUMBNAIL_PROVIDER)
+            {
+                changed = true;
+            }
+        }
+        if read_value(&base, Some("PerceivedType")).as_deref() != Some("audio")
+            && write_value(&base, Some("PerceivedType"), "audio")
+        {
+            changed = true;
+        }
+        if changed {
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_ASSOCCHANGED,
+                    SHCNF_IDLIST | SHCNF_FLUSH,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+}
+
 fn main_window_signature() -> (bool, bool, bool, bool) {
     (
         bern::window::is_open("main"),
@@ -12521,14 +13248,26 @@ impl lilt::Engine for Backend {
                     Ok(lyric) => {
                         self.lyric_cache
                             .insert(result.track_id.clone(), lyric.clone());
-                        if is_current && !self.state.has_lyrics {
-                            self.apply_online_lyric(lyric);
-                            self.sync_lyrics_forced(self.base_position_ms);
+                        if is_current {
+                            self.state.lyrics_lookup_busy = false;
+                            if !self.state.has_lyrics {
+                                self.apply_online_lyric(lyric);
+                                self.sync_lyrics_forced(self.base_position_ms);
+                            } else if !self.state.has_lyrics_translation
+                                && merge_lyric_translations(&mut self.current_lyrics, &lyric.lines)
+                            {
+                                self.state.lyric_note = lyric.note.clone();
+                                self.refresh_lyric_flags();
+                                self.sync_lyrics_forced(self.base_position_ms);
+                            }
                         }
                     }
                     Err(message) => {
-                        if is_current && !self.state.has_lyrics {
-                            self.state.lyric_note = message;
+                        if is_current {
+                            self.state.lyrics_lookup_busy = false;
+                            if !self.state.has_lyrics && !self.state.lyrics_instrumental {
+                                self.state.lyric_note = message;
+                            }
                         }
                     }
                 }
@@ -12955,6 +13694,102 @@ impl lilt::Commands for Backend {
         if trashed == 0 && !failed.is_empty() {
             return Err(CommandError::new("trash_failed", note));
         }
+        Ok(())
+    }
+
+    fn reveal_track_file(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let Some(index) = self.by_id.get(&id).copied() else {
+            return Err(CommandError::new("unknown_track", "没有找到这首歌"));
+        };
+        let track = self.library[index].track.clone();
+        let Some(path) = local_file_path(&track.id) else {
+            let message = "只有本地文件可以在资源管理器中打开。".to_string();
+            self.state.feedback = message.clone();
+            return Err(CommandError::new("not_local_file", message));
+        };
+        if !path.is_file() {
+            let message = "本地文件不存在，可能已被移动。".to_string();
+            self.state.feedback = message.clone();
+            return Err(CommandError::new("file_missing", message));
+        }
+        match bern::platform::reveal_path(&path) {
+            Ok(()) => {
+                self.state.feedback = format!("已在资源管理器中显示“{}”。", track.title);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("无法在资源管理器中打开：{}", error.message);
+                self.state.feedback = message.clone();
+                Err(CommandError::new("reveal_failed", message))
+            }
+        }
+    }
+
+    fn delete_track_file(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let Some(index) = self.by_id.get(&id).copied() else {
+            return Err(CommandError::new("unknown_track", "没有找到这首歌"));
+        };
+        let track = self.library[index].track.clone();
+        let Some(path) = local_file_path(&track.id) else {
+            let message = "只有本地文件可以移入系统回收站。".to_string();
+            self.state.feedback = message.clone();
+            return Err(CommandError::new("not_local_file", message));
+        };
+        if !path.is_file() {
+            let message = "本地文件不存在，可能已被移动。".to_string();
+            self.state.feedback = message.clone();
+            return Err(CommandError::new("file_missing", message));
+        }
+        if let Err(error) = trash::move_to_trash(&path) {
+            let message = format!("无法移入回收站：{error}");
+            self.state.feedback = message.clone();
+            return Err(CommandError::new("trash_failed", message));
+        }
+        let positions: Vec<i64> = self
+            .queue
+            .items()
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.id == track.id)
+            .map(|(position, _)| position as i64)
+            .collect();
+        self.library.retain(|item| item.track.id != track.id);
+        self.opened_tracks.retain(|item| item.track.id != track.id);
+        self.by_id = self
+            .library
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.track.id.clone(), index))
+            .collect();
+        self.favorites.remove(&track.id);
+        self.persist.favorites = self.favorites.iter().cloned().collect();
+        self.persist.favorite_time.remove(&track.id);
+        self.persist.local_online_links.remove(&track.id);
+        self.persist.added_at.remove(&track.id);
+        self.lyric_cache.remove(&track.id);
+        self.save_persist();
+        for position in positions.into_iter().rev() {
+            self.remove_queue_at(position)?;
+        }
+        if self.state.has_current && self.state.current_id == track.id {
+            self.release_current_audio_lease();
+            self.cancel_active_online_stream();
+            self.current_audio_path = None;
+            self.online_play_generation = self.online_play_generation.wrapping_add(1);
+            self.queue.stop();
+            if let Some(audio) = &self.audio {
+                let _ = audio.stop();
+            }
+            self.state.has_current = false;
+            self.state.playing = false;
+        }
+        self.save_queue_state(false);
+        self.state.current_favorite = self.is_favorite_for_track(&self.state.current_id);
+        self.refresh_duplicates();
+        self.rebuild_view();
+        self.state.feedback = format!("已将“{}”移入回收站。", track.title);
         Ok(())
     }
 
@@ -14783,6 +15618,7 @@ fn fill_scanned(
 }
 
 fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
+    ensure_local_layout(root);
     let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = match entry {
@@ -14813,10 +15649,12 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
         .clamp(1, 4)
         .min(files.len().max(1));
     if workers <= 1 {
-        return Ok(files
+        let mut tracks: Vec<ScannedTrack> = files
             .iter()
             .map(|(path, ext, size)| scan_local_file(path, ext, *size, &duplicate_sizes))
-            .collect());
+            .collect();
+        apply_lyrics_folder_sidecars_local(root, &mut tracks);
+        return Ok(tracks);
     }
     let chunk_size = files.len().div_ceil(workers);
     let mut parts: Vec<Vec<(usize, ScannedTrack)>> = Vec::new();
@@ -14846,7 +15684,9 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
     });
     let mut indexed: Vec<(usize, ScannedTrack)> = parts.into_iter().flatten().collect();
     indexed.sort_by_key(|(index, _)| *index);
-    Ok(indexed.into_iter().map(|(_, track)| track).collect())
+    let mut tracks: Vec<ScannedTrack> = indexed.into_iter().map(|(_, track)| track).collect();
+    apply_lyrics_folder_sidecars_local(root, &mut tracks);
+    Ok(tracks)
 }
 
 fn colliding_sizes(sizes: impl Iterator<Item = u64>) -> HashSet<u64> {
@@ -14925,6 +15765,8 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         }
     })?;
     let mut lrc_by_path: HashMap<String, String> = HashMap::new();
+    let mut lyrics_folder: HashMap<String, String> = HashMap::new();
+    let lyrics_prefix = format!("{SAF_LYRICS_FOLDER_NAME}/");
     let mut audio: Vec<(String, String, String, String, u64)> = Vec::new();
     for entry in entries {
         if entry.folder {
@@ -14935,6 +15777,13 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         };
         let ext = ext.to_ascii_lowercase();
         if ext == "lrc" {
+            if let Some(name) = entry.path.strip_prefix(&lyrics_prefix)
+                && !name.contains('/')
+            {
+                lyrics_folder
+                    .entry(name.to_lowercase())
+                    .or_insert(entry.url.clone());
+            }
             lrc_by_path.insert(entry.path.to_lowercase(), entry.url);
         } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
             audio.push((entry.url, entry.path, entry.name, ext, entry.size));
@@ -14953,6 +15802,21 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         .to_lowercase();
         let lrc_url = lrc_by_path.get(&lrc_key).map(String::as_str);
         let mut scanned = scan_saf_one(&url, &name, &ext, lrc_url);
+        if scanned.lyrics.is_empty() {
+            let file_stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&name);
+            for candidate in
+                lyrics_candidate_names(&scanned.track.title, &scanned.track.artist, file_stem)
+            {
+                let Some(lrc_url) = lyrics_folder.get(&candidate.to_lowercase()) else {
+                    continue;
+                };
+                if let Some(lines) = read_saf_lrc(lrc_url) {
+                    scanned.lyrics = lines;
+                    scanned.lyric_source = "Lyrics 文件夹".into();
+                    break;
+                }
+            }
+        }
         scanned.file_size = size;
         if duplicate_sizes.contains(&size) {
             scanned.content_hash = hash_saf_sha256(&url).unwrap_or_default();
@@ -15473,22 +16337,47 @@ fn parse_online_lyrics(text: &str) -> Vec<LyricEntry> {
         .collect()
 }
 
-fn parse_online_lyrics_value(value: &serde_json::Value) -> Vec<LyricEntry> {
-    let entry = if value.get("lrc").is_some()
-        || value.get("wordByWord").is_some()
-        || value.get("translation").is_some()
-    {
-        Some(value)
-    } else {
-        value.as_array().and_then(|items| {
-            items.iter().find(|item| {
-                item.get("lrc").is_some()
-                    || item.get("wordByWord").is_some()
-                    || item.get("translation").is_some()
-            })
-        })
+fn selected_online_lyric_candidate(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    let has_lyric_content = |item: &serde_json::Value| {
+        item.get("lrc").is_some()
+            || item.get("wordByWord").is_some()
+            || item.get("translation").is_some()
     };
-    let Some(entry) = entry else {
+    let is_candidate =
+        |item: &serde_json::Value| has_lyric_content(item) || item.get("pureMusic").is_some();
+    if value.is_object() {
+        return is_candidate(value).then_some(value);
+    }
+    let items = value.as_array()?;
+    items
+        .iter()
+        .find(|item| has_lyric_content(item))
+        .or_else(|| items.iter().find(|item| is_candidate(item)))
+}
+
+/// Whether the selected lyric candidate explicitly marks the track as pure
+/// music (Lazer Lua API key `pureMusic`).
+fn online_lyrics_are_pure_music(value: &serde_json::Value) -> bool {
+    selected_online_lyric_candidate(value)
+        .and_then(|item| item.get("pureMusic"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Turn a Lua `lyrics` result into lines or an explicit pure-music marker.
+fn interpret_online_lyrics(value: &serde_json::Value) -> Result<(Vec<LyricEntry>, bool), String> {
+    let lines = parse_online_lyrics_value(value);
+    if !lines.is_empty() {
+        return Ok((lines, false));
+    }
+    if online_lyrics_are_pure_music(value) {
+        return Ok((Vec::new(), true));
+    }
+    Err("在线来源没有提供逐行歌词。".into())
+}
+
+fn parse_online_lyrics_value(value: &serde_json::Value) -> Vec<LyricEntry> {
+    let Some(entry) = selected_online_lyric_candidate(value) else {
         return Vec::new();
     };
     let yrc = entry
@@ -16113,6 +17002,56 @@ fn decode_jpeg(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
 mod tests {
     use super::*;
 
+    fn local_media_test_gateway(
+        name: &str,
+        provider: &str,
+        capabilities: &str,
+        entry: &str,
+        linked_remote_id: Option<&str>,
+    ) -> (LocalMediaGateway, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-local-gateway-{name}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{
+                    "id": "test.{name}",
+                    "name": "Local media test {name}",
+                    "version": "0.1.0",
+                    "apiVersion": 1,
+                    "type": "gateway",
+                    "provider": "{provider}",
+                    "entry": "entry.lua",
+                    "capabilities": {capabilities},
+                    "permissions": {{
+                        "network": [],
+                        "media": [],
+                        "storage": false,
+                        "filesystem": false,
+                        "data": []
+                    }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("entry.lua"), entry).unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        (
+            LocalMediaGateway {
+                source,
+                options: RuntimeOptions::default(),
+                provider: provider.to_string(),
+                plugin_name: name.to_string(),
+                linked_remote_id: linked_remote_id.map(str::to_string),
+            },
+            dir,
+        )
+    }
+
     #[test]
     fn folder_label_decodes_saf_tree_and_document_uris() {
         assert_eq!(
@@ -16272,6 +17211,31 @@ mod tests {
         assert_eq!(tracks[0].lyrics.len(), 1);
         assert_eq!(tracks[0].lyrics[0].text, "Hello");
         assert_eq!(tracks[0].lyric_source, "同名 LRC");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saf_scan_reads_lyrics_category_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-saf-lyrics-folder-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("Sulafat Download")).unwrap();
+        fs::create_dir_all(dir.join("Lyrics")).unwrap();
+        let wav = dir.join("Sulafat Download").join("Artist - Song.wav");
+        write_test_wav(&wav);
+        fs::write(
+            dir.join("Lyrics").join("Artist - Song.lrc"),
+            "[00:01.00]Hello\n",
+        )
+        .unwrap();
+        let root_url = bern::resources::file_url(&dir);
+        let tracks = scan_saf_folder(&root_url).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].lyrics.len(), 1);
+        assert_eq!(tracks[0].lyrics[0].text, "Hello");
+        assert_eq!(tracks[0].lyric_source, "Lyrics 文件夹");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -16856,6 +17820,308 @@ mod tests {
         .expect("the original result on a later page should win");
         assert_eq!(entry["id"], "original");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_media_gateway_order_prefers_the_linked_plugin() {
+        let ids = vec![
+            "first".to_string(),
+            "linked".to_string(),
+            "third".to_string(),
+        ];
+        assert_eq!(
+            local_media_gateway_order(Some("linked"), &ids),
+            vec![1, 0, 2]
+        );
+        assert_eq!(local_media_gateway_order(None, &ids), vec![0, 1, 2]);
+        assert_eq!(
+            local_media_gateway_order(Some("missing"), &ids),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn lyric_translation_merge_fills_missing_only_by_timestamp() {
+        let mut local = vec![
+            LyricEntry {
+                time_ms: 1_000,
+                text: "Hello".into(),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 3_000,
+                text: "World".into(),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 5_000,
+                text: "Keep".into(),
+                translation: Some("已有翻译".into()),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 9_000,
+                text: "Too far".into(),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 0,
+                text: "Untimed".into(),
+                ..LyricEntry::default()
+            },
+        ];
+        let online = vec![
+            LyricEntry {
+                time_ms: 1_050,
+                text: "Hello".into(),
+                translation: Some("你好".into()),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 3_100,
+                text: "World".into(),
+                translation: Some("世界".into()),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 5_000,
+                text: "Keep".into(),
+                translation: Some("新翻译".into()),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 7_000,
+                text: "Too far".into(),
+                translation: Some("无法对齐".into()),
+                ..LyricEntry::default()
+            },
+        ];
+        assert!(merge_lyric_translations(&mut local, &online));
+        assert_eq!(local[0].text, "Hello");
+        assert_eq!(local[0].translation.as_deref(), Some("你好"));
+        assert_eq!(local[1].translation.as_deref(), Some("世界"));
+        assert_eq!(local[2].translation.as_deref(), Some("已有翻译"));
+        assert_eq!(local[3].translation, None);
+        assert_eq!(local[4].translation, None);
+        assert!(!merge_lyric_translations(&mut local, &online));
+    }
+
+    #[test]
+    fn lyric_entries_to_lrc_writes_translation_at_the_same_timestamp() {
+        let lines = vec![
+            LyricEntry {
+                time_ms: 1_000,
+                text: "Hello".into(),
+                translation: Some("你好".into()),
+                ..LyricEntry::default()
+            },
+            LyricEntry {
+                time_ms: 2_000,
+                text: "World".into(),
+                ..LyricEntry::default()
+            },
+        ];
+        let lrc = lyric_entries_to_lrc(&lines);
+        assert_eq!(lrc, "[00:01.000]Hello\n[00:01.000]你好\n[00:02.000]World\n");
+        let parsed = parse_online_lyrics_value(&serde_json::json!({ "lrc": lrc }));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "Hello");
+        assert_eq!(parsed[0].translation.as_deref(), Some("你好"));
+        assert_eq!(parsed[1].text, "World");
+        assert_eq!(parsed[1].translation, None);
+    }
+
+    #[test]
+    fn local_media_lookup_uses_linked_gateway_without_searching() {
+        let (gateway, dir) = local_media_test_gateway(
+            "linked",
+            "linked",
+            r#"["lyrics"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "lyrics" then
+                        if args.platform ~= "linked" or args.id ~= "42" then
+                            return { error = { reason = "wrong linked target" } }
+                        end
+                        return { { synced = true, lrc = "[00:01.00]Original line", translation = "[00:01.00]Translated line" } }
+                    end
+                    return { error = { reason = "unexpected operation " .. tostring(operation) } }
+                end,
+            }"#,
+            Some("42"),
+        );
+        let outcome = lookup_local_media_worker(
+            &[gateway],
+            "Song",
+            "Artist",
+            "Album",
+            200_000,
+            false,
+            true,
+            false,
+            None,
+            None,
+        );
+        let lyric = outcome.lyric.unwrap().unwrap();
+        assert_eq!(lyric.lines[0].text, "Original line");
+        assert_eq!(
+            lyric.lines[0].translation.as_deref(),
+            Some("Translated line")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn online_lyrics_pure_music_marker_is_distinct_from_missing() {
+        let (lines, instrumental) =
+            interpret_online_lyrics(&serde_json::json!([{ "pureMusic": true }])).unwrap();
+        assert!(lines.is_empty());
+        assert!(instrumental);
+        assert!(online_lyrics_are_pure_music(
+            &serde_json::json!({ "pureMusic": true })
+        ));
+        assert!(!online_lyrics_are_pure_music(
+            &serde_json::json!([{ "lrc": "[00:01.00]Lyrics" }])
+        ));
+        let (lines, instrumental) =
+            interpret_online_lyrics(&serde_json::json!([{ "lrc": "[00:01.00]Lyrics" }])).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(!instrumental);
+        assert!(interpret_online_lyrics(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn local_media_lookup_reports_pure_music_instead_of_failure() {
+        let (gateway, dir) = local_media_test_gateway(
+            "pure",
+            "pure",
+            r#"["lyrics"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "lyrics" then
+                        return { { pureMusic = true } }
+                    end
+                    return { error = { reason = "unexpected operation" } }
+                end,
+            }"#,
+            Some("42"),
+        );
+        let outcome = lookup_local_media_worker(
+            &[gateway],
+            "Song",
+            "Artist",
+            "Album",
+            200_000,
+            false,
+            true,
+            false,
+            None,
+            None,
+        );
+        let lyric = outcome.lyric.unwrap().unwrap();
+        assert!(lyric.instrumental);
+        assert!(lyric.lines.is_empty());
+        assert!(lyric.note.contains("纯音乐"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applying_pure_music_clears_busy_and_marks_instrumental() {
+        let mut backend = Backend::default();
+        backend.state.lyrics_lookup_busy = true;
+        backend.apply_online_lyric(OnlineLyric {
+            lines: Vec::new(),
+            source: "在线来源 · 测试".into(),
+            note: "测试插件 标记这首歌为纯音乐，没有歌词。".into(),
+            instrumental: true,
+        });
+        assert!(!backend.state.has_lyrics);
+        assert!(backend.state.lyrics_instrumental);
+        assert!(!backend.state.lyrics_lookup_busy);
+        assert!(backend.state.lyric_note.contains("纯音乐"));
+
+        backend.apply_online_lyric(OnlineLyric {
+            lines: vec![LyricEntry {
+                time_ms: 1000,
+                end_ms: 0,
+                text: "Hello".into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            }],
+            source: "在线来源 · 测试".into(),
+            note: "歌词由已启用的插件 测试 提供。".into(),
+            instrumental: false,
+        });
+        assert!(backend.state.has_lyrics);
+        assert!(!backend.state.lyrics_instrumental);
+        assert!(!backend.state.lyrics_lookup_busy);
+    }
+
+    #[test]
+    fn local_media_translation_lookup_skips_gateway_without_translation() {
+        let (first, first_dir) = local_media_test_gateway(
+            "first",
+            "first",
+            r#"["lyrics"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "lyrics" then
+                        return { { synced = true, lrc = "[00:01.00]Original line" } }
+                    end
+                    return { songs = {} }
+                end,
+            }"#,
+            Some("42"),
+        );
+        let (second, second_dir) = local_media_test_gateway(
+            "second",
+            "second",
+            r#"["search", "lyrics"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "search" then
+                        local offset = tonumber(args.offset) or 0
+                        if offset > 0 then return { songs = {} } end
+                        return { songs = { {
+                            id = "7",
+                            title = "Song",
+                            artists = { { name = "Artist" } },
+                            albumName = "Album",
+                            durationMs = 200000,
+                        } } }
+                    end
+                    if operation == "lyrics" then
+                        if args.id ~= "7" then
+                            return { error = { reason = "wrong id" } }
+                        end
+                        return { { synced = true, lrc = "[00:01.00]Original line", translation = "[00:01.00]Translated line" } }
+                    end
+                    return { error = { reason = "unexpected operation " .. tostring(operation) } }
+                end,
+            }"#,
+            None,
+        );
+        let outcome = lookup_local_media_worker(
+            &[first, second],
+            "Song",
+            "Artist",
+            "Album",
+            200_000,
+            false,
+            false,
+            true,
+            None,
+            None,
+        );
+        let lyric = outcome.lyric.unwrap().unwrap();
+        assert_eq!(lyric.source, "在线来源 · second");
+        assert_eq!(
+            lyric.lines[0].translation.as_deref(),
+            Some("Translated line")
+        );
+        let _ = fs::remove_dir_all(&first_dir);
+        let _ = fs::remove_dir_all(&second_dir);
     }
 
     #[test]
@@ -18449,7 +19715,11 @@ return {
         }
         match download_target_for("/music", None) {
             DownloadTarget::Folder(dir) => {
-                assert_eq!(dir, PathBuf::from("/music").join("Sulafat Downloads"));
+                assert_eq!(dir, PathBuf::from("/music").join("Sulafat Download"));
+                assert_eq!(
+                    download_lyrics_dir(&dir),
+                    PathBuf::from("/music").join("Lyrics")
+                );
             }
             DownloadTarget::SafTree { .. } => panic!("local folder must not use SAF export"),
         }
@@ -18965,7 +20235,19 @@ return {
             {"synced": false, "lrc": "[00:01.00]plain"},
             {"synced": true, "lrc": "[00:01.00]synced", "translation": "[00:01.00]翻译"}
         ]));
-        assert_eq!(lyrics.as_deref(), Some("[00:01.00]synced"));
+        assert_eq!(
+            lyrics.as_deref(),
+            Some("[00:01.000]synced\n[00:01.000]翻译")
+        );
+        let rich = download_lyrics_text(&serde_json::json!([{
+            "synced": true,
+            "lrc": "{\"t\":0,\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"A\"}]}\n[00:04.10]Hello",
+            "translation": "[00:04.10]你好"
+        }]));
+        assert_eq!(
+            rich.as_deref(),
+            Some("作词: A\n[00:04.100]Hello\n[00:04.100]你好")
+        );
         let yrc_only = download_lyrics_text(&serde_json::json!([{
             "synced": true,
             "wordByWord": "[1000,2000](1000,500,0)Hello (1500,500,0)world"
@@ -19104,24 +20386,92 @@ return {
             std::process::id(),
             now_secs()
         ));
-        fs::create_dir_all(&dir).unwrap();
-        let first = unique_download_path(&dir, "STARSET - p a r a d 0 x 1 c", "flac");
-        write_download_lyric_sidecar(&first, "[00:01.00]synced").unwrap();
+        let download = dir.join(DOWNLOAD_FOLDER_NAME);
+        let lyrics = download_lyrics_dir(&download);
+        assert_eq!(lyrics, dir.join("Lyrics"));
+        write_lyric_file_in_folder(&lyrics, "STARSET - Song.lrc", "[00:01.00]synced").unwrap();
         assert_eq!(
-            fs::read_to_string(dir.join("STARSET - p a r a d 0 x 1 c.lrc")).unwrap(),
+            fs::read_to_string(lyrics.join("STARSET - Song.lrc")).unwrap(),
             "[00:01.00]synced"
         );
-        fs::write(&first, b"bytes").unwrap();
-        let second = unique_download_path(&dir, "STARSET - p a r a d 0 x 1 c", "flac");
+        // An existing lyric file is kept, matching Android's SAF export.
+        write_lyric_file_in_folder(&lyrics, "STARSET - Song.lrc", "[00:02.00]updated").unwrap();
         assert_eq!(
-            second.file_name().unwrap(),
-            "STARSET - p a r a d 0 x 1 c (2).flac"
+            fs::read_to_string(lyrics.join("STARSET - Song.lrc")).unwrap(),
+            "[00:01.00]synced"
         );
-        write_download_lyric_sidecar(&second, "[00:01.00]updated").unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_layout_migrates_legacy_downloads_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-local-layout-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let legacy = dir.join(LEGACY_DOWNLOAD_FOLDER_NAME);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("Song.flac"), b"audio").unwrap();
+        fs::write(legacy.join("Song.lrc"), "[00:01.00]legacy").unwrap();
+        fs::write(legacy.join("Same.lrc"), "[00:01.00]same").unwrap();
+        fs::create_dir_all(dir.join(SAF_LYRICS_FOLDER_NAME)).unwrap();
+        fs::write(dir.join("Lyrics").join("Same.lrc"), "[00:01.00]same").unwrap();
+        fs::create_dir_all(dir.join(DOWNLOAD_FOLDER_NAME)).unwrap();
+        fs::write(
+            dir.join("Sulafat Download").join("Song.flac"),
+            b"other audio",
+        )
+        .unwrap();
+
+        ensure_local_layout(&dir);
+
+        for name in SAF_LAYOUT_DIRS {
+            assert!(dir.join(name).is_dir(), "missing category folder {name}");
+        }
+        assert!(!legacy.exists(), "legacy folder should be folded in");
         assert_eq!(
-            fs::read_to_string(dir.join("STARSET - p a r a d 0 x 1 c (2).lrc")).unwrap(),
-            "[00:01.00]updated"
+            fs::read(dir.join("Sulafat Download").join("Song.flac")).unwrap(),
+            b"other audio"
         );
+        assert_eq!(
+            fs::read(dir.join("Sulafat Download").join("Song (2).flac")).unwrap(),
+            b"audio"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("Lyrics").join("Song.lrc")).unwrap(),
+            "[00:01.00]legacy"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("Lyrics").join("Same.lrc")).unwrap(),
+            "[00:01.00]same"
+        );
+        assert!(!dir.join("Lyrics").join("Same (2).lrc").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_folder_reads_lyrics_from_category_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-lyrics-folder-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("Sulafat Download")).unwrap();
+        let wav = dir.join("Sulafat Download").join("Artist - Song.wav");
+        write_test_wav(&wav);
+        fs::create_dir_all(dir.join("Lyrics")).unwrap();
+        fs::write(
+            dir.join("Lyrics").join("Artist - Song.lrc"),
+            "[00:01.00]Hello\n",
+        )
+        .unwrap();
+
+        let tracks = scan_folder(&dir).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].lyrics.len(), 1);
+        assert_eq!(tracks[0].lyrics[0].text, "Hello");
+        assert_eq!(tracks[0].lyric_source, "Lyrics 文件夹");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -19800,8 +21150,10 @@ return {
         }
 
         backend.persist.account_gateway = Some("test.like.bili".into());
-        assert!(
-            backend.favorite_gateways(false).is_empty(),
+        let gateways = backend.favorite_gateways(false);
+        assert_eq!(gateways.len(), 1);
+        assert_eq!(
+            gateways[0].plugin_id, "test.like.normal",
             "a favorites-as-playlists gateway must not feed the My Likes view"
         );
         backend.persist.account_gateway = Some("test.like.normal".into());

@@ -22,6 +22,17 @@ scripts/windows-cargo-shim.rs). Bern rewrites the runtime from its embedded
 templates on each build, so the patch is re-applied every time. The precompiled
 header fingerprint line in build.bat gets a fixed suffix as well: the first
 patched build recompiles the PCH once, later builds reuse it.
+
+It also fixes a use-after-free in Bern 0.7.4's generated image decode pool:
+ReleaseSlotLocked keeps a `std::deque` iterator (`best`) across `waiters.erase`
+calls. Erasing a stale waiter in the middle of the deque invalidates that
+iterator, so the later `next->granted.store(...)` dereferences freed memory.
+The patch selects the next waiter by index only; the waiter it inspects is a
+`shared_ptr` copy that stays alive across deque erasures, `next` takes
+ownership by moving the shared_ptr out, and cancelled waiters are copied into
+the caller's vector before the erase. Every patch is fail-closed: an anchor
+must match exactly once, and a runtime that already carries a marker must
+still match the complete patched body.
 """
 
 import re
@@ -64,12 +75,69 @@ FEATURES_PATCHED = """#else
                     tint.A = 204;
                     look.Setters().Append(xaml::Setter(controls::Control::BackgroundProperty(), media::SolidColorBrush(tint)));
                     look.Setters().Append(xaml::Setter(controls::Control::BorderBrushProperty(), RoleBrush("control.border", dark)));
-                }
+}
 #endif"""
+
+DECODE_POOL_MARKER = "// lilt: decode pool index selection"
+
+DECODE_POOL_ANCHOR = """inline void ReleaseSlotLocked(State& state, std::shared_ptr<DecodeGateSignal>& next, std::vector<std::shared_ptr<DecodeGateSignal>>& cancelled) {
+    auto best = state.waiters.end();
+    for (auto it = state.waiters.begin(); it != state.waiters.end();) {
+        auto const& sig = *it;
+        if (!sig || (sig->ticket && sig->ticket->Stale())) {
+            if (sig) cancelled.push_back(sig);
+            it = state.waiters.erase(it);
+            continue;
+        }
+        if (best == state.waiters.end() || (sig->highPriority && !(*best)->highPriority)) {
+            best = it;
+            if (sig->highPriority) break;
+        }
+        ++it;
+    }
+    if (best != state.waiters.end()) {
+        next = std::move(*best);
+        state.waiters.erase(best);
+        next->granted.store(true, std::memory_order_release);
+        return;
+    }
+    if (state.active > 0) --state.active;
+}
+"""
+
+DECODE_POOL_PATCHED = """inline void ReleaseSlotLocked(State& state, std::shared_ptr<DecodeGateSignal>& next, std::vector<std::shared_ptr<DecodeGateSignal>>& cancelled) {
+    // lilt: decode pool index selection
+    bool hasBest = false;
+    size_t best = 0;
+    for (size_t index = 0; index < state.waiters.size();) {
+        // Keep the inspected waiter alive across deque erases; `best` is only
+        // an index, never an iterator or reference into the deque.
+        auto sig = state.waiters[index];
+        if (!sig || (sig->ticket && sig->ticket->Stale())) {
+            if (sig) cancelled.push_back(std::move(sig));
+            state.waiters.erase(state.waiters.begin() + static_cast<std::ptrdiff_t>(index));
+            continue;
+        }
+        if (!hasBest || (sig->highPriority && !state.waiters[best]->highPriority)) {
+            hasBest = true;
+            best = index;
+            if (sig->highPriority) break;
+        }
+        ++index;
+    }
+    if (hasBest) {
+        next = std::move(state.waiters[best]);
+        state.waiters.erase(state.waiters.begin() + static_cast<std::ptrdiff_t>(best));
+        next->granted.store(true, std::memory_order_release);
+        return;
+    }
+    if (state.active > 0) --state.active;
+}
+"""
 
 # Bump whenever the patched runtime content changes so the generated PCH is
 # rebuilt once on the next build.
-PCH_MARKER = "-lilt-translucent-popovers"
+PCH_MARKER = "-lilt-decodepool-shared-owner"
 
 
 def patch_one(path: Path, anchor: str, patched: str, marker: str, label: str) -> bool:
@@ -78,15 +146,41 @@ def patch_one(path: Path, anchor: str, patched: str, marker: str, label: str) ->
         return False
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     if marker in text:
+        # The marker is only trustworthy together with the exact patched body.
+        # A newer Bern template or a manual edit that leaves the marker behind
+        # must fail the build instead of being silently accepted.
+        if text.count(patched) != 1:
+            print(
+                f"error: {path.name} contains marker {marker!r} for {label}, but the "
+                "expected patched body is missing or changed; update "
+                "scripts/patch-winui-runtime.py (and bump PCH_MARKER) or regenerate "
+                "the runtime",
+                file=sys.stderr,
+            )
+            return False
         return True
-    if anchor not in text:
+    count = text.count(anchor)
+    if count == 0:
         print(
             f"error: {path.name} anchor for {label} not found (Bern templates changed?); "
             "update scripts/patch-winui-runtime.py",
             file=sys.stderr,
         )
         return False
+    if count != 1:
+        print(
+            f"error: {path.name} anchor for {label} occurs {count} times; refusing to "
+            "patch an ambiguous location",
+            file=sys.stderr,
+        )
+        return False
     patched_text = text.replace(anchor, patched, 1)
+    if patched_text.count(patched) != 1 or patched_text.count(marker) != 1:
+        print(
+            f"error: {path.name} {label} patch post-check failed; refusing to write",
+            file=sys.stderr,
+        )
+        return False
     path.write_text(patched_text, encoding="utf-8", newline="\n")
     print(f"patched {path} ({label})")
     return True
@@ -100,6 +194,14 @@ def patch_runtime(app: Path) -> bool:
         PATCHED,
         MARKER,
         "rounded popover presenters",
+    ):
+        return False
+    if not patch_one(
+        runtime / "bern_ui_widgets.inl",
+        DECODE_POOL_ANCHOR,
+        DECODE_POOL_PATCHED,
+        DECODE_POOL_MARKER,
+        "decode pool waiter selection",
     ):
         return False
     features = runtime / "bern_ui_features.inl"

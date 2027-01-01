@@ -19,12 +19,20 @@ The third patch gives the generated `Menu` and `PopoverButton` surfaces the
 same 14 dp rounded corners as the rest of the interface. Material 3's default
 menu shape is only 4 dp, which reads as a square next to the 14-16 dp cards,
 and the popover follows the same shape.
+
+The fourth patch folds the legacy `Sulafat Downloads` folder (used by builds
+before the folder was renamed to `Sulafat Download`) into `Sulafat Download`
+when that folder is exported: files move into the existing folder, colliding
+names are numbered, and the old folder is deleted once it is empty. This
+keeps one download folder on devices that upgrade from an older build.
 """
 
 import sys
 from pathlib import Path
 
 MARKER = "// lilt: reuse existing export folder"
+
+LEGACY_MARKER = "// lilt: merge legacy export folder"
 
 TOP_BAR_MARKER = "// lilt: phone pages carry their own title on the canvas"
 
@@ -141,6 +149,34 @@ NEW = """    private fun exportPath(source: File, tree: Uri): Uri {
     }
 """
 
+LEGACY_ANCHOR = """        val root = existingRoot?.uri ?: createDocument(parent.uri, source.name, source.isDirectory)
+"""
+
+LEGACY_NEW = LEGACY_ANCHOR + """        // lilt: merge legacy export folder
+        if (source.isDirectory && safeName(source.name) == "Sulafat Download") {
+            val legacy = children(parent.uri).firstOrNull { it.directory && it.name == "Sulafat Downloads" }
+            if (legacy != null) {
+                val names = children(root).map { it.name }.toMutableSet()
+                for (child in children(legacy.uri)) {
+                    if (child.directory) continue
+                    var name = child.name
+                    if (name in names) {
+                        name = (0..100_000).asSequence()
+                            .map { numbered(safeName(child.name), it, false) }
+                            .firstOrNull { it !in names } ?: continue
+                        runCatching { android.provider.DocumentsContract.renameDocument(documents, child.uri, name) }
+                    }
+                    runCatching {
+                        android.provider.DocumentsContract.moveDocument(documents, child.uri, legacy.uri, root)
+                    }.onSuccess { names.add(name) }
+                }
+                if (children(legacy.uri).isEmpty()) {
+                    runCatching { android.provider.DocumentsContract.deleteDocument(documents, legacy.uri) }
+                }
+            }
+        }
+"""
+
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -160,6 +196,20 @@ def main() -> int:
         patched = text.replace(OLD, NEW, 1)
         if MARKER not in patched:
             print("error: exportPath patch did not apply", file=sys.stderr)
+            return 1
+        text = patched
+        changed = True
+    if LEGACY_MARKER not in text:
+        if LEGACY_ANCHOR not in text:
+            print(
+                "error: BernRuntime.kt anchor for the legacy download-folder migration "
+                "was not found (Bern template changed?)",
+                file=sys.stderr,
+            )
+            return 1
+        patched = text.replace(LEGACY_ANCHOR, LEGACY_NEW, 1)
+        if LEGACY_MARKER not in patched:
+            print("error: legacy download-folder migration patch did not apply", file=sys.stderr)
             return 1
         text = patched
         changed = True

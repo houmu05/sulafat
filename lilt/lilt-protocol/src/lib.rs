@@ -694,6 +694,10 @@ pub mod lilt {
         pub lyric_source: String,
         #[content]
         pub lyric_note: String,
+        /// True while the current track's missing lyrics are still being looked up.
+        pub lyrics_lookup_busy: bool,
+        /// True when the lyric source explicitly marked the track as pure music.
+        pub lyrics_instrumental: bool,
         /// Id of the active lyric line, used to scroll the lyrics view.
         #[content]
         pub current_lyric_id: String,
@@ -859,6 +863,10 @@ pub mod lilt {
         fn keep_duplicates(&mut self) -> Result<(), CommandError>;
         /// Move the non-kept files of every duplicate group to the system trash.
         fn remove_duplicates(&mut self) -> Result<(), CommandError>;
+        /// Reveal a local library track in the system file manager.
+        fn reveal_track_file(&mut self, id: String) -> Result<(), CommandError>;
+        /// Move a local library track's file to the system trash.
+        fn delete_track_file(&mut self, id: String) -> Result<(), CommandError>;
         fn search(&mut self, query: String) -> Result<(), CommandError>;
         fn clear_search(&mut self) -> Result<(), CommandError>;
         fn next_page(&mut self) -> Result<(), CommandError>;

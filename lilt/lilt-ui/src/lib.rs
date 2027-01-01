@@ -389,6 +389,8 @@ pub struct LiltDraft {
     pub playlist_target: String,
     /// Playlist id waiting for delete confirmation.
     pub delete_playlist_id: String,
+    /// Local track id waiting for move-to-trash confirmation.
+    pub remove_track_id: String,
     /// Plugin id waiting for uninstall confirmation.
     pub plugin_uninstall_id: String,
     /// Whether the duplicate-file trash confirmation is open.
@@ -2137,6 +2139,9 @@ pub fn track_row(
                         MenuItem(id: track_add_queue, label: tr! { "zh-Hans" => "加入播放队列", "en" => "Add to queue" }, icon: "plus", enabled: track.source != "online") => app.add_to_queue(track.id)
                         MenuItem(id: track_add_playlist, label: tr! { "zh-Hans" => "加入歌单…", "en" => "Add to playlist…" }, icon: "music.note.list", enabled: track.source != "online") => draft.playlist_target.set(track.id)
                         MenuItem(id: track_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
+                        Divider
+                        MenuItem(id: track_reveal_file, label: tr! { "zh-Hans" => "在资源管理器中打开", "en" => "Show in File Explorer" }, icon: "folder", enabled: track.source != "online") => app.reveal_track_file(track.id)
+                        MenuItem(id: track_delete_file, label: tr! { "zh-Hans" => "删除此文件", "en" => "Delete this file" }, icon: "trash", enabled: track.source != "online") => draft.remove_track_id.set(track.id)
                     }
                 }
             }
@@ -2147,6 +2152,18 @@ pub fn track_row(
                 Divider
                 MenuItem(id: row_favorite_toggle, label: tr! { "zh-Hans" => "喜欢", "en" => "Liked" }, icon: "heart", checked: track.favorite) => app.toggle_favorite(track.id)
                 MenuItem(id: row_source_detail, label: tr! { "zh-Hans" => "来源详情", "en" => "Source details" }, icon: "info.circle") => app.open_source_detail(track.id)
+                Divider
+                MenuItem(id: row_reveal_file, label: tr! { "zh-Hans" => "在资源管理器中打开", "en" => "Show in File Explorer" }, icon: "folder", enabled: track.source != "online") => app.reveal_track_file(track.id)
+                MenuItem(id: row_delete_file, label: tr! { "zh-Hans" => "删除此文件", "en" => "Delete this file" }, icon: "trash", enabled: track.source != "online") => draft.remove_track_id.set(track.id)
+            }
+            if draft.remove_track_id == track.id {
+                Alert(
+                    title: tr! { "zh-Hans" => "将此文件移入回收站？", "en" => "Move this file to the trash?" },
+                    message: tr! { "zh-Hans" => "“{title}”会移入系统回收站（可恢复），并从曲库、播放队列和本地喜欢中移除。", "en" => "“{title}” moves to the system trash (recoverable) and is removed from the library, playback queue and local likes."; title: track.title }
+                ) {
+                    AlertAction(id: track_remove_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.remove_track_id.set("")
+                    AlertAction(id: track_remove_accept, label: tr! { "zh-Hans" => "移入回收站", "en" => "Move to trash" }, role: destructive) => app.delete_track_file(track.id)
+                } => draft.remove_track_id.set("")
             }
         }
     }
@@ -3421,8 +3438,20 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                     } else {
                                         Stack(width: 640, height: 720, align: center) {
                                             Column(gap: 10, align: center) {
-                                                Text(content: tr! { "zh-Hans" => "暂无歌词", "en" => "No lyrics yet" }, style: title3, font_size: 22, bold: true, align: center)
-                                                Text(content: tr! { "zh-Hans" => "正在使用本地歌词与在线歌词源查找匹配内容", "en" => "Looking for a match in local and online lyrics sources" }, style: body, emphasis: secondary, align: center, lines: 2)
+                                                if app.lyrics_instrumental {
+                                                    Text(content: tr! { "zh-Hans" => "纯音乐", "en" => "Instrumental" }, style: title3, font_size: 22, bold: true, align: center)
+                                                    Text(content: tr! { "zh-Hans" => "请欣赏~", "en" => "Please enjoy~" }, style: body, emphasis: secondary, align: center, lines: 2)
+                                                } else if app.lyrics_lookup_busy {
+                                                    Text(content: tr! { "zh-Hans" => "正在查找歌词", "en" => "Looking for lyrics" }, style: title3, font_size: 22, bold: true, align: center)
+                                                    Text(content: tr! { "zh-Hans" => "正在使用本地歌词与在线歌词源查找匹配内容", "en" => "Looking for a match in local and online lyrics sources" }, style: body, emphasis: secondary, align: center, lines: 2)
+                                                } else {
+                                                    Text(content: tr! { "zh-Hans" => "未找到歌词", "en" => "No lyrics found" }, style: title3, font_size: 22, bold: true, align: center)
+                                                    if app.lyric_note != "" {
+                                                        Text(content: app.lyric_note, style: body, emphasis: secondary, align: center, lines: 2)
+                                                    } else {
+                                                        Text(content: tr! { "zh-Hans" => "本地与在线歌词源都没有提供歌词。", "en" => "Neither local files nor online sources provided lyrics." }, style: body, emphasis: secondary, align: center, lines: 2)
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -3463,8 +3492,20 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                     } else {
                                         Stack(width: 960, height: 880, align: center) {
                                             Column(gap: 12, align: center) {
-                                                Text(content: tr! { "zh-Hans" => "暂无歌词", "en" => "No lyrics yet" }, style: title3, font_size: 28, bold: true, align: center)
-                                                Text(content: tr! { "zh-Hans" => "正在使用本地歌词与在线歌词源查找匹配内容", "en" => "Looking for a match in local and online lyrics sources" }, style: body, font_size: 20, emphasis: secondary, align: center, lines: 2)
+                                                if app.lyrics_instrumental {
+                                                    Text(content: tr! { "zh-Hans" => "纯音乐", "en" => "Instrumental" }, style: title3, font_size: 28, bold: true, align: center)
+                                                    Text(content: tr! { "zh-Hans" => "请欣赏~", "en" => "Please enjoy~" }, style: body, font_size: 20, emphasis: secondary, align: center, lines: 2)
+                                                } else if app.lyrics_lookup_busy {
+                                                    Text(content: tr! { "zh-Hans" => "正在查找歌词", "en" => "Looking for lyrics" }, style: title3, font_size: 28, bold: true, align: center)
+                                                    Text(content: tr! { "zh-Hans" => "正在使用本地歌词与在线歌词源查找匹配内容", "en" => "Looking for a match in local and online lyrics sources" }, style: body, font_size: 20, emphasis: secondary, align: center, lines: 2)
+                                                } else {
+                                                    Text(content: tr! { "zh-Hans" => "未找到歌词", "en" => "No lyrics found" }, style: title3, font_size: 28, bold: true, align: center)
+                                                    if app.lyric_note != "" {
+                                                        Text(content: app.lyric_note, style: body, font_size: 20, emphasis: secondary, align: center, lines: 2)
+                                                    } else {
+                                                        Text(content: tr! { "zh-Hans" => "本地与在线歌词源都没有提供歌词。", "en" => "Neither local files nor online sources provided lyrics." }, style: body, font_size: 20, emphasis: secondary, align: center, lines: 2)
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -3505,8 +3546,20 @@ pub fn now_page(app: lilt::Client, borderless: bool, #[session] draft: LiltDraft
                                     } else {
                                         Stack(width: 480, height: 640, align: center) {
                                             Column(gap: 8, align: center) {
-                                                Text(content: tr! { "zh-Hans" => "暂无歌词", "en" => "No lyrics yet" }, style: title3, font_size: 20, bold: true, align: center)
-                                                Text(content: tr! { "zh-Hans" => "正在使用本地歌词与在线歌词源查找匹配内容", "en" => "Looking for a match in local and online lyrics sources" }, style: body, font_size: 15, emphasis: secondary, align: center, lines: 2)
+                                                if app.lyrics_instrumental {
+                                                    Text(content: tr! { "zh-Hans" => "纯音乐", "en" => "Instrumental" }, style: title3, font_size: 20, bold: true, align: center)
+                                                    Text(content: tr! { "zh-Hans" => "请欣赏~", "en" => "Please enjoy~" }, style: body, font_size: 15, emphasis: secondary, align: center, lines: 2)
+                                                } else if app.lyrics_lookup_busy {
+                                                    Text(content: tr! { "zh-Hans" => "正在查找歌词", "en" => "Looking for lyrics" }, style: title3, font_size: 20, bold: true, align: center)
+                                                    Text(content: tr! { "zh-Hans" => "正在使用本地歌词与在线歌词源查找匹配内容", "en" => "Looking for a match in local and online lyrics sources" }, style: body, font_size: 15, emphasis: secondary, align: center, lines: 2)
+                                                } else {
+                                                    Text(content: tr! { "zh-Hans" => "未找到歌词", "en" => "No lyrics found" }, style: title3, font_size: 20, bold: true, align: center)
+                                                    if app.lyric_note != "" {
+                                                        Text(content: app.lyric_note, style: body, font_size: 15, emphasis: secondary, align: center, lines: 2)
+                                                    } else {
+                                                        Text(content: tr! { "zh-Hans" => "本地与在线歌词源都没有提供歌词。", "en" => "Neither local files nor online sources provided lyrics." }, style: body, font_size: 15, emphasis: secondary, align: center, lines: 2)
+                                                    }
+                                                }
                                             }
                                         }
                                     }

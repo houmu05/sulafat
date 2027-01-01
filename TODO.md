@@ -4,6 +4,29 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-01 待继续（重启 context 后从这里开始）
+
+- [ ] **视频平台收藏夹不进入我喜欢（Android 真机剩余）**：后端 `favorite_gateways` 过滤与单测已完成（FIX-077），但 Android 真机部分尚未开始：构建/安装新 APK、把 `sulafat.bilibili` 从 v0.1.0 升级到仓库 v0.1.1、重新加载插件，再验证 885 条哔哩哔哩收藏不再进入“我喜欢”以及普通音乐源红心同步。需要重新启用无线调试。
+- [ ] **打开方式关联后曲目显示封面（详细信息视图）**：已确认 Windows 11 资源管理器“详细信息”视图不支持缩略图，仍显示关联应用图标；已注册 ShellEx 仅让大/中图标等视图使用内嵌封面（FIX-078），未实现自定义图标处理器。若要在详细信息列表也显示封面，需要另案设计/实现 Shell 图标处理器并实测。
+
+## 2027-01-01 曲库分类目录统一、歌词纯音乐状态与解码池补丁加固
+
+- [~] **[FEAT-058] 三端曲库分类目录（桌面对齐 Android）**：Windows/Linux 曲库根目录在扫描时创建 `Logs/`、`Sulafat Download/`、`Local Music/`、`Lyrics/`；在线下载写入 `Sulafat Download/`，下载歌词与本地在线歌词补全写入 `Lyrics/<歌手 - 歌名>.lrc`（同名跳过、原子写），桌面错误日志导出到曲库根 `Logs/`；旧 `Sulafat Downloads/` 安全合并（同内容去重、不同内容编号、不覆盖，空后移除）；桌面与 Android SAF 扫描可从 `Lyrics/` 按 stem/去编号 stem/元数据关联 LRC。验证：新增/更新 3 个后端单测，离线 **204 passed / 4 ignored**、fmt/clippy/deny、Android `cargo check`、`bern check --target windows/android`、Windows release 构建通过；**未在真实用户曲库执行迁移（避免改个人文件），未做原生窗口冒烟（已有运行中的 Sulafat 实例占用全局单实例互斥锁），未在 Linux 实测**。
+- [~] **[FEAT-059] 空歌词状态区分（UI 预览待用户确认）**：`Snapshot` 新增 `lyrics_lookup_busy`/`lyrics_instrumental`；空歌词区按“正在查找歌词 / 纯音乐（这首歌没有歌词）/ 未找到歌词 + 具体 `lyric_note`”显示；`OnlineLyric.instrumental` 随本地缓存持久化；Lua `lyrics` 候选 `pureMusic` 被识别并作为明确结果处理；`../sulafat-plugins` 的 `sulafat.netease`（`pureMusic`/`nolyric`，含回退）与 `sulafat.bilibili`（LRCLIB `instrumental`）返回 `{ pureMusic = true }`。验证：新增 3 个后端单测，离线 **204 passed / 4 ignored**、fmt/clippy/deny、Android `cargo check`、`bern check --target windows/android`、Windows release 构建通过；预览 `vibe_images/sulafat-now-playing-lyrics-status-preview.png` **待确认**；**插件仓库改动未提交、`%LOCALAPPDATA%\Lilt\plugins` 已安装副本未更新，未用真实在线纯音乐实测，未在 Android/Linux 实测**。
+- [~] **[FIX-080] Android 旧 `Sulafat Downloads` 合并**：设备取证 `/sdcard/.Sulafat` 下 `Sulafat Download` 为 beta2 新下载（3 首）、`Sulafat Downloads` 为旧版遗留（2 首）；复用检测本身正常。`scripts/patch-android-runtime.py` 在导出 `Sulafat Download` 时用 `moveDocument` 把旧目录文件移入（同名编号、不覆盖），旧目录空后 `deleteDocument`；验证：全新/旧文件补丁路径各跑两次幂等、`python -m py_compile`、Gradle `:app:compileDebugKotlin`、`bern check --target android` 通过；**用户取消设备端手动合并，手机文件未改动；需新 APK 自动迁移，未真机验证**。
+- [~] **[FIX-081] FIX-079 补丁审查与 fail-closed 加固**：确认 `best` 仅存索引、删除不破坏索引、`next`/`cancelled` 持 shared_ptr 保活、3 处 `ReleaseSlotLocked` 调用都在同一 `State::lock` 下；循环的 `sig` 改为 shared_ptr 拷贝、`cancelled.push_back(std::move(sig))`；`patch-winui-runtime.py` 锚点必须唯一、已含 marker 必须完整匹配预期函数体，否则失败且不写入；PCH marker 改 `-lilt-decodepool-shared-owner`。验证：补丁负例测试（缺失/重复锚点、marker 残留但函数体改动均失败不写）、全新生成运行时自动应用且幂等、Windows release 构建成功并重建 PCH；**未做并发压力复现与长期稳定性测试**。
+
+## 2027-01-01 修复 WinUI 图片解码池崩溃
+
+- [~] **[FIX-079] WinUI 图片解码池释放槽位崩溃**：WER 报 `lilt.exe` 16:25:42 `0xc0000005`（偏移 `0xbaa832`），符号化为 Bern 生成的 `DecodePool::ReleaseSlotLocked`；`std::deque` 的 stale waiter 中途 erase 使保存的 `best` 迭代器失效，`next->granted.store` 成释放后使用。改为索引遍历/删除；`scripts/patch-winui-runtime.py` 构建期注入，PCH marker 更新为 `-lilt-decodepool-index`。验证：补丁应用/幂等、`bern build --target windows --release` 成功并重建 PCH、生成运行时含补丁、安装 exe 16:31 更新并重启运行；**未做旧版并发压力复现、未做长期稳定性测试**。
+
+## 2027-01-01 歌词/翻译补全、收藏网关隔离、文件关联缩略图与曲目右键操作
+
+- [~] **[FIX-076] 本地歌词/翻译补全**：本地补歌词优先用 `local_online_links` 的插件与 `remote_id`，失败后回退其余启用网关；本地已有原词但有映射且缺翻译时重新查找，只接受带翻译的结果并按时间戳 ≤1s 合并；下载/导出 LRC 合并翻译为同时间戳两行。验证：新增 5 个后端单测，离线 **198 passed / 4 ignored**、fmt/clippy/deny、Android `cargo check`、Windows `bern check` 与 release 构建通过；隔离实例真实网易云插件实测带映射曲目约 2 秒取得原词+翻译，内嵌仅原文（67 行、无封面）约 8 秒补出翻译与封面；**Android 新 APK 未构建/未真机安装，真机仍是旧构建**。
+- [~] **[FIX-077] 收藏网关隔离**：`favorite_gateways` 改为遍历所有启用且声明普通 `favorites` 的网关，并排除 `favorites-as-playlists`，避免选中视频平台时普通音乐源不同步、视频平台收藏进入“我喜欢”；更新单测。验证：离线 **198 passed / 4 ignored**、fmt/clippy/deny；桌面状态仅网易云收藏，Android 真机状态核对到 885 条哔哩哔哩收藏且安装的 `sulafat.bilibili` 为 v0.1.0（无 `favorites-as-playlists` 能力）；**Android 真机需安装新 APK 并把插件升级到仓库 v0.1.1 后复验**。
+- [~] **[FIX-078] 文件关联缩略图**：Windows 启动时为 `dev.lilt.player.file` 注册系统媒体缩略图 ShellEx（IThumbnailProvider/IExtractImage）与 `PerceivedType=audio`，只写 HKCU 本应用键，不改默认关联。验证：隔离实例启动后注册表出现两个 ShellEx 键，`IShellItemImageFactory` 256px 取 FLAC 副本为内嵌专辑封面；**Windows 11“详细信息”视图不显示缩略图是系统限制，实测仍显示关联应用图标，仅大/中图标等视图使用缩略图；未实现自定义图标处理器**。
+- [~] **[FEAT-057] 曲目右键“在资源管理器中打开 / 删除此文件”**：新增 `reveal_track_file` 与 `delete_track_file`（复用 `trash::move_to_trash`，同步清理曲库、队列、打开列表、本地喜欢/映射），右键与“更多操作”菜单新增两项，删除前确认框。验证：fmt/clippy/离线测试 **198 passed / 4 ignored**、deny、Android `cargo check`、Windows `bern check` 与 release 构建通过；隔离实例 `reveal_track_file` 成功定位文件、`delete_track_file` 将测试副本 `2184.flac` 移入回收站且曲库/队列更新；预览 `vibe_images/sulafat-track-menu-preview.png`、`vibe_images/sulafat-track-delete-confirm-preview.png` **UI 待用户确认**；未在真实曲库删除，未在 Android/Linux 实测。
+
 ## 进行中：播放页视觉与二级菜单圆角（用户已确认并提交，2027-01-01）
 
 - **状态**：主界面与播放页二级菜单圆角、强调色选中行、半透明弹层已由用户确认并提交（2027-01-01）；同批提交含 Bern 0.7.4 升级与 FIX-071 音频修复。
