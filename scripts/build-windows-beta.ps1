@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
 Build, smoke-test and package the native Sulafat Windows x64 beta.
@@ -23,7 +23,7 @@ still run.
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = '0.4.2-beta1',
+  [string]$Version = '0.4.2-beta2',
   [string]$OutputDirectory,
   [switch]$SkipTests
 )

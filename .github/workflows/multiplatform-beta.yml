@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.2-beta1)
+        description: Release version label (for example 0.4.2-beta2)
         required: true
-        default: 0.4.2-beta1
+        default: 0.4.2-beta2
         type: string
   push:
     tags:
@@ -452,15 +452,14 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 新增按 Lua 来源分组的远程歌单同步：从已启用且声明 \`playlists\` 能力的网关同步账号歌单/收藏夹（\`favorites-as-playlists\` 能力，\`sulafat.bilibili\` v0.1.1），歌单页分组浏览、详情按需缓存并复用在线播放链路。"
-          echo "- 正在播放页艺术家可点击进入艺术家页，聚合本地与所有已启用 Lua 网关的在线歌曲/专辑，在线专辑可查看详情并播放。"
-          echo "- Android 紧凑端统一视觉与正在播放改版：贴底播放台、统一画布/圆角/描边、四行歌词预览、\`…\` 菜单收纳封面/歌词/翻译/罗马音/歌曲信息，并新增歌词翻译与罗马音显示开关。"
-          echo "- 大图封面改用原图（首页拼图、专辑卡片、专辑详情、正在播放大封面），小展示位保留缩略图。"
-          echo "- Android SAF 根目录自动创建 \`Logs/\`、\`Sulafat Download/\`、\`Local Music/\`、\`Lyrics/\` 分类目录；在线下载与本地曲目在线歌词补全写入 \`.lrc\` 歌词（桌面为音频同目录同名侧车文件，Android 写入 \`Lyrics/\`）。"
+          echo "- 正在播放页重做：新增已播放/已缓冲/未缓存三态进度条与拖动时间预览；艺术家与专辑同行可点击打开对应页面；空歌词居中提示。"
+          echo "- 在线曲目可打开在线专辑：按标题与艺术家严格匹配解析后异步加载曲目，并复用在线播放与缓存链路。"
+          echo "- 升级 Bern 到 0.7.4：Windows 弹层圆角/半透明与遮罩交互修复，Linux GTK 运行时色板优先于 KDE 强调色，Android 生成 Kotlin 拆分；保留 Linux GTK LazyGrid/LazyRow 修复与构建期补丁。"
           echo "### Bug 修复"
           echo
-          echo "- 修复 Android 歌曲行红心大小不一致或被长标题压缩的问题，红心列与更多操作列恢复固定宽度。"
-          echo "- 修复 Android 预发布版本共用 versionCode 402 导致 beta1 无法覆盖 alpha.3（或本地 403 构建）安装的问题，按 SemVer 预发布序生成递增 versionCode（0.4.2-beta1 为 402201）。"
+          echo "- 修复 B 站 AAC/M4A（DASH audio/mp4）在容器未声明声道时被误判为 0 声道而拒绝播放的问题；未知声道改为按解码包实际声道数复核，并同步在线播放错误状态。"
+          echo "- 修复正在播放页信息层级与操作语义混乱：艺术家/专辑同行同字号，播放/循环/队列/音量控制分级，无歌词提示居中，移除重复的专辑四宫格入口。"
+          echo "- 修复 Windows 二级菜单直角/弹层不透明与 Android 菜单仅 4dp 圆角的问题：模式与音质菜单改为圆角菜单行，选中项使用强调色反馈，弹层支持半透明。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
@@ -472,6 +471,7 @@ jobs:
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
           echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
           echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
+          echo "  - 本版 Android versionCode 为 402202（0.4.2-beta2），高于 0.4.2-beta1 的 402201，同一签名可直接覆盖升级。"
           echo "  - **签名**：优先使用 Sulafat release keystore 签名（CI 会校验证书 SHA-256 指纹）；若未配置密钥 secret 则回退为 debug 签名。可直接侧载，不能上架应用商店；跨构建升级需同一签名，切换签名前先卸载。"
           echo
           echo "### 安装 Flatpak 单文件包"

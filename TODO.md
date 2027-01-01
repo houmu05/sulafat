@@ -11,6 +11,10 @@
 - **后续**：本任务已由用户确认并提交；验证命令见 `AGENTS.md` §6.2。Windows 测试版在 `C:\Users\houmu\sulafat-local-2`；未验证边界见下方 FIX-073/FIX-074 记录。
 - **未验证/边界**：Android/Linux 只在 `bern check` 级别通过，未真机/模拟器实测；二级菜单：Android 仅校验 0.7.4 生成 Kotlin 的形状 14dp + 容器 88% 透明度补丁及幂等，未编译 APK/真机；Linux 仅核对 libadwaita 1.7.6 CSS（15px 圆角），未原生实拍，Linux 弹层仍为原生主题背景不透明；Windows 的亚克力/圆角依赖生成运行时补丁（0.7.4 下已重新构建并通过原生截图验证）。真实在线流的三态进度条原生显示未实拍；在线专辑解析只用通用 Lua 夹具单测；未做 Linux 原生窗口验证。
 
+## 2027-01-01 发布 v0.4.2-beta2
+
+- [~] **发布 `v0.4.2-beta2`**：应用版本 `lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.2-beta2`，刷新 `docs/BETA-RELEASE.md`；CI 发布正文与发行标签描述仅保留本版「功能更新」「Bug 修复」两板块（按自 `v0.4.2-beta1` 起的 commit 生成），汇总 `FEAT-055`/`FEAT-056` 与 `FIX-071`/`FIX-072`/`FIX-073`/`FIX-074`；tag 使用 `v0.4.2-beta2`（与 beta1 同命名规则）。验证：发布准备重跑 fmt/clippy/离线测试 **193 passed / 4 ignored**/deny 通过；未重跑本地打包、`bern check` 与原生/真机测试，CI 产物与发布状态待 tag 推送后构建。
+
 ## 2027-01-01 补归档 2026-12-28 历史记录
 
 - [x] **[FIX-075] 补归档并恢复 AGENTS 截断**：从 `72733ed` 恢复 `AGENTS.md` 的完整 `2026-12-29 发布 v0.4.1-alpha.7` 条目与第 1–9 节当前事实（含 Bern 0.7.4 当前事实更新）；将 10 个 `2026-12-28` 历史章节补归档到 `docs/HISTORY.md`，归档切点改为 `2026-12-28` 及更早。验证：10 个标题可在 HISTORY 检索、AGENTS 无截断、`git diff --check` 通过（仅文档变更）。
@@ -211,7 +215,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；最新 `v0.4.2-beta1` 已打 tag（FIX-070 修复预发布 versionCode 后移动 tag 重建，CI run #53077044947 全流程成功）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.2-beta2` 发布准备完成（tag `v0.4.2-beta2`，CI 产物待 tag 推送后构建）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
