@@ -108,6 +108,7 @@ my-plugin.zip
 | `playlists` | `playlists`、`playlist`、`playlistSongs` |
 | `editPlaylists` | `createPlaylist`、`addToPlaylist`、`removeFromPlaylist` |
 | `favorites` | `favorites`、`setFavorite` |
+| `favoriteState` | `favoriteState`（Sulafat 扩展，见 §4.4） |
 | `lyrics` | `lyrics` |
 | `scrobble` | `scrobble`、`playStats` |
 | `recommendations` | `recommendations` |
@@ -119,6 +120,7 @@ my-plugin.zip
 
 - 能力名大小写与分隔符不敏感：`listenTogether`、`listen_together`、`listen-together` 等价；无法识别的名字**被忽略**，不会让描述失败。
 - `exportCookie` 属于 `auth` 标记，不是平台能力；`player_events` 只认**清单**里的写法，不认 `describe` 里的声明。
+- `favoriteState` 是 Sulafat 扩展能力（Lazer 未定义）：未识别它的客户端会忽略该能力并继续使用 `favorites`/`setFavorite`。
 
 ### 2.3 网络白名单语法（`permissions.network`）
 
@@ -332,8 +334,10 @@ media = {
 | `removeFromPlaylist` | `playlist`、`indexes`（当前页内位置，从 0 起） | 任意值 |
 | `favorites` | `limit`、`offset` | 喜欢歌单的歌曲数组 |
 | `setFavorite` | `id`、`favorite`（bool） | 任意值 |
+| `favoriteState` | `id` | 布尔值（或 `{ favorite: bool }`）：该曲当前是否已喜欢/收藏 |
 
 - 自己的喜欢歌单要在 `playlists` 里标 `isFavorites = true`，并同时满足 `writable = true` 或 `owner` 等于当前账号 ID，客户端才认它；否则会另造一份本地喜欢歌单。保留服务端原名（如“用户名喜欢的音乐”）。
+- `favoriteState` 是 Sulafat 扩展操作：宿主在本地补红心、在线取消/喜欢前先查询；已在目标状态时只建立本地关联或清理本地镜像，不再调用 `setFavorite`。网关应让 `setFavorite` 本身也幂等（状态一致时直接成功、不重复写在线）。未声明该能力的旧插件由宿主回退为直接写入。
 - `removeFromPlaylist.indexes` 是**当前页**的 0 基下标，降序删更安全；需要服务端歌曲 ID 请二次查询。
 - `writable`、`isFavorites` 只认真正的 `true`（`"true"` 字符串是 `false`）。
 

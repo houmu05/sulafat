@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-02 喜欢同步去重（单测与静态检查通过，未原生/真机实测）
+
+- [~] **[FIX-111] 在线已喜欢时本地补红心只建立关联、不再写在线**：本地没有红心但在线已喜欢/收藏时，点本地红心会重复写在线（网易云重复 `like=true` 刷新“最近喜欢”排序；B 站重复 `add_media_ids` 重新进默认收藏夹），取消喜欢也可能重复写 → 宿主本地已有在线喜欢记录时直接建立 `local_online_links`、沿用原在线收藏时间并跳过写入；状态未知时先调用新增可选插件操作 `favoriteState`（网易云查喜欢 ID 集合，B 站查默认收藏夹 `resource/ids`），已在目标状态则只补关联/清理镜像；查询失败不猜测、不写在线，旧插件未声明能力则回退原行为；`setFavorite` 在两个插件中也改为幂等（状态一致时直接成功、不发写请求）；插件版本网易云 0.2.3、B 站 0.1.3；`docs/LAZER-LUA-REFERENCE.md` 与 `docs/PLUGINS-NETEASE.md` 记录扩展能力。验证：新增 `favorite_state_skips_writes_when_online_already_matches`、`local_favorite_sync_checks_online_state_after_search`、`local_favorite_links_known_online_like_without_syncing` 三个后端单测；在仅含本次改动的干净 worktree 中离线 `cargo test --locked --offline --workspace` **268 passed / 6 ignored**（backend 180 + 2 ignored）、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（仅上游 duplicate 告警）通过；临时加载两个真实插件验证 `describe` 声明 `favoriteState`、未登录调用返回 401（临时测试已删除）；**未用真实账号联网验证喜欢/取消写入与排序，未构建/启动原生应用，未 Android/Linux 实机验证**。
+
 ## 2027-01-02 发布 v0.4.3-alpha.1（发布准备）
 
 - [~] **发布 `v0.4.3-alpha.1`**：按「新功能 → alpha、修 bug → beta」规则，从 `v0.4.2-beta3` 的新功能周期迭代到 `0.4.3-alpha.1`；`lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.3-alpha.1`，刷新 `docs/BETA-RELEASE.md`；CI 变更内容按自 `v0.4.2-beta3` 起的 `FEAT-061`–`FEAT-067` 与 `FIX-091`–`FIX-108` 汇总，发行标签描述只含「功能更新」「Bug 修复」；tag 使用 `v0.4.3-alpha.1`，Android versionCode 403101。验证：发布准备重跑 fmt/clippy/离线测试 **265 passed / 6 ignored**/deny、双端 `bern check`、Android `cargo check` 均通过；仅改版本/文档/打包默认值，未重跑本地打包与原生/真机测试，CI 产物待 tag 推送后构建。

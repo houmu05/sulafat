@@ -17,6 +17,16 @@
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 - **版本迭代规则（2027-01-02 起）**：新功能发布使用 `-alpha.N`，只修 bug 的发布使用 `-beta.N`。进入新的功能周期时把版本号第三段 +1 并从 `alpha.1` 开始（如 `0.4.2-beta3` → `0.4.3-alpha.1`）；同一周期继续发新功能只递增 `alpha.N`；进入修复阶段后沿用当前第三段版本号，从 `beta.1` 起递增（如 `0.4.3-beta.1`）；`beta` 之后若再新增功能，第三段 +1 并重新从 `alpha.1` 开始。tag 名使用 `v<version>`，必须与 `lilt/Bern.toml`、CI/本地打包默认版本和发布说明一致；含新功能的发布不得只标 beta，仅修 bug 的发布不得标 alpha。
 
+## 2027-01-02 喜欢同步去重（单测与静态检查通过，未原生/真机实测）
+
+**新增功能**
+- 无。
+
+**修复**
+- [FIX-111] 本地没有红心但在线已经喜欢/收藏时，本地点红心会再次写在线：网易云重复请求 `/api/song/like` 的 `like=true` 刷新“最近喜欢”排序，哔哩哔哩重复 `add_media_ids` 重新进默认收藏夹；取消喜欢也可能重复写 → 宿主在本地已有在线喜欢记录时直接建立 `local_online_links` 并沿用原在线收藏时间、不再调用插件写入；在线状态未知时先通过新增的可选插件能力/操作 `favoriteState` 查询是否已喜欢/收藏，已在目标状态则不调用 `setFavorite`，只在本地补关联/清理镜像并区分反馈文案；查询失败时不猜测、不写在线，旧插件未声明能力则回退为原有直接写入；后台 worker 返回 `changed` 标记是否实际写入。两个插件都实现 `favoriteState`（网易云查喜欢 ID 集合、B 站查默认收藏夹 `resource/ids`），并让 `setFavorite` 自身幂等（服务端状态与目标一致时直接成功、不发写请求），插件版本 `sulafat.netease` 0.2.2 → 0.2.3、`sulafat.bilibili` 0.1.2 → 0.1.3（影响范围：`lilt/lilt-backend/src/lib.rs`、`docs/LAZER-LUA-REFERENCE.md`、`docs/PLUGINS-NETEASE.md`、`../sulafat-plugins/plugins/sulafat.netease/{manifest.json,entry.lua,ncm/catalog.lua}`、`../sulafat-plugins/plugins/sulafat.bilibili/{manifest.json,entry.lua,bili/catalog.lua,README.md}`、`../sulafat-plugins/AGENTS.md`；验证口径：新增 `favorite_state_skips_writes_when_online_already_matches`、`local_favorite_sync_checks_online_state_after_search`、`local_favorite_links_known_online_like_without_syncing` 三个后端单测，覆盖已喜欢/已取消跳过写入、状态不同仍写入、旧插件回退、状态查询失败 fail-closed、本地关联与在线时间沿用；在仅含本次改动的干净 worktree 中离线 `cargo test --locked --offline --workspace` **268 passed / 6 ignored**（backend 180 + 2 ignored），`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（仅上游 duplicate 告警）通过；用临时 lilt-lua 测试加载两个真实插件，`describe` 声明 `favoriteState` 且未登录调用返回 401 错误而非“不支持操作”（临时测试随后删除）；**未用真实账号联网验证喜欢/取消写入与排序，未构建/启动原生应用，未在 Android/Linux 实机验证**）。
+
+本轮整体验证：在仅含本次改动的干净 worktree 中离线 `cargo test --locked --offline --workspace` **268 passed / 6 ignored**（audio 7、backend 180 + 2 ignored、core 4、domain 5、lua 72 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（仅上游 duplicate 告警）通过；**未构建/启动原生应用，未在真实账号或 Android/Linux 实机验证喜欢同步**。
+
 ## 2027-01-02 发布 v0.4.3-alpha.1
 
 **新增功能**

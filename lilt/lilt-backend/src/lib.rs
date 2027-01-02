@@ -79,6 +79,11 @@ const REMOTE_PLAYLIST_REFRESH_SECS: u64 = 300;
 /// folders. The host keeps those folders in the remote playlist list and does
 /// not merge them into the separate "My Likes" view.
 const FAVORITES_AS_PLAYLISTS_CAPABILITY: &str = "favorites-as-playlists";
+/// Capability extension for gateways that can report whether one remote track
+/// is currently liked/favorited. The host checks it before writing so a local
+/// heart on an already-liked song only records the local association instead of
+/// bumping the platform's like time or re-adding it to the default folder.
+const FAVORITE_STATE_CAPABILITY: &str = "favoriteState";
 const ARTIST_ONLINE_PAGE_SIZE: usize = 100;
 const ARTIST_ONLINE_MAX_PAGES: usize = 10;
 /// Linked local tracks inspected for their real online artist credit.
@@ -675,9 +680,12 @@ struct ResolvedOnlineStream {
     storage_policy: StreamStoragePolicy,
 }
 
+#[derive(Debug)]
 struct OnlineFavoriteOutcome {
     online: OnlineFavoriteRecord,
     desired: bool,
+    /// Whether the online state actually had to be written.
+    changed: bool,
 }
 
 struct RemotePlaylistSourceOutcome {
@@ -7101,14 +7109,21 @@ impl Backend {
                                 source_name: outcome.online.source_name.clone(),
                             },
                         );
+                        if outcome.desired && !outcome.changed && outcome.online.favorited_at > 0 {
+                            self.persist
+                                .favorite_time
+                                .insert(local_id.clone(), outcome.online.favorited_at);
+                        }
                     }
                     self.save_persist();
                     self.state.current_favorite =
                         self.is_favorite_for_track(&self.state.current_id);
-                    self.state.feedback = if outcome.desired {
-                        "已同步喜欢到在线账号".into()
-                    } else {
-                        "已从在线账号取消喜欢".into()
+                    self.state.feedback = match (outcome.desired, outcome.changed) {
+                        (true, true) => "已同步喜欢到在线账号".into(),
+                        (false, true) => "已从在线账号取消喜欢".into(),
+                        (true, false) if local_id.is_some() => "在线已喜欢，已建立本地关联".into(),
+                        (true, false) => "在线已喜欢，已更新本地记录".into(),
+                        (false, false) => "在线本来未喜欢，已更新本地喜欢".into(),
                     };
                     self.rebuild_view();
                 }
@@ -13239,6 +13254,35 @@ fn run_online_favorites_worker(
     Ok(records)
 }
 
+/// Ask a gateway whether one remote track is already liked. Older plugins
+/// that do not declare `favoriteState` return `Ok(None)`; the caller then
+/// keeps the legacy unconditional write behavior.
+fn query_online_favorite_state(
+    runtime: &mut PluginRuntime,
+    remote_id: &str,
+) -> Result<Option<bool>, String> {
+    if !runtime.manifest().has_capability(FAVORITE_STATE_CAPABILITY) {
+        return Ok(None);
+    }
+    let value = runtime
+        .call("favoriteState", serde_json::json!({"id": remote_id}))
+        .map_err(|error| error.to_string())?;
+    if value.get("error").is_some() {
+        return Err(gateway_error_text(&value));
+    }
+    if let Some(state) = value.get("favorite").and_then(serde_json::Value::as_bool) {
+        return Ok(Some(state));
+    }
+    match value.as_bool() {
+        Some(state) => Ok(Some(state)),
+        None => Err("在线喜欢状态格式无效".into()),
+    }
+}
+
+fn favorite_write_needed(current: Option<bool>, desired: bool) -> bool {
+    current.is_none_or(|liked| liked != desired)
+}
+
 fn run_online_favorite_worker(
     source: &PluginSource,
     options: RuntimeOptions,
@@ -13247,20 +13291,28 @@ fn run_online_favorite_worker(
 ) -> Result<OnlineFavoriteOutcome, String> {
     let mut runtime = PluginRuntime::with_options(source, options)
         .map_err(|error| format!("无法加载在线插件：{error}"))?;
-    let value = runtime
-        .call(
-            "setFavorite",
-            serde_json::json!({"id": record.remote_id, "favorite": desired}),
-        )
-        .map_err(|error| error.to_string())?;
-    if value.get("error").is_some() {
-        return Err(gateway_error_text(&value));
+    let current = query_online_favorite_state(&mut runtime, &record.remote_id)?;
+    let changed = favorite_write_needed(current, desired);
+    if changed {
+        let value = runtime
+            .call(
+                "setFavorite",
+                serde_json::json!({"id": record.remote_id, "favorite": desired}),
+            )
+            .map_err(|error| error.to_string())?;
+        if value.get("error").is_some() {
+            return Err(gateway_error_text(&value));
+        }
     }
     let mut online = record.clone();
-    if online.favorited_at == 0 {
+    if changed && online.favorited_at == 0 {
         online.favorited_at = now_secs();
     }
-    Ok(OnlineFavoriteOutcome { online, desired })
+    Ok(OnlineFavoriteOutcome {
+        online,
+        desired,
+        changed,
+    })
 }
 
 fn pick_favorite_match_song(
@@ -13366,23 +13418,34 @@ fn run_local_favorite_sync_worker(
         else {
             continue;
         };
-        let set = match runtime.call(
-            "setFavorite",
-            serde_json::json!({"id": song.remote_id, "favorite": desired}),
-        ) {
-            Ok(value) => value,
+        let current = match query_online_favorite_state(&mut runtime, &song.remote_id) {
+            Ok(current) => current,
             Err(error) => {
-                last_error = Some(error.to_string());
+                last_error = Some(error);
                 continue;
             }
         };
-        if set.get("error").is_some() {
-            last_error = Some(gateway_error_text(&set));
-            continue;
+        let changed = favorite_write_needed(current, desired);
+        if changed {
+            let set = match runtime.call(
+                "setFavorite",
+                serde_json::json!({"id": song.remote_id, "favorite": desired}),
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                    continue;
+                }
+            };
+            if set.get("error").is_some() {
+                last_error = Some(gateway_error_text(&set));
+                continue;
+            }
         }
         return Ok(Some(OnlineFavoriteOutcome {
             online: OnlineFavoriteRecord::from_song(&song, now_secs()),
             desired,
+            changed,
         }));
     }
     if let Some(error) = last_error {
@@ -16849,6 +16912,36 @@ impl lilt::Commands for Backend {
             self.rebuild_view();
             if self.lua_enabled {
                 let online_record = self.find_online_record_for_local(&id);
+                if desired
+                    && let Some(record) = &online_record
+                    && self.is_online_favorite(&record.id)
+                {
+                    // The online account already likes this song. Only record
+                    // the local ↔ online association and reuse its original
+                    // like time; sending `favorite=true` again would bump the
+                    // platform ordering or re-add it to the default folder.
+                    self.persist.local_online_links.insert(
+                        id.clone(),
+                        LocalOnlineLink {
+                            id: record.id.clone(),
+                            remote_id: record.remote_id.clone(),
+                            plugin_id: record.plugin_id.clone(),
+                            provider: record.provider.clone(),
+                            source_name: record.source_name.clone(),
+                        },
+                    );
+                    if record.favorited_at > 0 {
+                        self.persist
+                            .favorite_time
+                            .insert(id.clone(), record.favorited_at);
+                    }
+                    self.save_persist();
+                    self.state.current_favorite =
+                        self.is_favorite_for_track(&self.state.current_id);
+                    self.rebuild_view();
+                    self.state.feedback = "在线已喜欢，已建立本地关联".into();
+                    return Ok(());
+                }
                 let outcome = if let Some(record) = online_record {
                     self.start_favorite_set(Some(id.clone()), &record, desired)
                 } else {
@@ -25216,6 +25309,257 @@ return {
             json_owner_name(&serde_json::json!({"ownerName": "编辑部"})),
             "编辑部"
         );
+    }
+
+    fn favorite_fixture_source(
+        root: &Path,
+        id: &str,
+        favorite_state: Option<bool>,
+        state_fails: bool,
+        fail_write: bool,
+    ) -> PluginSource {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let declares_state = favorite_state.is_some() || state_fails;
+        let (capabilities_json, capabilities_lua) = if declares_state {
+            (
+                r#"["search","favorites","favoriteState"]"#,
+                r#"{ "search", "favorites", "favoriteState" }"#,
+            )
+        } else {
+            (r#"["search","favorites"]"#, r#"{ "search", "favorites" }"#)
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"fixture","entry":"entry.lua","capabilities":{capabilities_json},"auth":["cookie"],"permissions":{{"network":[],"storage":false}}}}"#
+            ),
+        )
+        .unwrap();
+        let state_lua = if state_fails {
+            r#"error("state lookup failed")"#
+        } else if favorite_state == Some(true) {
+            "return true"
+        } else if favorite_state == Some(false) {
+            "return false"
+        } else {
+            r#"error("unsupported operation: favoriteState")"#
+        };
+        let write_lua = if fail_write {
+            r#"error("unexpected online favorite write")"#
+        } else {
+            "return true"
+        };
+        fs::write(
+            dir.join("entry.lua"),
+            format!(
+                r#"return {{
+  call = function(operation, args)
+    if operation == "describe" then
+      return {{ providers = {{ {{ id = "fixture", name = "{id}", capabilities = {capabilities_lua} }} }} }}
+    elseif operation == "favoriteState" then
+      {state_lua}
+    elseif operation == "setFavorite" then
+      {write_lua}
+    elseif operation == "search" then
+      return {{ songs = {{ {{ id = "remote-1", title = "Enemy", artists = {{ {{ name = "Imagine Dragons" }} }}, albumName = "Arcane", durationMs = 173000 }} }} }}
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}}"#
+            ),
+        )
+        .unwrap();
+        PluginSource::load_dir(&dir).unwrap()
+    }
+
+    fn favorite_runtime_options(root: &Path, id: &str) -> RuntimeOptions {
+        RuntimeOptions {
+            data_dir: Some(root.join("plugin-data").join(id)),
+            ..RuntimeOptions::default()
+        }
+    }
+
+    #[test]
+    fn favorite_state_skips_writes_when_online_already_matches() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-favorite-state-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let record = OnlineFavoriteRecord {
+            id: "test.fav.liked:song:remote-1".into(),
+            remote_id: "remote-1".into(),
+            plugin_id: "test.fav.liked".into(),
+            provider: "fixture".into(),
+            source_name: "Fixture".into(),
+            title: "Enemy".into(),
+            artist: "Imagine Dragons".into(),
+            album: "Arcane".into(),
+            duration_ms: 173_000,
+            cover_url: None,
+            favorited_at: 100,
+        };
+
+        // Already liked online: only record the association, no write.
+        let source = favorite_fixture_source(&root, "test.fav.liked", Some(true), false, true);
+        let outcome = run_online_favorite_worker(
+            &source,
+            favorite_runtime_options(&root, "test.fav.liked"),
+            &record,
+            true,
+        )
+        .unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(outcome.online.favorited_at, 100);
+
+        // Already unliked online: an unlike request must not write either.
+        let source = favorite_fixture_source(&root, "test.fav.unliked", Some(false), false, true);
+        let mut unliked = record.clone();
+        unliked.plugin_id = "test.fav.unliked".into();
+        let outcome = run_online_favorite_worker(
+            &source,
+            favorite_runtime_options(&root, "test.fav.unliked"),
+            &unliked,
+            false,
+        )
+        .unwrap();
+        assert!(!outcome.changed);
+
+        // Desired state differs: the write still runs.
+        let source = favorite_fixture_source(&root, "test.fav.needlike", Some(false), false, false);
+        let mut need = record.clone();
+        need.plugin_id = "test.fav.needlike".into();
+        let outcome = run_online_favorite_worker(
+            &source,
+            favorite_runtime_options(&root, "test.fav.needlike"),
+            &need,
+            true,
+        )
+        .unwrap();
+        assert!(outcome.changed);
+
+        // Older plugins without favoriteState keep the legacy write path.
+        let source = favorite_fixture_source(&root, "test.fav.legacy", None, false, false);
+        let outcome = run_online_favorite_worker(
+            &source,
+            favorite_runtime_options(&root, "test.fav.legacy"),
+            &need,
+            true,
+        )
+        .unwrap();
+        assert!(outcome.changed);
+
+        // A failed state lookup must fail closed instead of guessing.
+        let source = favorite_fixture_source(&root, "test.fav.broken", None, true, true);
+        let error = run_online_favorite_worker(
+            &source,
+            favorite_runtime_options(&root, "test.fav.broken"),
+            &need,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.contains("state lookup failed"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_favorite_sync_checks_online_state_after_search() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-local-favorite-state-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let liked_source =
+            favorite_fixture_source(&root, "test.fav.search.liked", Some(true), false, true);
+        let gateway = OnlineGateway {
+            plugin_id: "test.fav.search.liked".into(),
+            provider: "fixture".into(),
+            plugin_name: "Fixture".into(),
+            source: liked_source,
+            options: favorite_runtime_options(&root, "test.fav.search.liked"),
+        };
+        let outcome = run_local_favorite_sync_worker(
+            vec![gateway],
+            "Enemy",
+            "Imagine Dragons",
+            "Arcane",
+            173_000,
+            true,
+        )
+        .unwrap()
+        .expect("the search result must match");
+        assert!(!outcome.changed);
+        assert_eq!(outcome.online.remote_id, "remote-1");
+
+        let need_source =
+            favorite_fixture_source(&root, "test.fav.search.need", Some(false), false, false);
+        let gateway = OnlineGateway {
+            plugin_id: "test.fav.search.need".into(),
+            provider: "fixture".into(),
+            plugin_name: "Fixture".into(),
+            source: need_source,
+            options: favorite_runtime_options(&root, "test.fav.search.need"),
+        };
+        let outcome = run_local_favorite_sync_worker(
+            vec![gateway],
+            "Enemy",
+            "Imagine Dragons",
+            "Arcane",
+            173_000,
+            true,
+        )
+        .unwrap()
+        .expect("the search result must match");
+        assert!(outcome.changed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_favorite_links_known_online_like_without_syncing() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        let mut track = test_track("/music/Enemy.flac", "Enemy");
+        track.artist = "Imagine Dragons".into();
+        track.album = "Arcane".into();
+        track.duration_ms = 173_000;
+        backend.library = vec![test_indexed(track)];
+        backend.by_id.insert("/music/Enemy.flac".into(), 0);
+        let record = OnlineFavoriteRecord {
+            id: "test.fav.liked:song:remote-1".into(),
+            remote_id: "remote-1".into(),
+            plugin_id: "test.fav.liked".into(),
+            provider: "fixture".into(),
+            source_name: "Fixture".into(),
+            title: "Enemy".into(),
+            artist: "Imagine Dragons".into(),
+            album: "Arcane".into(),
+            duration_ms: 173_000,
+            cover_url: None,
+            favorited_at: 100,
+        };
+        backend.persist.online_favorites.push(record.clone());
+
+        // No plugin runtime is loaded: a redundant online write attempt would
+        // fail with `plugin_missing` instead of linking the local track.
+        <Backend as lilt::Commands>::toggle_favorite(&mut backend, "/music/Enemy.flac".into())
+            .unwrap();
+        assert!(backend.favorites.contains("/music/Enemy.flac"));
+        let link = backend
+            .persist
+            .local_online_links
+            .get("/music/Enemy.flac")
+            .expect("the local track must be linked to the online like");
+        assert_eq!(link.id, record.id);
+        assert_eq!(
+            backend.persist.favorite_time.get("/music/Enemy.flac"),
+            Some(&record.favorited_at)
+        );
+        assert_eq!(backend.state.feedback, "在线已喜欢，已建立本地关联");
     }
 
     #[test]

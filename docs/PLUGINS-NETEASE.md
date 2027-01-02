@@ -39,8 +39,8 @@ sulafat-plugins/
 
 ## 3. 操作与协议要点
 
-- `describe()` 返回 media 规则、provider `{id:"netease", name:"网易云音乐", auth:[qr,sms,password,cookie], capabilities, loginHint, cookieHint, forgotPasswordUrl, qualities}`。capabilities 共 14 项：`search,browseAlbums,playlists,editPlaylists,favorites,lyrics,scrobble,recommendations,savedAlbums,comments,listenTogether,radio,charts,homeFeed`。
-- 操作表同时接受 camelCase 与 snake_case 别名（账户、目录、歌单读写、收藏、歌词、推荐、首页、排行、电台、评论、一起听、上报等）。
+- `describe()` 返回 media 规则、provider `{id:"netease", name:"网易云音乐", auth:[qr,sms,password,cookie], capabilities, loginHint, cookieHint, forgotPasswordUrl, qualities}`。capabilities 共 15 项：`search,browseAlbums,playlists,editPlaylists,favorites,favoriteState,lyrics,scrobble,recommendations,savedAlbums,comments,listenTogether,radio,charts,homeFeed`。
+- 操作表同时接受 camelCase 与 snake_case 别名（账户、目录、歌单读写、收藏、歌词、推荐、首页、排行、电台、评论、一起听、上报等）。`favoriteState(id)`（Sulafat 扩展）返回该曲当前是否已喜欢；`setFavorite` 先校验服务端喜欢状态，状态一致时不发 `/api/song/like`，避免重复 `like=true` 刷新“最近喜欢”排序。
 - 传输：
   - `web`：表单 POST（QR 登录使用）。
   - `weapi`：JSON + `csrf_token` + `e_r=false` → AES-128-CBC(base64) 双层 → RSA 模幂 `encSecKey`（256 hex）→ 表单 `params`/`encSecKey`；`Cookie` 只发送用户存储的 Cookie。
