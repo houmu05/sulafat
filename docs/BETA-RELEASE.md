@@ -1,65 +1,48 @@
-# Sulafat / 天琴 0.4.3-alpha.1 — 多平台原生测试版验证记录
+# Sulafat / 天琴 0.4.3-alpha.2 — 多平台原生测试版验证记录
 
-- 发行标签：`v0.4.3-alpha.1`
-- 应用版本：`0.4.3-alpha.1`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
+- 发行标签：`v0.4.3-alpha.2`
+- 应用版本：`0.4.3-alpha.2`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
 - 平台：Windows x64、Linux x86_64/arm64、Android arm64（GitHub Actions 三平台 CI 构建）
 - 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.4
-- 发布：2027-01-02（Asia/Shanghai），GitHub Release “Sulafat 0.4.3-alpha.1 (multi-platform beta)”（prerelease，CI 完成后更新状态）
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.3-alpha.1>
-- 版本规则：按 `AGENTS.md` §0 的「新功能 → alpha、修 bug → beta」规则，本版是自 `v0.4.2-beta3` 起的新功能周期，版本号第三段 +1，使用 `0.4.3-alpha.1`。
+- 发布：2027-01-02（Asia/Shanghai），GitHub Release “Sulafat 0.4.3-alpha.2 (multi-platform beta)”（prerelease，CI 完成后更新状态）
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.3-alpha.2>
+- 版本规则：按 `AGENTS.md` §0 的「新功能 → alpha、修 bug → beta」规则，仍处于 `0.4.3` 新功能周期；自上版 `v0.4.3-alpha.1` 后又新增缩略图内存层/容量设置与缓存元数据索引，因此递增为 `0.4.3-alpha.2`。
 - 历史验收记录与逐轮记录归档：[HISTORY.md](HISTORY.md)
 
-## 1. 本轮变更（自 v0.4.2-beta3 起，更改 ID）
+## 1. 本轮变更（自 v0.4.3-alpha.1 起，更改 ID）
 
 ### 新增功能
 
-- `[FEAT-061]` 在线艺术家页的专辑卡片与在线专辑详情补充封面下载、缓存与显示；封面仅接受 https 地址，后台下载完成后回填快照。
-- `[FEAT-062]` 新增独立更新模块与设置→更新页：应用与 Lua 插件分别保存自动检查/自动更新策略（自动检查默认开且 24 小时最多一次，自动下载/自动更新默认关），Windows 可后台下载、校验 SHA-256 并在确认后启动安装包；Android/Linux 只跳转官方更新渠道。
-- `[FEAT-063]` Lua 插件改为 `versions/<version>/` + `current`/`previous` 指针的原子切换，首次更新迁移旧扁平目录，加载失败自动回滚；插件商店、版本检查与自动更新复用同一版本比较。
-- `[FEAT-064]` Android 按编译期发行渠道（Google Play / 第三方商店 / Direct APK）跳转对应官方更新入口，不自动下载 APK、不申请 `REQUEST_INSTALL_PACKAGES`、不做 OEM 安装器适配。
-- `[FEAT-065]` 宿主新增按 `plugin_id` 的请求并发上限与令牌桶限流（默认并发 4、容量 16、平均 8 次/秒、单次等待上限 2000ms），接入 HTTP、在线流式播放与下载，并导出限流指标与 `[host_rate_limit]` 诊断日志。
-- `[FEAT-066]` 在线搜索改为每个网关完成即回传 `SearchGateway`，后端按网关顺序累积并扁平化，终态发送 `SearchFinished`；慢源不再阻塞已返回结果，部分来源失败保留已显示内容。
-- `[FEAT-067]` 歌单页远程歌单按平台来源收起/展开，折叠状态按来源保存并跨刷新、同步、重启保留；桌面显示「收起/展开」+箭头，compact 仅箭头并保留完整无障碍标签，Windows/Linux/Android 共用。
+- `[FEAT-068]` 缩略图新增 16 MiB 内存 LRU（低水位 8 MiB），编码后的 PNG 经 `lilt-thumb:` served URL 直接交给界面解码，首次读盘后命中内存；缩略图磁盘淘汰时同步移除对应内存条目。
+- `[FEAT-069]` 设置→存储新增单一「封面缩略图缓存」上限选项（32/64/128/256 MB，默认 64 MB），持久化到 `state.json`，切换后后台按新容量清理；`LILT_THUMB_CACHE_LIMIT_MB` 仍可覆盖。
+- `[FEAT-070]` 封面与在线缓存新增 `covers/cover-index.json` 元数据索引：记录 key、相对路径、大小、最后访问 Unix 秒与清理状态（`present`/`evicted`），淘汰在线原图时同步移除派生缩略图与内存项。
 
 ### 修复问题
 
-- `[FIX-091]` 远程歌单点选/播放时整单进入播放队列并使用远程队列项，上一首/下一首、自动续播与重启恢复均在歌单内工作。
-- `[FIX-092]` Android 首页标题被 `BernAdaptive` 挤成竖排 → 紧凑端改用固定宽度图标按钮，真机截图确认标题横排。
-- `[FIX-093]` 合作艺人整串不可分且单艺人页漏掉合作曲 → 按显式分隔符与受控空格规则拆为逐名可点链接，单艺人页改用名称匹配并包含合作曲。
-- `[FIX-094]` 插件商店对预发布版本比较错误 → 使用数值化 SemVer 预发布比较，区分可更新、已是最新、本地高于仓库与无法比较。
-- `[FIX-095]` 自动检查失败重启后误报“已是最新版本” → 仅在存在成功版本记录时显示该状态。
-- `[FIX-096]` 关于页移除与设置→更新重复的更新按钮和状态行。
-- `[FIX-097]` 本地曲目补全按未满足的封面/歌词/翻译需求逐个网关继续，后续网关不再重复请求已完成项，并避免因缺少 `lyrics` 能力排除可提供封面的源。
-- `[FIX-098]` 艺术家查询中歌曲分页失败不再跳过同一网关的专辑查询。
-- `[FIX-099]` 艺术家/在线专辑查询失败后可显式重新打开重试，普通重建不自动重试。
-- `[FIX-100]` 在线搜索与在线播放拆分为独立状态字段，互不覆盖；搜索页/账户页与诊断分别显示。
-- `[FIX-101]` 在线查找/播放 worker panic、线程启动失败、插件重载或关闭 Lua 时统一回传失败终态并清理忙碌/“正在查找歌词”状态。
-- `[FIX-102]` 多个插件 runtime 共享同一目录的 `storage.json` 并发锁与重读合并，避免丢失更新、临时文件冲突与令牌不可见；损坏文件不覆盖。
-- `[FIX-103]` 在线搜索/艺术家/本地补全/在线专辑查询支持取消与 `FlightQueue` 单 runner，新请求替换旧任务后旧 worker 不再继续翻页、重试或下载封面。
-- `[FIX-104]` 在线播放就绪后的封面/歌词获取检查取消，切歌后旧任务不再请求或写入封面/歌词。
-- `[FIX-105]` 搜索入口对 405/406/429/-460/5xx/超时等瞬时错误自动退避重试，业务错误不重试。
-- `[FIX-106]` 在线专辑先返回曲目，封面由后台独立下载并回填；封面慢或失败不影响曲目展示。
-- `[FIX-107]` 搜索结果按同插件 `remote_id` 去重并提示相似版本组，跨来源与不同录音版本全部保留；在线行显示“同曲 · N 个版本”提示。
-- `[FIX-108]` 在线专辑与本地补全改为「标题 + 艺术家」优先的查询顺序，保持单任务内网关串行；记录真实插件采样结果。
+- `[FIX-109]` 生成的 384/768 封面缩略图只增不减 → 默认 64 MiB 总上限（`LILT_THUMB_CACHE_LIMIT_MB` 可覆盖），按最近使用时间淘汰最旧文件，通过 `lilt-thumb:` served URL 与调度访问刷新 LRU 时间，并始终保留最新文件。
+- `[FIX-110]` 缩略图清理触发/目标与约定不符、解码 worker 固定 2 个 → 改为容量 3/4 触发（默认 48 MiB）、清理到 5/8（默认 40 MiB），随容量等比缩放；解码 worker 按 `available_parallelism()` 取 2～4 个。
+- `[FIX-111]` 本地红心在在线已喜欢/已收藏时重复写入（网易云重复 `like=true` 刷新“最近喜欢”排序、B 站重复加入默认收藏夹） → 宿主本地已有在线喜欢记录时直接建立关联并沿用原收藏时间；状态未知时先调用可选插件操作 `favoriteState`，已匹配则只补关联/清理镜像，查询失败不猜测、不写在线，旧插件回退原行为；插件 `setFavorite` 也改为幂等，插件版本升至网易云 0.2.3、B 站 0.1.3。
+- `[FIX-112]` `covers/` 与 `lyrics/online_local_*.json` 留在数据目录被 MIUI 备份打包 → 全部迁至平台缓存目录（`LILT_DATA_DIR` 隔离实例落 `data/cache`），启动时清理旧 `<data>/streams`、`spool`、`covers`、`lyrics`；旧缓存均为可再生成数据。
+- `[FIX-113]` 内嵌封面失去引用后从不清理 → 扫描结果新增完整成功状态（`WalkDir`/元数据错误、worker 异常、空目录/根缺失、SAF 失败均不完整），仅完整且非空扫描后按 `covers/cover-orphans.json` 首次发现账本保留 7 天再回收无前缀 16/64 位 hex 孤儿封面；同图多曲共享只在最后无引用时删除，在线前缀与非 hex 文件不触碰。
+- `[FIX-114]` 在线原图只增不减且缺失后无法重新下载 → 新增独立在线原图预算（默认 128 MiB、96 MiB 触发、80 MiB 目标），按最后访问时间淘汰，当前播放/在线专辑详情/艺术家页封面与头像受保护；失效内存引用统一清理，缺失后按 60 秒冷却重新下载，离线时静默降级为无封面。
+- `[FIX-115]` 封面缓存键依赖跨工具链不稳定的 64 位 `DefaultHasher`，损坏缓存被永久复用，旧 16 位键缓存无清理 → 内嵌封面与在线封面/歌词/头像/专辑键全部改用 SHA-256（64 位 hex），已存在缓存校验大小与完整字节、不一致时原子重写，启动时清理旧 16 位 hex 在线封面与 `online_local_<16hex>.json` 歌词缓存。
 
 ## 2. 自动化与本地验证
 
-- 本版发布准备（2027-01-02）重跑并通过：`cargo fmt --all --check`；`cargo clippy --locked --offline --workspace -- -D warnings`；离线 `cargo test --locked --offline --workspace` → **265 passed / 6 ignored**（audio 7、backend 177 + 2 ignored、core 4、domain 5、lua 72 + 2 ignored + 2 live ignored）；`cargo deny --offline check` → `advisories ok, bans ok, licenses ok, sources ok`（仅上游 `duplicate` 告警）；双端 `bern check --target windows`/`--target android`（56 components / 3 windows）；Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`）。
-- 功能轮次记录：`FIX-092` 经 Android 真机重打包安装截图确认；`FEAT-061`/`FIX-091`/`FIX-093` 在隔离 Windows 实例或夹具远端歌单中做过原生验证；`FEAT-062`/`FEAT-063` 在隔离 Windows 实例验证更新检查、版本目录切换与破坏入口后的自动回滚；其余在线查找、限流、取消、搜索去重分组与歌单收起主要依据单测、静态检查与静态模拟预览（详见 `AGENTS.md` 对应条目）。
-- 本次发布准备仅改版本号、CI/本地打包默认值、发布说明与文档；**未重跑**本地 Windows release 打包、原生窗口点击、Android 真机/Linux 实测；产物由 GitHub Actions 在 tag 推送后构建。
+- 本轮功能提交（2027-01-02）后重跑并通过：`cargo fmt --all --check`；`cargo clippy --locked --offline --workspace -- -D warnings`；离线 `cargo test --locked --offline --workspace` → **301 passed / 6 ignored**（audio 7、backend 213 + 2 ignored、core 4、domain 5、lua 72 + 2 ignored + 2 live ignored）；`cargo deny --offline check` → `advisories ok, bans ok, licenses ok, sources ok`（仅上游依赖 `duplicate` 告警）。
+- 功能轮次验证范围：`FEAT-068`/`FEAT-069`/`FIX-109`/`FIX-110` 与 `FIX-112` 仅单测与静态检查；`FIX-111` 单测覆盖已喜欢/已取消跳过写入、状态不同仍写入、旧插件回退、状态查询失败 fail-closed 与时间沿用，临时加载真实插件验证 `favoriteState` 声明与未登录返回 401；`FIX-113`–`FIX-115`/`FEAT-070` 单测覆盖扫描完整态、孤儿账本、在线 LRU/protected/派生缩略图清理、索引持久化、SHA-256 键稳定、损坏重建与旧键清理。
+- 本次发布准备仅改版本号、CI 默认值/发布说明、本地打包默认值、`docs/BETA-RELEASE.md`、`AGENTS.md`、`TODO.md`；**未重跑**本地 Windows release 打包、`bern check`、Android Rust check、原生窗口点击与 Android/Linux 真机测试；产物由 GitHub Actions 在 tag 推送后构建。
 
 ## 3. CI 与发行产物
 
-- tag `v0.4.3-alpha.1` 推送后由 `.github/workflows/multiplatform-beta.yml` 触发全平台构建、打包并创建/更新 GitHub prerelease；当前构建状态待 CI 完成后更新。
-- 预期资产：Windows x64 `Sulafat-0.4.3-alpha.1-windows-x64-setup.exe`（推荐）/ `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
-- Android：`0.4.3-alpha.1` 的 `versionCode` 为 403101（高于 `0.4.2-beta3` 的 402203）；CI 在 `bern package` 后执行 `scripts/patch-android-version.py --check` 并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`。
+- tag `v0.4.3-alpha.2` 推送后由 `.github/workflows/multiplatform-beta.yml` 触发全平台构建、打包并创建/更新 GitHub prerelease；当前构建状态待 CI 完成后更新。
+- 预期资产：Windows x64 `Sulafat-0.4.3-alpha.2-windows-x64-setup.exe`（推荐）/ `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
+- Android：`0.4.3-alpha.2` 的 `versionCode` 为 403102（高于 `v0.4.3-alpha.1` 的 403101，同签名可覆盖升级）；CI 在 `bern package` 后执行 `scripts/patch-android-version.py --check` 并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`。
 
 ## 4. 已知限制 / 未验证
 
-- `FEAT-062`/`FEAT-063`/`FEAT-064`：未实际运行下载的 Windows setup 完成安装，未在 Android/Linux 真机验证更新渠道跳转；未实现更新元数据的 Ed25519 签名；Android Developer Verification 与 Play App Signing 尚未注册/配置；插件版本回滚仅在隔离 Windows 实例验证。
-- `FEAT-065`/`FEAT-066`、`FIX-102`–`FIX-108`：仅单测、静态检查与静态模拟预览，**未在原生窗口/Android/Linux 实测**；阻塞中的 HTTP 请求无法瞬时中断，仍受平台超时约束；限流拒绝未用真实 HTTP 429 端到端验证；`sulafat.bilibili` 的 `search` 不支持 `types=["albums"]`；本地补全与艺术家/专辑网关保持单任务内串行，未启用有界并发。
-- `FEAT-067`：收起/展开只做单测、双端 Bern 检查、Android Rust check 与静态模拟预览，**未在原生窗口点击验证**；预览图位于被忽略的 `vibe_images/`，不进入版本库。
-- `FIX-091`：用夹具远端歌单原生验证队列整单入队、切歌与重启恢复，但未验证真实在线音频连续播放/自动续播与缓存；未在 Android/Linux 实测。
-- `FEAT-061`/`FIX-093`：在隔离 Windows 实例用真实插件验证，未在 Android/Linux 实测；`FIX-092` 仅用复用旧 Rust 引擎的 Android 新 APK 验证首页标题布局，未跑完整真机 UI 回归。
-- `FIX-097`–`FIX-101`：仅单测与静态检查，未做原生点击、线程启动失败注入或在线慢源真机复测。
+- `FEAT-068`/`FEAT-069`/`FIX-109`/`FIX-110`：仅单测、双端 Bern 检查（历史轮次）与静态检查，**未构建/启动原生应用，未在 WinUI/Linux/Android 真机验证 served 图片显示、内存/磁盘淘汰与设置切换**；缩略图缓存设置 UI 预览为静态模拟渲染图（历史记录）。
+- `FIX-112`：仅单测与静态检查，**未在 Android 真机验证 cacheDir 写入、系统清缓存后的重扫/重拉与备份排除**。
+- `FIX-111`：**未用真实账号联网验证喜欢/取消写入与排序**；已实现 `favoriteState` 的两个外部插件位于独立仓库 `houmu05/sulafat-plugins`，用户已安装副本需更新插件后才生效。
+- `FEAT-070`/`FIX-113`–`FIX-115`：仅单测与静态检查，**未在原生应用或 Android/Linux 真机验证扫描完整态、7 天孤儿账本、真实在线封面下载/重拉、离线降级、旧键清理与异步 UI 读取**；在线原图 LRU 默认预算 128 MiB 为内部设定（`LILT_ONLINE_COVER_CACHE_LIMIT_MB` 可覆盖），未新增设置项。
 - 通用限制：Windows `setup.exe` 未代码签名（SmartScreen 可能提示）；Android 使用 release 签名时同签名可直接覆盖升级，切换签名前需卸载；CI 尚未完成前，本文件不宣告发行产物可用。

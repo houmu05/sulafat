@@ -17,6 +17,15 @@
 - **发行标签描述约定**：tag 描述只列本版本的「功能更新」「Bug 修复」两个板块；内容以自上一个发行 tag 以来的 commit 为准；没有内容的板块写“无”，不要把之前版本的描述带入新版本。
 - **版本迭代规则（2027-01-02 起）**：新功能发布使用 `-alpha.N`，只修 bug 的发布使用 `-beta.N`。进入新的功能周期时把版本号第三段 +1 并从 `alpha.1` 开始（如 `0.4.2-beta3` → `0.4.3-alpha.1`）；同一周期继续发新功能只递增 `alpha.N`；进入修复阶段后沿用当前第三段版本号，从 `beta.1` 起递增（如 `0.4.3-beta.1`）；`beta` 之后若再新增功能，第三段 +1 并重新从 `alpha.1` 开始。tag 名使用 `v<version>`，必须与 `lilt/Bern.toml`、CI/本地打包默认版本和发布说明一致；含新功能的发布不得只标 beta，仅修 bug 的发布不得标 alpha。
 
++## 2027-01-02 发布 v0.4.3-alpha.2
+
+**新增功能**
+- 无（发布准备：按「新功能 → alpha、修 bug → beta」规则，仍处于 `0.4.3` 新功能周期；自上一发行标签 `v0.4.3-alpha.1` 后新增 `FEAT-068`/`FEAT-069`/`FEAT-070`，版本从 `0.4.3-alpha.1` 递增为 `0.4.3-alpha.2`；应用版本 `lilt/Bern.toml`、GitHub Actions 默认版本标签与本地打包脚本默认标签升至 `0.4.3-alpha.2`，刷新 `docs/BETA-RELEASE.md`；CI 发布正文与发行标签描述仅保留「功能更新」「Bug 修复」两个板块，内容按自 `v0.4.3-alpha.1` 起的 `FEAT-068`–`FEAT-070` 与 `FIX-109`–`FIX-115` 汇总；Android versionCode 403102，高于 `v0.4.3-alpha.1` 的 403101）。
+
+**修复**
+- 无（验证口径：本次仅版本号、CI 默认值/发布说明、本地打包参数与文档变更，未改 Rust 代码；发布准备未重跑 cargo 构建测试/`bern check`/Android `cargo check`，功能轮次已验证 `cargo fmt --all --check`、离线 `cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **301 passed / 6 ignored** 与 `cargo deny --offline check`；tag `v0.4.3-alpha.2` 推送后由 CI 构建发行包，未在本地重跑完整打包、原生或真机测试）。
+
+
 ## 2027-01-02 封面缓存治理 P1a/P1b/P2（单测与静态检查通过，未原生/真机实测）
 
 **新增功能**
@@ -491,10 +500,10 @@
   - `TODO.md`：AI 向的任务列表（`[x]` 已实测、`[~]` 部分实现或缺验证、`[ ]` 未做）。
   - `docs/BETA-RELEASE.md`：当前版本验收记录；`docs/HISTORY.md`：历史逐轮记录归档（不默认加载）。
 
-## 2. 当前版本基线（v0.4.3-alpha.1，2027-01-02）
+## 2. 当前版本基线（v0.4.3-alpha.2，2027-01-02）
 
-- 当前发行标签：`v0.4.3-alpha.1`（`lilt/Bern.toml` 应用版本 `0.4.3-alpha.1`，验收见 `docs/BETA-RELEASE.md`）；历史版本序列：`v0.4.2-beta3`、`v0.4.2-beta2`、`v0.4.2-beta1`、`v0.4.2-alpha.3`、`v0.4.2-alpha.1`、`v0.4.1-alpha.8`、`v0.4.1-alpha.7`、`v0.4.1-alpha.6`、`v0.4.1-alpha.5`、`v0.4.1-alpha.4`、`v0.4.1-alpha.3`、`v0.4.1-alpha.2`、`v0.4.1-alpha`、`v0.3.4-rc1`、`v0.3.3`、`v0.3.2-beta.2`、`v0.3.2-beta.1`、`v0.3.1`、`v0.3.0-beta.6`。平台：Windows x64、Linux x86_64/arm64、Android arm64；工具链：rustc 1.100.1 / cargo 1.100.1 / Bern 0.7.4。
-- 当前能力摘要：本地曲库扫描与两级缩略图、专辑聚类/分页、队列分页与拖拽排序、全量歌词跟随、歌词三层视觉状态（FEAT-029）、确定性每日专辑推荐（FEAT-030，四类板块补齐）与播放队列意图/持久化（FEAT-031）、本地缺失封面/歌词自动在线补全（FEAT-034）、系统“打开方式”/外部文件直接播放、Android SAF 媒体库与下载/导出文件夹选择（无所有文件访问权限）、音频输出流断开自动重建、Lua 插件管理（启用开关、卸载、网络授权、商店哈希校验、控制台）、外部 `sulafat.netease`/`sulafat.bilibili` 插件、在线播放边下边播与完整缓存秒开（FEAT-027）、在线流缓存治理/运行时可调配额与清理（FEAT-032/033）、按 Lua 来源分组的远程歌单同步与按需曲目缓存（FEAT-053）、远程歌单整单进入播放队列并在重启后保留（FIX-091）、按来源收起远程歌单并记住折叠状态（FEAT-067）、Windows/Linux/Android 直连固定 IP + rustls HTTPS 与平台代理传输（FEAT-028/FIX-040）、显式 Fake-IP 策略与存储设置、导出错误日志到 SAF、独立更新模块（FEAT-062/063：应用与 Lua 插件两套独立更新策略、默认自动检查且每 24 小时最多一次、手动安装/自动下载需确认、SHA-256 校验、插件版本目录原子切换与启动失败回滚）。
+- 当前发行标签：`v0.4.3-alpha.2`（`lilt/Bern.toml` 应用版本 `0.4.3-alpha.2`，验收见 `docs/BETA-RELEASE.md`）；历史版本序列：`v0.4.3-alpha.1`、`v0.4.2-beta3`、`v0.4.2-beta2`、`v0.4.2-beta1`、`v0.4.2-alpha.3`、`v0.4.2-alpha.1`、`v0.4.1-alpha.8`、`v0.4.1-alpha.7`、`v0.4.1-alpha.6`、`v0.4.1-alpha.5`、`v0.4.1-alpha.4`、`v0.4.1-alpha.3`、`v0.4.1-alpha.2`、`v0.4.1-alpha`、`v0.3.4-rc1`、`v0.3.3`、`v0.3.2-beta.2`、`v0.3.2-beta.1`、`v0.3.1`、`v0.3.0-beta.6`。平台：Windows x64、Linux x86_64/arm64、Android arm64；工具链：rustc 1.100.1 / cargo 1.100.1 / Bern 0.7.4。
+- 当前能力摘要：本地曲库扫描与两级缩略图、专辑聚类/分页、队列分页与拖拽排序、全量歌词跟随、歌词三层视觉状态（FEAT-029）、确定性每日专辑推荐（FEAT-030，四类板块补齐）与播放队列意图/持久化（FEAT-031）、本地缺失封面/歌词自动在线补全（FEAT-034）、系统“打开方式”/外部文件直接播放、Android SAF 媒体库与下载/导出文件夹选择（无所有文件访问权限）、音频输出流断开自动重建、Lua 插件管理（启用开关、卸载、网络授权、商店哈希校验、控制台）、外部 `sulafat.netease`/`sulafat.bilibili` 插件、在线播放边下边播与完整缓存秒开（FEAT-027）、在线流缓存治理/运行时可调配额与清理（FEAT-032/033）、按 Lua 来源分组的远程歌单同步与按需曲目缓存（FEAT-053）、远程歌单整单进入播放队列并在重启后保留（FIX-091）、按来源收起远程歌单并记住折叠状态（FEAT-067）、Windows/Linux/Android 直连固定 IP + rustls HTTPS 与平台代理传输（FEAT-028/FIX-040）、显式 Fake-IP 策略与存储设置、导出错误日志到 SAF、独立更新模块（FEAT-062/063：应用与 Lua 插件两套独立更新策略、默认自动检查且每 24 小时最多一次、手动安装/自动下载需确认、SHA-256 校验、插件版本目录原子切换与启动失败回滚）、缓存治理（FEAT-068/069/070、FIX-109/110/112/113/114/115：缩略图内存层与容量/磁盘 LRU、缓存目录迁移、内嵌封面 7 天孤儿回收、在线原图 128 MiB LRU 与缺失重拉、SHA-256 键与元数据索引）。
 - 发行包由 `.github/workflows/multiplatform-beta.yml` 构建并发布到 GitHub Releases；本地 `artifacts/release/` 只是未入库暂存，可随时清理。
 
 ## 3. 架构与工程实现
@@ -564,7 +573,7 @@ Player/
 
 - 数据目录：桌面 `%LOCALAPPDATA%\Lilt`；非 Windows 依次 `XDG_DATA_HOME/lilt`、`$HOME/.local/share/lilt`、`.lilt-data`；Android `external_files_dir()/lilt`；`LILT_DATA_DIR` 始终优先并重定向整个目录；`LILT_LIBRARY_DIR` 覆盖默认音乐文件夹，非 Android 默认音乐文件夹按 `XDG_MUSIC_DIR` → `user-dirs.dirs` 的 `XDG_MUSIC_DIR` → `$HOME/Music` 解析并优先已存在目录（Linux 本地化目录与 Flatpak `xdg-music` 授权）。
 - 目录内容：`state.json`（收藏/加入与收藏时间/最近播放/歌单/远程歌单与来源状态 `remote_playlists`/`remote_playlist_sources`/已收起的远程歌单来源 `collapsed_remote_playlist_sources`/音量/外观/在线音质/播放模式/队列 `queue_tracks/queue_origins/queue_current/play_mode/queue_touched_at`/上次扫描文件夹/插件开关与网络授权/账户网关/退出最小化/无边框窗口/在线缓存上限 `cache_limit_mb`/缩略图缓存上限 `thumb_cache_limit_mb`/Android SAF 下载文件夹 `download_folder`/Fake-IP 开关 `allow_fake_ip`/保留重复哈希 `kept_duplicate_hashes` 等；临时文件同步后原子替换，解析失败备份 `state.json.corrupt-*`）、`recommendation.json`（确定性每日推荐与曝光历史，不写 SQLite）、`diagnostics.report.txt`（导出错误日志；Android 成功导出到 SAF 时删除应用目录临时副本）、`plugins/`、`plugin_data/<id>/storage.json`、`lua.enabled`。
-- **可再生缓存目录（FIX-056/FIX-112）**：`cache_root()` 优先 `bern::storage::cache_dir()`（Android 为应用内部 cache 目录，系统备份/换机迁移排除；Linux `$XDG_CACHE_HOME/dev.lilt.player`、Windows `%LOCALAPPDATA%\dev.lilt.player\Cache`），`LILT_DATA_DIR` 重定向时落在 `<data>/cache`；其中含 `streams/<provider>/<request-key>.<variant-key>.<suffix>` + sidecar `.meta`（FEAT-032/033：SHA-256 稳定键、状态 Writing/Complete/Invalid、默认配额桌面 512 MiB / Android 256 MiB 可在设置调整（256 MB–4 GB）、LRU、租约、取消、启动恢复清理，跳过 `streams/saf`）、`spool/<provider>/<nonce>.<suffix>`（非持久化临时）、`streams/saf/`（Android SAF 播放缓存）、`covers/`（FIX-112 迁入；原图：`<16位hex>.<ext>` 本地内嵌封面、`online_<id>.jpg`、`online_local_*`、`artist_online_*`、`online_album_*`；原图仍无总上限，P1a/P1b 待做）、`covers/thumbs/{384,768}/<key>.png`（FIX-109/110：默认磁盘容量 64 MiB、48 MiB 触发、40 MiB 清理目标，按最近使用时间淘汰，设置→存储可选 32/64/128/256 MB，`LILT_THUMB_CACHE_LIMIT_MB` 可覆盖；另有 16 MiB 内存 LRU（低水位 8 MiB），经 `lilt-thumb:` served URL 供 `Image` 内存解码）、`lyrics/online_local_<key>.json`（FIX-112 迁入；本地曲目在线补全歌词）。启动时 `migrate_legacy_cache_dirs` 删除旧 `<data>/streams`、`spool`、`covers`、`lyrics`（FIX-112 不迁移旧缓存；内嵌封面由扫描重建、在线封面/歌词联网重新拉取）；缓存文件被系统清理后 lookup/prepare/clear/LRU 会回收失效条目并归零账目。
+- **可再生缓存目录（FIX-056/FIX-112）**：`cache_root()` 优先 `bern::storage::cache_dir()`（Android 为应用内部 cache 目录，系统备份/换机迁移排除；Linux `$XDG_CACHE_HOME/dev.lilt.player`、Windows `%LOCALAPPDATA%\dev.lilt.player\Cache`），`LILT_DATA_DIR` 重定向时落在 `<data>/cache`；其中含 `streams/<provider>/<request-key>.<variant-key>.<suffix>` + sidecar `.meta`（FEAT-032/033：SHA-256 稳定键、状态 Writing/Complete/Invalid、默认配额桌面 512 MiB / Android 256 MiB 可在设置调整（256 MB–4 GB）、LRU、租约、取消、启动恢复清理，跳过 `streams/saf`）、`spool/<provider>/<nonce>.<suffix>`（非持久化临时）、`streams/saf/`（Android SAF 播放缓存）、`covers/`（FIX-112 迁入；原图：`<64位hex SHA-256>.<ext>` 内嵌封面（FIX-115；旧 16 位 hex 文件由孤儿账本在 7 天后回收）、`online_<id>.<ext>`、`online_local_<64hex>.<ext>`、`artist_online_<64hex>.<ext>`、`online_album_<64hex>.<ext>`；在线原图由 FEAT-070/FIX-114 的 `covers/cover-index.json` 索引与独立 128 MiB LRU（96 MiB 触发/80 MiB 目标，`LILT_ONLINE_COVER_CACHE_LIMIT_MB` 可覆盖）管理，当前视图/播放封面保护，缺失按 60 秒冷却重拉；`covers/cover-orphans.json` 记录内嵌封面孤儿首次发现时间，默认 7 天后回收）、`covers/thumbs/{384,768}/<key>.png`（FIX-109/110：默认磁盘容量 64 MiB、48 MiB 触发、40 MiB 清理目标，按最近使用时间淘汰，设置→存储可选 32/64/128/256 MB，`LILT_THUMB_CACHE_LIMIT_MB` 可覆盖；另有 16 MiB 内存 LRU（低水位 8 MiB），经 `lilt-thumb:` served URL 供 `Image` 内存解码）、`lyrics/online_local_<64hex>.json`（FIX-112 迁入，FIX-115 键改为长度前缀 SHA-256；本地曲目在线补全歌词）。启动时 `migrate_legacy_cache_dirs` 删除旧 `<data>/streams`、`spool`、`covers`、`lyrics`（FIX-112 不迁移旧缓存；内嵌封面由扫描重建、在线封面/歌词联网重新拉取）；缓存文件被系统清理后 lookup/prepare/clear/LRU 会回收失效条目并归零账目。
 - **Android SAF**：通过系统文件夹选择器（`content://.../tree/...`，自动 `takePersistableUriPermission`）选择媒体库，无需 `all_files_access`/`MANAGE_EXTERNAL_STORAGE`：`LiltDraft.picked_folder: MediaSource` 经 `Button(pick:, files: "folder")` 返回，动作 `scan_document(folder: MediaSource)` 进入 `begin_scan`；tree URI 持久化在 `state.json` 的 `library_folder`；扫描用 `bern::files::walk` + `bern::files::open` 交给 lofty，播放时 `materialize_document` 流式复制到 `<cache>/streams/saf/<hash>.<ext>`；SAF 下载导出暂不支持。设置/首页文案用快照 `platform_label` 与运行时 `data_dir`。
 - **曲库分类目录（FEAT-058/FIX-080）**：桌面（Windows/Linux）与 Android SAF 的曲库根目录统一创建 `Logs/`、`Sulafat Download/`、`Local Music/`、`Lyrics/`；桌面在线下载写入 `Sulafat Download/`，下载歌词与本地曲目在线歌词补全写入 `Lyrics/<歌手 - 歌名>.lrc`（同名跳过；桌面原子写、Android SAF 导出），日志导出写 `Logs/`；旧 `Sulafat Downloads/`（旧版目录名）自动安全合并（桌面在扫描时；Android 由 `scripts/patch-android-runtime.py` 的 `exportPath` 补丁在导出 `Sulafat Download` 时用 `DocumentContract.moveDocument`），同内容去重、异内容编号 `(2)`、不覆盖，旧目录清空后移除；桌面与 Android SAF 扫描都会从 `Lyrics/` 按音频 stem、去编号 stem、元数据名称关联 LRC（不再只认同目录同名）。
 - Lua `storage` 按插件隔离、1 MiB 上限；未声明 permission 时读静默、写报错。
@@ -584,7 +593,7 @@ Player/
 - **在线能力**：外部插件提供搜索/歌词/取流/音质选择/二维码与 Cookie 登录；边下边播（约 10 秒预缓冲）与完整缓存秒开 + FEAT-032 流缓存治理；Linux HTTPS / Android JNI HTTPS。
 - **Lua 插件**：设置→Lua 插件含启用开关、重载、网络授权、商店、控制台、卸载；示例在 [`examples/plugins`](examples/plugins)。
 
-## 5. 当前边界与未验证（v0.4.3-alpha.1）
+## 5. 当前边界与未验证（v0.4.3-alpha.2）
 
 - **在线能力依赖外部插件**：应用默认不随包分发任何在线插件；纯本地模式不发起在线请求；本地与在线结果未做统一来源去重/排序（在线搜索内部才做同插件 remote_id 去重与相似组提示）；写入类操作（歌单增删改/收藏/评论/推荐等）仍只暴露给插件，未接 UI，界面只接公开搜索、歌词、取流、登录与远程歌单只读同步。2027-01-02 第二、三批已接入共享存储、宿主插件级限流/指标、取消令牌与 `FlightQueue` 单 runner、逐网关搜索回传/重试、专辑曲目/封面解耦、搜索去重分组与真实插件查询顺序采样（FEAT-065/066、FIX-102..108），**仅单测、静态检查与 mock 预览验证，未原生窗口/Android/Linux 实测**；UI 分组提示预览 `vibe_images/sulafat-online-search-grouping-preview.png` 为静态模拟渲染图（随 2027-01-02 提交并入）；阻塞中的 HTTP 请求无法瞬时中断（取消在下一个检查点生效，仍受平台超时约束）；限流拒绝未用真实 HTTP 429 端到端验证；真实采样显示 `sulafat.bilibili` 的 `search` 不支持 `types=["albums"]`，其在线专辑解析无解（属外部插件）；本地补全与艺术家/专辑网关仍是单任务内串行，未启用有界并发。
 - **登录与凭据**：真实二维码扫码端到端登录与会话识别未做完整联网实测；VIP/SVIP 音质提升仅由插件层联网探针验证，应用内下载/播放页未重新点击复查；短信/密码/导出 Cookie 未接界面。
@@ -614,7 +623,7 @@ cd "C:\Users\houmu\Documents\deepseek-harness\Player"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-beta.ps1
 ```
 
-- 脚本默认版本标签 `0.4.3-alpha.1`（应用版本从 `lilt/Bern.toml` 读取）：Rust 单元测试 → `bern check --target windows` → `bern build --target windows --release` → 组装便携目录 → 隔离数据目录冒烟（3 首 WAV 夹具、进度推进、暂停/继续、随机模式、Lua 启停、截图）→ ZIP + `.sha256`。同名发布拒绝覆盖；改 `-Version` 或先清理旧产物。**脚本含中文字面量，必须保持 UTF-8 with BOM 与 CRLF**；不能用 Git Bash 默认 `/tmp` 作 `TEMP`（需传短 Windows 路径如 `TEMP='C:\Users\houmu\s3' TMP='C:\Users\houmu\s3'`）。
+- 脚本默认版本标签 `0.4.3-alpha.2`（应用版本从 `lilt/Bern.toml` 读取）：Rust 单元测试 → `bern check --target windows` → `bern build --target windows --release` → 组装便携目录 → 隔离数据目录冒烟（3 首 WAV 夹具、进度推进、暂停/继续、随机模式、Lua 启停、截图）→ ZIP + `.sha256`。同名发布拒绝覆盖；改 `-Version` 或先清理旧产物。**脚本含中文字面量，必须保持 UTF-8 with BOM 与 CRLF**；不能用 Git Bash 默认 `/tmp` 作 `TEMP`（需传短 Windows 路径如 `TEMP='C:\Users\houmu\s3' TMP='C:\Users\houmu\s3'`）。
 
 ### 6.1a 跨平台 GitHub Actions 构建
 
@@ -662,15 +671,15 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 - 应用 exe 与生成 CLI 都要从短 ASCII 目录运行；控制套接字路径限制见 §1。`cargo test --locked --offline -p …` 可用（本地 registry 缓存完整时）；`cargo fmt --all`。
 - 演示请自备本地曲库（旧演示库已移除）；打包冒烟自建 3 首 WAV 夹具，不触碰个人曲库/个人状态目录。
 
-### 6.3 当前发行产物（v0.4.3-alpha.1）
+### 6.3 当前发行产物（v0.4.3-alpha.2）
 
-- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.3-alpha.1>（prerelease，CI 产物待 tag 推送后构建）；验收与限制见 `docs/BETA-RELEASE.md`。
+- 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.3-alpha.2>（prerelease，CI 产物待 tag 推送后构建）；验收与限制见 `docs/BETA-RELEASE.md`。
 - 资产：Windows x64 `setup.exe` 与便携 ZIP；Linux x86_64/arm64 `.deb`/`.flatpak`/`.tar.gz`；Android arm64 APK；每个文件附 `.sha256` 与 `SHA256SUMS.txt`。
 - 本地 `artifacts/release/` 只是临时暂存（未入库、可清理）；发行以 GitHub Release 与 CI 产物为准。
 
 ## 7. 测试与验证口径
 
-- 当前基线（v0.4.3-alpha.1；2027-01-02 FIX-112 后）：离线 `cargo test --locked --offline --workspace` **284 passed / 6 ignored**（audio 7、backend 196 + 2 ignored live、core 4、domain 5、lua 72 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因；仅上游 duplicate 告警）通过；`bern check --target windows` / `--target android`（56 components / 3 windows）通过；缩略图缓存与 FIX-112 缓存目录迁移仅单测/静态检查，**未构建原生应用，未在 Android/Linux 真机验证 served 图片、淘汰/设置切换、cacheDir 写入与备份排除；UI 预览 `vibe_images/sulafat-storage-thumbnail-cache-preview.png` 为静态模拟渲染图（待用户确认）**。Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）为此前记录的通过状态，本轮未重跑；Windows release 重构建（Bern 0.7.4 CLI，经 shim 注入 FIX-081 新版解码池补丁并重建 PCH）成功；本机 Windows 构建时若 PATH 含畸形条目（如带未闭合引号的 `C:\Program Files\dotnet"`）会使 `vcvarsall.bat` 解析失败（`\Windows was unexpected at this time.`），用清理后的 PATH 可构建，与代码无关。Windows release 隔离实例验证播放页重做、三态进度条拖动、二级菜单圆角/半透明与音量弹层（见 FEAT-055/056、FIX-072/073/074）；FIX-091 用隔离夹具远端歌单原生验证队列整单入队、切歌与重启恢复（真实取流未验证）；FEAT-067 只做单测/双端 Bern 检查/Android Rust check 与静态模拟预览，**未构建或启动原生窗口实点收起/展开**。Windows live HTTPS 冒烟与真实在线账号歌单同步保持为未验证/历史记录。
+- 当前基线（v0.4.3-alpha.2；2027-01-02 FEAT-070/FIX-113–115 后）：离线 `cargo test --locked --offline --workspace` **301 passed / 6 ignored**（audio 7、backend 213 + 2 ignored、core 4、domain 5、lua 72 + 2 ignored + 2 live ignored）；`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（`advisories ok, bans ok, licenses ok, sources ok`，`lilt/deny.toml` 精确忽略上游 `RUSTSEC-2026-0543` chrono 0.4.46 与 `RUSTSEC-2026-0724` zbus 5.19.0 并注明原因；仅上游 duplicate 告警）通过；`bern check --target windows` / `--target android`（56 components / 3 windows）通过；缩略图缓存（FEAT-068/069、FIX-109/110）、FIX-111 喜欢同步去重、FIX-112 缓存目录迁移与 FEAT-070/FIX-113–115 封面缓存治理仅单测/静态检查，**未构建原生应用，未在 Android/Linux 真机验证 served 图片、淘汰/设置切换、cacheDir 写入与备份排除、扫描完整态、7 天孤儿账本、在线封面重拉/离线降级与旧键清理；UI 预览 `vibe_images/sulafat-storage-thumbnail-cache-preview.png` 为历史静态模拟渲染图（待用户确认）**。Android `cargo check --locked --offline --target aarch64-linux-android -p lilt-backend -p lilt-core -p lilt-lua`（本机 NDK `.tools/android-ndk-r30`：`CC_aarch64_linux_android`/`CXX_aarch64_linux_android` 指向 `aarch64-linux-android28-clang.cmd`、`AR_aarch64_linux_android=llvm-ar.exe`、`CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` 同 clang wrapper）为此前记录的通过状态，本轮未重跑；Windows release 重构建（Bern 0.7.4 CLI，经 shim 注入 FIX-081 新版解码池补丁并重建 PCH）成功；本机 Windows 构建时若 PATH 含畸形条目（如带未闭合引号的 `C:\Program Files\dotnet"`）会使 `vcvarsall.bat` 解析失败（`\Windows was unexpected at this time.`），用清理后的 PATH 可构建，与代码无关。Windows release 隔离实例验证播放页重做、三态进度条拖动、二级菜单圆角/半透明与音量弹层（见 FEAT-055/056、FIX-072/073/074）；FIX-091 用隔离夹具远端歌单原生验证队列整单入队、切歌与重启恢复（真实取流未验证）；FEAT-067 只做单测/双端 Bern 检查/Android Rust check 与静态模拟预览，**未构建或启动原生窗口实点收起/展开**。Windows live HTTPS 冒烟与真实在线账号歌单同步保持为未验证/历史记录。
 - 真实插件 live 测试：`LILT_NETEASE_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_netease -- --ignored --nocapture`；`LILT_BILIBILI_PLUGIN=<本机插件副本>` + `cargo test -p lilt-lua --test live_bilibili -- --ignored --nocapture`；网络/Schannel 需要正常权限进程。测试**不得打印 Cookie、完整签名 URL 或请求头**；不要读取 Lazer 的 `lua_plugin_data`。
 - 完成口径：没有原生构建、真实控件/UIA 操作、包体/内存实测，不写“已完成”；未验证项写进 `TODO.md` 与 §5。`artifacts/` 只放产品展示图（README/发行页展示用），**不要放测试/验证截图**；本地验证截图放忽略目录（如 `.tmp/`、`.tools/tmp/`、`vibe_images/`）且不要提交。冒烟与测试使用独立临时数据目录和短 ASCII 路径。
 - 许可证核验口径：`LICENSE` 为 GPLv3 官方文本（35,149 字节，SHA-256 `3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986`），`cargo metadata --no-deps` 中 7 个 workspace 包许可均为 `GPL-3.0-or-later`。历史验证细节见 `docs/HISTORY.md`。
@@ -678,14 +687,14 @@ $cli = "$root\lilt\target\bern\windows\bin\lilt.exe"
 ## 8. 上下文重启后的第一件事
 
 1. 先读本文件、[`TODO.md`](TODO.md)、当前 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；需要时再读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/UI-UX-PLAN.md`](docs/UI-UX-PLAN.md)、[`docs/PLUGINS-NETEASE.md`](docs/PLUGINS-NETEASE.md)、[`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)。**不要默认读取 `docs/HISTORY.md`**（仅在需要追溯旧变更时检索）。
-2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 284 passed / 6 ignored），再按需 `bern check --target windows` / `--target android`（56 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.3-alpha.1`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
+2. 在 `lilt/` 设置 `.tools` 工具链环境（§6.2），先跑 `cargo test --locked --offline --workspace`（基线 301 passed / 6 ignored），再按需 `bern check --target windows` / `--target android`（56 components / 3 windows）与 `bern build --target windows --release`。`scripts/build-windows-beta.ps1` 默认标签 `0.4.3-alpha.2`，同名发布会拒绝覆盖；脚本必须保持 UTF-8 with BOM。
 3. 开发调试：按 §6.2；应用与 CLI 从短 ASCII 目录运行，启动用 `UseShellExecute=false`；TEMP/TMP 不要过长。不要删除 `.tools/`。
 4. **下一步**：源码主线仍是 `lilt/` Rust + Bern 原生单二进制（无 WebView/Chromium/Node）；不把 Lua 子集称为“完整 Lazer 兼容”，闭源插件源码严禁打进包。当前任务见 [`TODO.md`](TODO.md)（含等待用户决定外观 DPI 与播放引擎方向、Android 真机验证、真实账号联网回归等）。
 
 ## 9. 文档与历史归档索引
 
 - [`TODO.md`](TODO.md)：当前任务清单、下一步与已确认产品边界。
-- [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)：当前 `v0.4.3-alpha.1` 发布的变更、CI/产物、已知限制。
+- [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)：当前 `v0.4.3-alpha.2` 发布的变更、CI/产物、已知限制。
 - [`docs/HISTORY.md`](docs/HISTORY.md)：`2026-12-28` 及更早的逐轮更新记录、旧工作树说明、历史实测基线与 TODO 历史（不默认加载）。
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：共享后端架构设计记录（早期时点细节，当前状态以本文件为准）。
 - [`docs/LAZER-LUA-REFERENCE.md`](docs/LAZER-LUA-REFERENCE.md)：Lazer Lua API v1 取证、差距与当前子集边界。

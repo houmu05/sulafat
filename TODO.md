@@ -4,6 +4,11 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
++## 2027-01-02 发布 v0.4.3-alpha.2（发布准备）
+
+- [~] **发布 `v0.4.3-alpha.2`**：按「新功能 → alpha、修 bug → beta」规则，仍处于 `0.4.3` 新功能周期；自上一发行标签 `v0.4.3-alpha.1` 后新增 `FEAT-068`/`FEAT-069`/`FEAT-070`，同一周期递增 `alpha.2`；`lilt/Bern.toml`、GitHub Actions 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.3-alpha.2`，刷新 `docs/BETA-RELEASE.md`；CI 发布正文与发行标签描述只保留「功能更新」「Bug 修复」两个板块，内容按 `v0.4.3-alpha.1` 起的 `FEAT-068`–`FEAT-070`、`FIX-109`–`FIX-115` 汇总；发布页插件说明移除闭源 `lazer.netease` 相关表述；Android versionCode 403102，高于 `v0.4.3-alpha.1` 的 403101。验证：功能轮次已通过 `cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、离线 `cargo test --locked --offline --workspace` **301 passed / 6 ignored**、`cargo deny --offline check`（仅上游 `duplicate` 告警）；发布准备仅改版本/CI/发布说明/文档，未重跑本地打包、`bern check`、Android `cargo check`、原生或真机测试，CI 产物待 tag 推送后构建。
+
+
 ## 2027-01-02 封面/在线歌词缓存治理（P0、P1a、P1b、P2 已完成待验证；P3 待做）
 
 - [~] **[FIX-112] P0 缓存物理隔离**：`covers/`（原图与缩略图）和 `lyrics/online_local_*.json` 原仍在数据目录，MIUI 备份会打包；新增 `covers_root()`/`lyrics_cache_root()`，全部封面读写、缩略图根、在线歌词匹配缓存改走 `cache_root()`；启动 `migrate_legacy_cache_dirs` 清理旧 `<data>/streams`、`spool`、`covers`、`lyrics`（均为可再生成缓存，不迁移旧文件；内嵌封面由扫描重建、在线封面/歌词联网重新拉取）。验证：`cover_and_online_lyric_caches_use_the_cache_root`、`legacy_cache_dirs_are_removed_when_cache_moves` 单测；离线 workspace **284 passed / 6 ignored**（backend 196 + 2 ignored）、fmt/clippy/deny、`bern check --target windows/android` 通过；**未原生/真机验证 cacheDir 写入、系统清缓存后的重扫重拉与备份体积**。

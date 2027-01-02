@@ -17,7 +17,8 @@ Scheme: major * 10_000_000 + minor * 100_000 + patch * 1_000 + release rank.
     stable       900
 
 Examples: 0.4.2-alpha.3 -> 402103, 0.4.2-beta1 -> 402201,
-0.4.2-rc.1 -> 402301, 0.4.2 -> 402900, 0.4.3-alpha.1 -> 403101.
+0.4.2-rc.1 -> 402301, 0.4.2 -> 402900, 0.4.3-alpha.1 -> 403101,
+    0.4.3-alpha.2 -> 403102.
 This ordering stays below Android's 2_100_000_000 limit for practical
 versions. Pass --check to verify an already patched file without writing it.
 """
