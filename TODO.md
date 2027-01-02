@@ -4,6 +4,10 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-02 发布 v0.4.3-alpha.1（发布准备）
+
+- [~] **发布 `v0.4.3-alpha.1`**：按「新功能 → alpha、修 bug → beta」规则，从 `v0.4.2-beta3` 的新功能周期迭代到 `0.4.3-alpha.1`；`lilt/Bern.toml`、CI 默认 `version`、`scripts/build-windows-beta.ps1` 默认 `-Version` 升至 `0.4.3-alpha.1`，刷新 `docs/BETA-RELEASE.md`；CI 变更内容按自 `v0.4.2-beta3` 起的 `FEAT-061`–`FEAT-067` 与 `FIX-091`–`FIX-108` 汇总，发行标签描述只含「功能更新」「Bug 修复」；tag 使用 `v0.4.3-alpha.1`，Android versionCode 403101。验证：发布准备重跑 fmt/clippy/离线测试 **265 passed / 6 ignored**/deny、双端 `bern check`、Android `cargo check` 均通过；仅改版本/文档/打包默认值，未重跑本地打包与原生/真机测试，CI 产物待 tag 推送后构建。
+
 ## 2027-01-02 远程歌单按来源收起（已确认并提交，未原生实测）
 
 - [~] **[FEAT-067] 远程歌单平台分组收起**：歌单页每个平台（Lua 网关）的远程歌单全部展开，平台多时需滑到最底才能看到下一个平台 → `RemotePlaylistSourceRow.collapsed` + `Persist.collapsed_remote_playlist_sources`（按 `remote_playlist_source_id` 逐来源保存，默认展开，刷新/同步/重启保留）；新增命令 `toggle_remote_playlist_source(id)`（protocol/core/backend），未知来源报错、空来源不切换；`lilt-ui` 平台卡片头部整行可点，桌面显示「收起/展开」+上/下箭头，compact 仅箭头并保留完整无障碍标签；收起后隐藏歌单列表但保留平台名、数量与同步状态；Windows/Linux/Android 共用同一 UI 与状态。验证：新增 `remote_playlist_source_collapse_is_per_source_and_persisted`（逐来源隔离、刷新不重置、state.json 往返、再点恢复、未知 ID 报错）；离线 `cargo test --locked --offline --workspace` **265 passed / 6 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（仅上游 duplicate 告警）、双端 `bern check`（56 components / 3 windows）、Android Rust `cargo check` 通过；预览 `vibe_images/sulafat-remote-playlists-collapse-expanded-preview.png`、`vibe_images/sulafat-remote-playlists-collapse-collapsed-preview.png`、`vibe_images/sulafat-remote-playlists-collapse-compact-preview.png` **为静态模拟渲染图（桌面以上一版已确认的远程歌单预览为底重绘；移动端沿用真实 Android 截图的系统栏、迷你播放器与底部导航素材，重绘 compact 歌单页），用户已确认**；代码已随 2027-01-02 提交并入（预览文件在忽略目录、不进入版本库），未原生实测。
@@ -341,7 +345,7 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.2-beta3` 发布准备完成（tag `v0.4.2-beta3`，CI 产物待 tag 推送后构建）。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.3-alpha.1` 发布准备完成（tag `v0.4.3-alpha.1`，CI 产物待 tag 推送后构建）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
 - [ ] Windows 代码签名与 SmartScreen；更新元数据 Ed25519 签名（自动检查/后台下载/确认安装与 SHA-256 校验已实现，见 2027-01-02 FEAT-062）。

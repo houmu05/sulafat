@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.2-beta3)
+        description: Release version label (for example 0.4.3-alpha.1)
         required: true
-        default: 0.4.2-beta3
+        default: 0.4.3-alpha.1
         type: string
   push:
     tags:
@@ -452,17 +452,22 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 新增曲目右键（与「更多操作」菜单）「在资源管理器中打开 / 删除此文件」：删除前弹出原生确认框，删除会把文件移入系统回收站并同步清理曲库、播放队列、本地喜欢与歌词缓存。"
-          echo "- 统一三端曲库分类目录：Windows/Linux 曲库根自动创建 \`Logs/\`、\`Sulafat Download/\`、\`Local Music/\`、\`Lyrics/\`；在线下载写入 \`Sulafat Download/\`，下载与补全歌词写入 \`Lyrics/<歌手 - 歌名>.lrc\`，桌面错误日志导出到曲库根 \`Logs/\`；旧 \`Sulafat Downloads/\` 安全合并（同内容去重、不同内容编号 \`(2)\`、不覆盖）；桌面与 Android SAF 扫描均从 \`Lyrics/\` 按文件名或元数据关联同名 LRC。"
-          echo "- 正在播放页空歌词区区分“正在查找歌词 / 纯音乐 / 未找到歌词”：新增查找中与纯音乐状态，插件 \`lyrics\` 候选的 \`pureMusic\` 与 LRCLIB instrumental 作为明确纯音乐结果缓存，未找到时显示具体原因。"
+          echo "- 新增独立更新中心与设置→更新页：应用和 Lua 插件各自保存自动检查/自动更新策略，默认每 24 小时最多自动检查一次；Windows 支持后台下载、SHA-256 校验与确认后安装，Android/Linux 只跳转官方更新渠道。"
+          echo "- Lua 插件改为版本目录安装：新版本写入 \`versions/<version>\` 后原子切换 \`current\`，保留 \`previous\`，加载失败自动回滚；插件商店与更新检查复用同一版本比较。"
+          echo "- 在线艺术家页与在线专辑详情补充封面下载与缓存；在线专辑按「标题 + 艺术家」优先解析。"
+          echo "- 宿主为每个 Lua 插件增加请求并发上限、令牌桶限流与诊断计数，并接入 HTTP 与在线媒体下载；在线搜索改为每个网关完成即回传结果，慢源不再阻塞已返回内容。"
+          echo "- 歌单页远程歌单按平台来源收起/展开，收起后保留平台名、数量与同步状态，折叠状态跨刷新/同步/重启保存，桌面和移动端共用。"
           echo "### Bug 修复"
           echo
-          echo "- 修复本地曲目歌词/翻译补全：优先使用映射插件与 \`remote_id\` 直接取歌词，失败回退其余启用网关；已有原词缺翻译时只接受含翻译的结果并按时间戳合并；下载/导出 LRC 合并翻译。"
-          echo "- 修复收藏同步误包含视频平台收藏：改为遍历所有启用且声明普通 \`favorites\` 的网关，并排除 \`favorites-as-playlists\` 网关。"
-          echo "- 修复 Windows 将 Sulafat 设为默认打开方式后资源管理器显示应用图标而非媒体缩略图：为 \`dev.lilt.player.file\` 注册系统媒体缩略图处理器（大/中图标视图生效，详细信息视图为系统限制）。"
-          echo "- 修复 WinUI 图片解码池释放槽位崩溃：Bern 生成的 \`DecodePool::ReleaseSlotLocked\` 等待者迭代器在删除 stale waiter 后失效导致访问冲突，改为索引遍历/删除；补丁加固为 \`shared_ptr\` 拷贝保活，构建期补丁脚本改为 fail-closed。"
-          echo "- 修复 Android 升级后 \`Sulafat Download\` 与旧 \`Sulafat Downloads\` 并存的问题：导出补丁把旧目录文件移入新目录（同名编号、不覆盖），旧目录清空后删除，失败保留旧目录不丢文件。"
-          echo "- 清理 \`artifacts/\` 中混入的测试/验证截图，只保留 README 使用的产品展示图，新增目录说明并移除 \`.gitignore\` 过期规则。"
+          echo "- 修复远程歌单点选/播放只入队当前单曲，上一首/下一首与自动续播无法在歌单内切换；队列重启后可恢复。"
+          echo "- 修复 Android 首页标题被自适应布局挤成竖排、刷新按钮紧贴标题。"
+          echo "- 修复合作艺人整串不可分、单艺人页漏掉合作曲。"
+          echo "- 修复插件商店预发布版本比较错误、自动检查失败重启后仍显示「已是最新版本」、关于页重复显示更新入口与状态。"
+          echo "- 修复本地曲目缺封面/歌词/翻译时回退顺序错误、后续网关重复请求已完成项；修复艺术家歌曲失败会跳过专辑、失败状态无法重试。"
+          echo "- 修复搜索与在线播放状态共用导致互相覆盖；修复在线 worker panic、线程启动失败或关闭 Lua 后缺少终态、残留「正在查找歌词」。"
+          echo "- 修复多个插件 worker 并发写 \`storage.json\` 丢失更新/冲突；在线查找 worker 支持取消并用单 runner 防止旧请求继续翻页、重试和下载封面。"
+          echo "- 修复切歌后旧播放任务仍拉取并写入封面/歌词；修复搜索入口瞬时失败不重试、封面慢或超时阻塞在线专辑曲目显示。"
+          echo "- 修复在线专辑同名选错（标题 + 艺术家优先）；搜索结果同插件去重并提示相似版本组，保留不同录音版本。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
@@ -474,7 +479,7 @@ jobs:
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
           echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
           echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
-          echo "  - 本版 Android versionCode 为 402203（0.4.2-beta3），高于 0.4.2-beta2 的 402202，同一签名可直接覆盖升级。"
+          echo "  - 本版 Android versionCode 为 403101（0.4.3-alpha.1），高于 0.4.2-beta3 的 402203，同一签名可直接覆盖升级。"
           echo "  - **签名**：优先使用 Sulafat release keystore 签名（CI 会校验证书 SHA-256 指纹）；若未配置密钥 secret 则回退为 debug 签名。可直接侧载，不能上架应用商店；跨构建升级需同一签名，切换签名前先卸载。"
           echo
           echo "### 安装 Flatpak 单文件包"
