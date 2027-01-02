@@ -4,6 +4,20 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-02 独立更新模块与 Lua 插件版本化更新（UI 预览待确认，未提交）
+
+- [~] **[FEAT-062] 独立更新模块与设置→更新页**：新增 `lilt-backend/src/update.rs` 与 `build.rs`；协议 `SettingsSection::Updates` 与两套独立更新配置/状态/命令（应用自动检查默认开、自动下载默认关、安装需确认；Lua 插件自动检查默认开、自动更新默认关）；启动后台检查每 24 小时最多一次（手动立即检查），失败静默、不阻塞启动/播放；手动模式展示版本、Release Notes、仓库/发布页地址；自动模式后台下载并校验 `.sha256`（下载后与安装前各校验一次 SHA-256），安装前仍需用户确认；UI 设置→更新页与总览入口（关于页不显示更新）；`LILT_DISABLE_UPDATE_CHECK=1` 禁用自动检查。验证：fmt/clippy/deny、离线 workspace **232 passed / 6 ignored**、Android `cargo check`、双端 `bern check`（56 components / 3 windows）、Windows release 构建；live 探针 GitHub API + Windows setup 6,403,584 字节下载 SHA-256 通过；隔离实例 Fake-IP 关闭时自动检查静默失败并记录时间、开启后手动检查返回最新版本；**未实际运行安装包/APK 安装，未 Android/Linux 实测，未实现 Ed25519 元数据签名；UI 预览 `vibe_images/sulafat-updates-settings-preview.png`（模拟新版本 0.4.3-beta.1）与 `vibe_images/sulafat-updates-settings-auto-preview.png` 待用户确认，未提交**。
+- [~] **[FEAT-063] Lua 插件版本目录、原子切换与启动失败回滚**：`plugin_versions.rs` 使用 `versions/<version>/` + `current`/`previous` 指针原子切换，保留上一版本；旧扁平插件首次更新先迁移到 `versions/legacy`；加载/describe 失败自动回滚并记录 `plugin_note`；设置→更新页支持已安装插件版本检查、单插件更新、更新全部与自动更新。验证：4 个版本目录/回滚单测；隔离 Windows 实例实测旧版 0.0.1 → 0.2.2 更新（`current=0.2.2`、`previous=legacy`）→ 破坏 0.2.2 `entry.lua` 重启后回滚到 legacy 0.0.1 正常加载；**未 Android/Linux 实测，未提交**。
+- [~] **[FIX-094] 插件商店本地较新版本误报可更新**：改用 SemVer 预发布数值比较，区分可更新/已是最新/本地高于仓库；`update::tests::version_comparison_orders_prereleases_numerically` 通过；隔离实例更新行状态从可更新变为已是最新。
+- [~] **[FIX-095] 自动检查失败被误报为已是最新**：`init_update_state` 仅在存在成功版本记录时显示“已是最新版本。”；仅有检查时间戳时保持“尚未检查更新。”；新增 `initial_app_update_status` 单测。验证：离线 **232 passed / 6 ignored**、fmt/clippy/deny；真实数据 `last_app_version` 为空时显示“尚未检查更新。”。
+- [~] **[FIX-096] 关于页移除更新入口与状态**：关于页只保留版本、平台、错误日志导出；更新只在设置总览与设置→更新页。验证：双端 `bern check`、Windows release 构建与“关于”页截图确认无更新区；未 Android/Linux 实机。
+- [~] **[FEAT-064] Android 保守更新策略与编译期发行渠道**：`DistributionChannel { GooglePlay, ThirdPartyStore, DirectApk }` 由 `LILT_DISTRIBUTION_CHANNEL` / `LILT_ANDROID_STORE_URL` 在构建期固化；仅 Windows 允许应用内下载与安装交接，Android/Linux 不自动下载 APK、不应用内安装、不申请 `REQUEST_INSTALL_PACKAGES`、不做 OEM 适配，只由 backend 经平台桥跳转 Google Play / 第三方商店 / GitHub Release；设置→更新页在 Android/Linux 隐藏自动下载开关并显示渠道说明；更新页文案已简化为用户向短句（不再展示后端/SHA/版本目录/回滚等技术细节）；`app_update_source_label` 快照字段。验证：新旧单测、fmt/clippy/deny、Android `cargo check`、双端 `bern check`、Windows release 构建通过；**未 Android 真机验证跳转，未注册 Developer Verification，未上架 Play/第三方商店**。
+- [ ] **Android Developer Verification 注册**：在 Android Developer Console 为非 Play 分发注册 applicationId `dev.lilt.player`、开发者身份与 APK 签名证书 SHA-256 指纹（当前 release 证书 SHA-256 `7abfdce0e78404cea98aba776a1610979231d2b39b7da3b1d0bbeb059d6ae1a4`）；开源仓库注册流程待评估；未注册时用户可能需要在认证设备上走一次性 Advanced Flow。
+- [ ] **Android 签名与 Play App Signing 规划**：保持 applicationId 与签名证书稳定、`versionCode` 使用 `scripts/patch-android-version.py` 单调递增；若未来上架 Google Play，需规划 Google Play App Signing 上传密钥与应用签名密钥差异，并改用 Play In-App Updates / 商店跳转而非 `REQUEST_INSTALL_PACKAGES` 自更新。
+- [ ] **Android 更新渠道真机验证**：分别以 `LILT_DISTRIBUTION_CHANNEL=direct-apk` / `google-play` / `third-party-store`（配 `LILT_ANDROID_STORE_URL`）构建 APK，在真机验证“前往官方更新渠道”打开正确页面、自动检查静默失败不弹窗、Android 版不出现自动下载开关与安装按钮；未开始。
+- [ ] **更新元数据 Ed25519 签名校验**：当前已强制校验 `.sha256` 且只从固定 GitHub 仓库 HTTPS 下载；SHA-256 不能证明发布者身份。后续需生成发布签名密钥、CI 对 `SHA256SUMS.txt`/版本清单签名并在应用内验证（`ring` 已在依赖中可评估）；本轮未实施。
+
+
 ## 2027-01-01 艺术家分名可点与在线专辑封面（用户已确认并提交）
 
 - [x] **[FIX-093] 合作艺人艺术家行只可整串点击、单艺人页匹配不完整**：正在播放/专辑详情把“张杰 / HOYO-MiX”作为单个艺术家链接，点击后合并两人作品；单艺人页又只按完整 group key 匹配本地曲目，合作曲不进入个人页 → `Snapshot` 新增 `current_artist_parts`/`detail_artist_parts`（`ArtistCreditPart { id,text,artist,clickable }`）；后端按显式分隔符与空格规则拆成逐名可点段/不可点分隔符，空格规则额外支持两段中英混排（`张杰 HOYO-MiX`→张杰、HOYO-MiX；`Taylor Swift`/`周杰伦 Jay Chou`/`星野 源`/`宇多田 ヒカル` 不拆）；UI 的正在播放三种信息区与专辑详情两种布局改为 Flow+ForEach，每个名字一个 `Button(variant: infolink)`、分隔符为 secondary，动作以单名调用 `open_artist`；`build_artist_detail`、`album_entries` 与 `ensure_artist_online` 联动提示改用 `artist_credit_matches`（group key 或名称包含），使单艺人页包含其合作曲且不混入其他艺人。验证：新增 `single_artist_page_includes_collaborations_without_mixing_other_artists` 并扩展查询/credit/匹配单测；离线 workspace **218 passed / 4 ignored**、fmt/clippy/deny、Windows release 构建通过；隔离实例原生：正在播放“经过”有 `now_info.now_open_artist[artist-credit-0]`（张杰）与 `[artist-credit-2]`（HOYO-MiX）两个目标；点击张杰后本地 3 首（不眠之夜/经过/逆态度）、在线 878 首/170 张，点击 HOYO-MiX 后本地 3 首（不眠之夜/经过/No Ceiling）、在线 1000 首/172 张，均未混入对方独唱曲；专辑详情生成两个 `album_detail_page.album_open_artist[...]` 目标；**UI 预览已由用户确认（2027-01-01）并随本次提交纳入；未 Android 真机/Linux 验证**。
@@ -299,7 +313,7 @@
 - [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.2-beta3` 发布准备完成（tag `v0.4.2-beta3`，CI 产物待 tag 推送后构建）。
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`，待 CI 构建与安装测试验证。
 - [ ] 在另一台干净 Windows 机器与 Android 真机安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）。
-- [ ] Windows 代码签名与 SmartScreen；自动更新器（当前仅检查更新并显示提示）。
+- [ ] Windows 代码签名与 SmartScreen；更新元数据 Ed25519 签名（自动检查/后台下载/确认安装与 SHA-256 校验已实现，见 2027-01-02 FEAT-062）。
 - [ ] 将页面/冒烟测试进一步自动化；若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
 
 ### E. 等待用户决定

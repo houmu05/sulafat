@@ -556,6 +556,117 @@ pub fn app_https_get(
     Ok((response.status, response.body))
 }
 
+/// Download an application-owned HTTPS URL through the same policy layer,
+/// forwarding body chunks to `sink` and following up to five redirects. Every
+/// hop must stay inside `network_allow`; this is used for GitHub release
+/// assets, whose download URL redirects to a release-assets host.
+pub fn app_https_download(
+    url: &str,
+    network_allow: &[String],
+    headers: BTreeMap<String, String>,
+    max_response_body: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    let permissions = Permissions {
+        network: network_allow.to_vec(),
+        ..Permissions::default()
+    };
+    let mut current = url.to_string();
+    for _hop in 0..6 {
+        let request = HttpRequest {
+            url: current.clone(),
+            method: "GET".into(),
+            headers: headers.clone(),
+            body: Vec::new(),
+        };
+        let mut location: Option<String> = None;
+        let mut redirect = false;
+        let mut written = 0u64;
+        let result = {
+            let mut download = DownloadSink {
+                sink: &mut *sink,
+                location: &mut location,
+                redirect: &mut redirect,
+                written: &mut written,
+            };
+            request_stream_limited(&permissions, request, max_response_body, &mut download)
+        };
+        match result {
+            Ok(_) => return Ok(written),
+            Err(error) => {
+                if !redirect {
+                    return Err(error);
+                }
+                let Some(next) = location
+                    .as_deref()
+                    .and_then(|location| resolve_redirect_url(&current, location))
+                else {
+                    return Err("下载重定向缺少有效地址".into());
+                };
+                current = next;
+            }
+        }
+    }
+    Err("下载重定向次数过多".into())
+}
+
+struct DownloadSink<'a> {
+    sink: &'a mut dyn FnMut(&[u8]) -> Result<(), String>,
+    location: &'a mut Option<String>,
+    redirect: &'a mut bool,
+    written: &'a mut u64,
+}
+
+impl ResponseSink for DownloadSink<'_> {
+    fn on_response(
+        &mut self,
+        status: u16,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if (300..400).contains(&status) {
+            *self.location = headers.get("location").cloned();
+            *self.redirect = true;
+            return Err("redirect".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("下载请求返回 HTTP {status}"));
+        }
+        Ok(())
+    }
+
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        (self.sink)(chunk)?;
+        *self.written += chunk.len() as u64;
+        Ok(())
+    }
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    if location.starts_with("https://") {
+        return Some(location.to_string());
+    }
+    if location.starts_with("http://") || location.starts_with("//") {
+        return None;
+    }
+    let rest = current.strip_prefix("https://")?;
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if location.starts_with('/') {
+        return Some(format!("https://{authority}{location}"));
+    }
+    let after_authority = &rest[authority_end..];
+    let path_part = after_authority.split('?').next().unwrap_or(after_authority);
+    let parent = match path_part.rfind('/') {
+        Some(index) => &path_part[..=index],
+        None => "/",
+    };
+    Some(format!("https://{authority}{parent}{location}"))
+}
+
 /// Send one permission-checked request with a caller-supplied response cap.
 /// Used by the backend's media cache path; Lua can only use the 8 MiB limit
 /// through `host.http`.

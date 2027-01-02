@@ -100,6 +100,8 @@ pub mod lilt {
         Account,
         #[label(tr! { "zh-Hans" => "存储", "en" => "Storage" })]
         Storage,
+        #[label(tr! { "zh-Hans" => "更新", "en" => "Updates" })]
+        Updates,
         #[label(tr! { "zh-Hans" => "关于", "en" => "About" })]
         About,
     }
@@ -423,6 +425,24 @@ pub mod lilt {
         #[content]
         pub status: String,
         pub installed: bool,
+    }
+
+    /// One installed Lua plugin with its version-check result against the
+    /// official plugin repository.
+    #[value]
+    pub struct PluginUpdateRow {
+        #[content]
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub installed_version: String,
+        #[content]
+        pub latest_version: String,
+        /// "已是最新版本" / "可更新到 vX" / "官方仓库未收录" and similar.
+        #[content]
+        pub status: String,
+        pub updatable: bool,
     }
 
     /// One enabled online plugin that supports account sign-in.
@@ -778,6 +798,19 @@ pub mod lilt {
         /// One-shot result line for plugin management actions (for example an uninstall).
         #[content]
         pub plugin_note: String,
+        /// Independent Lua plugin update policy (Settings > Updates).
+        pub plugin_update_auto_check: bool,
+        pub plugin_update_auto_update: bool,
+        pub plugin_update_busy: bool,
+        #[content]
+        pub plugin_update_status: String,
+        /// Number of installed plugins that have a newer store version.
+        pub plugin_update_available: i64,
+        pub has_plugin_updates: bool,
+        #[keyed(id)]
+        pub plugin_updates: Vec<PluginUpdateRow>,
+        #[content]
+        pub plugin_update_repo_url: String,
         #[content]
         pub online_status: String,
         /// Whether the enabled online gateway reports a signed-in account.
@@ -826,6 +859,35 @@ pub mod lilt {
         /// newest release comparison or a failure summary).
         #[content]
         pub update_note: String,
+        /// Independent Sulafat application update policy and status shown in
+        /// Settings > Updates. Network checks and file operations stay in the
+        /// backend; the UI only renders this state and sends commands.
+        pub app_update_auto_check: bool,
+        /// Background download of an available release (installation still
+        /// waits for an explicit user confirmation).
+        pub app_update_auto_download: bool,
+        pub app_update_busy: bool,
+        pub app_update_downloading: bool,
+        #[content]
+        pub app_update_status: String,
+        #[content]
+        pub app_update_latest: String,
+        pub app_update_available: bool,
+        #[content]
+        pub app_update_notes: String,
+        #[content]
+        pub app_update_repo_url: String,
+        #[content]
+        pub app_update_release_url: String,
+        /// Human-readable official update source for the build's distribution
+        /// channel ("Google Play", "第三方应用商店", "GitHub Release").
+        #[content]
+        pub app_update_source_label: String,
+        /// Whether this platform supports in-app download/install of a release.
+        pub app_update_install_supported: bool,
+        pub app_update_downloaded: bool,
+        #[content]
+        pub app_update_downloaded_version: String,
         /// Result line for the About page diagnostic log export (path or error).
         #[content]
         pub log_export_note: String,
@@ -1041,8 +1103,32 @@ pub mod lilt {
         fn refresh_online_session(&mut self) -> Result<(), CommandError>;
         /// Fetch the newest published GitHub release in the background and
         /// compare it with `current` (the running app version). The outcome
-        /// lands in `update_note`; no installer or auto-update is performed.
+        /// lands in `update_note`; kept for older front ends.
         fn check_update(&mut self, current: String) -> Result<(), CommandError>;
+        /// Turn automatic background update checks for the application on/off.
+        fn set_app_update_auto_check(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Allow background downloading of an available release (installing
+        /// still requires an explicit user confirmation).
+        fn set_app_update_auto_download(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Check the newest Sulafat release in the background.
+        fn check_app_update(&mut self) -> Result<(), CommandError>;
+        /// Retry the background download of an available release in auto mode.
+        fn download_app_update(&mut self) -> Result<(), CommandError>;
+        /// Launch the downloaded installer/APK after the user confirms.
+        fn install_app_update(&mut self) -> Result<(), CommandError>;
+        /// Open the Sulafat releases page in the system browser.
+        fn open_app_update_page(&mut self) -> Result<(), CommandError>;
+        /// Turn automatic Lua plugin update checks on/off (independent of the
+        /// application update policy).
+        fn set_plugin_update_auto_check(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Allow automatic versioned updating of installed Lua plugins.
+        fn set_plugin_update_auto_update(&mut self, enabled: bool) -> Result<(), CommandError>;
+        /// Check installed Lua plugins against the official plugin repository.
+        fn check_plugin_updates(&mut self) -> Result<(), CommandError>;
+        /// Update every installed Lua plugin that has a newer store version.
+        fn update_installed_plugins(&mut self) -> Result<(), CommandError>;
+        /// Open the official Lua plugin repository in the system browser.
+        fn open_plugin_update_page(&mut self) -> Result<(), CommandError>;
         /// Write a redacted diagnostic log (no cookies, tokens, URLs, account
         /// names or personal paths) under the app logs directory.
         fn export_error_log(&mut self, current: String) -> Result<(), CommandError>;

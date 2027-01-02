@@ -16,9 +16,9 @@ use lilt_lua::{PluginError, PluginRuntime, PluginSource, RuntimeOptions};
 use lilt_protocol::lilt::{
     self, AccountGatewayRow, AlbumCard, Appearance, ArtistCreditPart, ArtistRow, CacheLimit,
     ConsoleTab, DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page,
-    PlaybackMode, PlaylistRow, PluginRow, QueueRow, RecommendedAlbumRow, RemotePlaylistRow,
-    RemotePlaylistSourceRow, SearchTab, SettingsSection, Snapshot, SortKey, SourceRow,
-    StorePluginRow, TrackRow,
+    PlaybackMode, PlaylistRow, PluginRow, PluginUpdateRow, QueueRow, RecommendedAlbumRow,
+    RemotePlaylistRow, RemotePlaylistSourceRow, SearchTab, SettingsSection, Snapshot, SortKey,
+    SourceRow, StorePluginRow, TrackRow,
 };
 use recommendation::{
     AlbumCandidate, QueueSignals, RecommendationCategory, RecommendationStore, artist_key,
@@ -42,9 +42,11 @@ use stream_cache::{
 };
 use walkdir::WalkDir;
 
+mod plugin_versions;
 mod recommendation;
 mod stream_cache;
 mod trash;
+mod update;
 
 const PAGE_SIZE: usize = 50;
 const QUEUE_PAGE_SIZE: usize = 50;
@@ -767,6 +769,11 @@ struct Persist {
     /// Content hashes of duplicate groups the user chose to keep.
     #[serde(default)]
     kept_duplicate_hashes: Vec<String>,
+    /// Application and Lua plugin update policies and the last known app
+    /// release. Missing in older state files -> recommended defaults
+    /// (automatic checks on, manual download/install).
+    #[serde(default)]
+    update: update::UpdatePrefs,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -918,6 +925,24 @@ struct PluginNetworkInfo {
     storage: bool,
 }
 
+struct ScannedPlugin {
+    id: String,
+    name: String,
+    version: String,
+    description: String,
+    api_version: u32,
+    permissions: String,
+    network_hosts: Vec<String>,
+    has_network: bool,
+    storage: bool,
+    provider: String,
+    meta: String,
+    needs_consent: bool,
+    network_allowed: bool,
+    runtime: Option<PluginRuntime>,
+    describe_value: Option<serde_json::Value>,
+}
+
 /// Source metadata taken from a gateway's `describe` response, so display
 /// names and quality labels follow the installed provider instead of a
 /// hard-coded service.
@@ -947,13 +972,17 @@ pub struct Backend {
     scan_tx: Sender<Result<Vec<ScannedTrack>, String>>,
     scan_rx: Receiver<Result<Vec<ScannedTrack>, String>>,
     duplicate_groups: Vec<DuplicateGroup>,
-    update_tx: Sender<Result<(String, String), String>>,
-    update_rx: Receiver<Result<(String, String), String>>,
+    update_tx: Sender<UpdateTaskResult>,
+    update_rx: Receiver<UpdateTaskResult>,
     update_pending: bool,
+    app_update_status_before_check: String,
     store_tx: Sender<StoreTaskResult>,
     store_rx: Receiver<StoreTaskResult>,
     store_entries: Vec<StoreEntry>,
     store_pending: bool,
+    store_refresh_reason: StoreRefreshReason,
+    store_refresh_manual: bool,
+    plugin_update_status_before_check: String,
     lyric_tx: Sender<LyricLookupResult>,
     lyric_rx: Receiver<LyricLookupResult>,
     lyric_lookup_generation: u64,
@@ -1460,14 +1489,6 @@ fn platform_label() -> String {
     }
 }
 
-/// GitHub releases list for this repository, used by the About-page update
-/// check. The list endpoint is used instead of `/releases/latest` because
-/// every published build so far is marked as a prerelease, which that
-/// endpoint excludes (and 404s on).
-const UPDATE_RELEASES_URL: &str =
-    "https://api.github.com/repos/houmu05/sulafat/releases?per_page=15";
-const UPDATE_HOST_ALLOW: &[&str] = &["api.github.com"];
-
 /// Official plugin repository (GitHub) used by the in-app plugin store.
 /// The tree API lists every file once; manifests and plugin files are fetched
 /// from the raw host, which is not subject to the API request quota.
@@ -1503,139 +1524,29 @@ enum StoreTaskResult {
         id: String,
         result: Result<(String, String), String>,
     },
+    Updated {
+        outcomes: Vec<PluginUpdateOutcome>,
+    },
 }
 
-/// Split `0.3.1-beta.2` into its numeric core and pre-release suffix
-/// (None for stable). Returns None when the dotted core is not numeric.
-fn parse_release_version(text: &str) -> Option<(Vec<u64>, Option<String>)> {
-    let text = text.trim().trim_start_matches('v');
-    let (core, pre) = match text.find(['-', '+']) {
-        Some(index) => (&text[..index], Some(text[index + 1..].to_string())),
-        None => (text, None),
-    };
-    if core.is_empty() {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for segment in core.split('.') {
-        parts.push(segment.parse::<u64>().ok()?);
-    }
-    Some((parts, pre))
+enum UpdateTaskResult {
+    Checked {
+        manual: bool,
+        result: Result<update::ReleaseInfo, String>,
+    },
+    Downloaded(Result<update::DownloadedUpdate, String>),
 }
 
-/// Order two release version strings (with or without a leading `v`).
-/// A stable release ranks above its pre-releases; same-core pre-releases
-/// compare by suffix text. None when either side fails to parse.
-fn compare_release_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    let (pa, pre_a) = parse_release_version(a)?;
-    let (pb, pre_b) = parse_release_version(b)?;
-    for i in 0..pa.len().max(pb.len()) {
-        let x = pa.get(i).copied().unwrap_or(0);
-        let y = pb.get(i).copied().unwrap_or(0);
-        if x != y {
-            return Some(x.cmp(&y));
-        }
-    }
-    Some(match (&pre_a, &pre_b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(x), Some(y)) => x.cmp(y),
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreRefreshReason {
+    Store,
+    CheckUpdates,
+    CheckAndUpdate,
 }
 
-/// Newest non-draft release tag from the GitHub releases JSON array. The API
-/// sorts by creation time, so the tags are ordered by version instead.
-fn pick_latest_release(value: &serde_json::Value) -> Option<String> {
-    let items = value.as_array()?;
-    let mut best: Option<String> = None;
-    for item in items {
-        if item.get("draft").and_then(serde_json::Value::as_bool) != Some(false) {
-            continue;
-        }
-        let Some(tag) = item.get("tag_name").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if parse_release_version(tag).is_none() {
-            continue;
-        }
-        let newer = match &best {
-            None => true,
-            Some(current) => {
-                compare_release_versions(tag, current) == Some(std::cmp::Ordering::Greater)
-            }
-        };
-        if newer {
-            best = Some(tag.to_string());
-        }
-    }
-    best
-}
-
-/// Fetch the release list and return the newest tag. Runs on a worker
-/// thread; the fixed GitHub host skips the plugin DNS preflight.
-fn fetch_latest_release() -> Result<String, String> {
-    let mut headers = BTreeMap::new();
-    headers.insert("user-agent".to_string(), "Sulafat-update-check".to_string());
-    headers.insert(
-        "accept".to_string(),
-        "application/vnd.github+json".to_string(),
-    );
-    let allow: Vec<String> = UPDATE_HOST_ALLOW
-        .iter()
-        .map(|host| host.to_string())
-        .collect();
-    let (status, body) =
-        lilt_lua::app_https_get(UPDATE_RELEASES_URL, &allow, headers, 2 * 1024 * 1024)?;
-    if status != 200 {
-        return Err(format!("GitHub 返回状态 {status}"));
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|_| "更新响应不是有效 JSON".to_string())?;
-    pick_latest_release(&value).ok_or_else(|| "没有找到已发布的版本".to_string())
-}
-
-/// Human-readable update result for the About page.
-fn update_note_for(current: &str, tag: &str) -> String {
-    let latest = tag.trim().trim_start_matches('v');
-    match compare_release_versions(latest, current) {
-        Some(std::cmp::Ordering::Greater) => {
-            format!("发现新版本 {latest}（当前 {current}），请到 GitHub 发布页下载。")
-        }
-        Some(std::cmp::Ordering::Equal) => format!("已是最新版本 {current}"),
-        Some(std::cmp::Ordering::Less) => {
-            // The app version carries only the numeric base (0.3.2) while a
-            // beta release tag adds a suffix (v0.3.2-beta.2); report the
-            // actual tag instead of claiming the app is newer.
-            let same_core = match (
-                parse_release_version(latest),
-                parse_release_version(current),
-            ) {
-                (Some((a, pre_a)), Some((b, pre_b))) => {
-                    pre_a.is_some() && pre_b.is_none() && same_version_core(&a, &b)
-                }
-                _ => false,
-            };
-            if same_core {
-                format!(
-                    "最新发行版为 {latest}（当前 {current}）；如需确认测试版是否更新，请到 GitHub 发布页查看。"
-                )
-            } else {
-                format!("当前版本 {current} 比最新发行版 {latest} 更新")
-            }
-        }
-        None => format!("最新发行版为 {latest}（无法与当前版本 {current} 比较）"),
-    }
-}
-
-fn same_version_core(a: &[u64], b: &[u64]) -> bool {
-    for index in 0..a.len().max(b.len()) {
-        if a.get(index).copied().unwrap_or(0) != b.get(index).copied().unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+struct PluginUpdateOutcome {
+    id: String,
+    result: Result<(String, String), String>,
 }
 
 /// Turn transport errors into short, user-facing Chinese messages while
@@ -1904,9 +1815,11 @@ fn describe_store_permissions(manifest: &serde_json::Value) -> String {
     }
 }
 
-/// Download every file of a store entry into a staging directory, validate it
-/// with the same package loader used for local plugins, then swap it into the
-/// plugins folder. Reinstalling replaces an existing copy after a backup.
+/// Download every file of a store entry into a version-staging directory,
+/// validate it with the same package loader used for local plugins, then move
+/// it into `<plugins>/<id>/versions/<version>/` and switch the `current`
+/// pointer atomically. The previously active version stays on disk for
+/// rollback; a failure never overwrites the running copy.
 fn install_store_entry(entry: &StoreEntry) -> Result<(String, String), String> {
     if entry.files.is_empty() || entry.files.len() > STORE_MAX_FILES {
         return Err("插件文件数量超出限制".into());
@@ -1914,13 +1827,15 @@ fn install_store_entry(entry: &StoreEntry) -> Result<(String, String), String> {
     if !valid_plugin_id(&entry.id) || !valid_store_dir(&entry.dir) {
         return Err("插件商店条目不合法".into());
     }
-    let staging_root = data_dir().join("store_tmp");
-    fs::create_dir_all(&staging_root).map_err(|error| format!("无法创建临时目录：{error}"))?;
+    let target_root = plugins_dir();
+    let container = target_root.join(&entry.id);
+    let versions_root = container.join(plugin_versions::VERSIONS_DIR);
+    fs::create_dir_all(&versions_root).map_err(|error| format!("无法创建插件版本目录：{error}"))?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let staging = staging_root.join(format!("{}-{}-{nonce}", entry.id, std::process::id()));
+    let staging = versions_root.join(format!(".staging-{}-{nonce}", std::process::id()));
     let result = (|| -> Result<(String, String), String> {
         fs::create_dir_all(&staging).map_err(|error| format!("无法创建临时目录：{error}"))?;
         let allow: Vec<String> = STORE_HOST_ALLOW
@@ -1966,36 +1881,14 @@ fn install_store_entry(entry: &StoreEntry) -> Result<(String, String), String> {
         if source.manifest.id != entry.id {
             return Err("插件清单的 ID 与商店索引不一致".into());
         }
-        let target_root = plugins_dir();
-        fs::create_dir_all(&target_root).map_err(|error| format!("无法创建插件目录：{error}"))?;
-        let target = target_root.join(&source.manifest.id);
-        let backup = target_root.join(format!(".backup-{}-{nonce}", entry.id));
-        let had_old = target.exists();
-        if had_old {
-            fs::rename(&target, &backup).map_err(|error| format!("无法替换已安装插件：{error}"))?;
-        }
-        if let Err(error) = fs::rename(&staging, &target) {
-            if had_old {
-                let _ = fs::rename(&backup, &target);
-            }
-            return Err(format!("无法写入插件目录：{error}"));
-        }
-        if had_old {
-            let _ = fs::remove_dir_all(&backup);
-        }
+        plugin_versions::publish_staged_version(&container, &source.manifest.version, &staging)
+            .map_err(|error| format!("无法发布插件版本：{error}"))?;
         Ok((
             source.manifest.name.clone(),
             source.manifest.version.clone(),
         ))
     })();
     let _ = fs::remove_dir_all(&staging);
-    if staging_root
-        .read_dir()
-        .map(|mut entries| entries.next().is_none())
-        .unwrap_or(false)
-    {
-        let _ = fs::remove_dir(&staging_root);
-    }
     result
 }
 
@@ -2018,7 +1911,9 @@ fn plugin_folders_for(root: &Path, id: &str) -> Vec<PathBuf> {
         if folder_name.starts_with('.') {
             continue;
         }
-        let manifest_id = fs::read_to_string(path.join("manifest.json"))
+        let manifest_root =
+            plugin_versions::active_plugin_dir(&path).unwrap_or_else(|| path.clone());
+        let manifest_id = fs::read_to_string(manifest_root.join("manifest.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| {
@@ -2045,10 +1940,20 @@ fn safe_plugin_data_component(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn installed_plugins_on_disk() -> HashMap<String, String> {
-    let mut installed = HashMap::new();
+#[derive(Clone)]
+struct InstalledPluginRecord {
+    id: String,
+    name: String,
+    version: String,
+}
+
+/// Installed plugins read from their active version directory (`current`
+/// pointer when present, otherwise the legacy flat layout).
+fn installed_plugin_records() -> Vec<InstalledPluginRecord> {
+    let mut records: Vec<InstalledPluginRecord> = Vec::new();
+    let mut seen = HashSet::new();
     let Ok(entries) = fs::read_dir(plugins_dir()) else {
-        return installed;
+        return records;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2062,7 +1967,10 @@ fn installed_plugins_on_disk() -> HashMap<String, String> {
         {
             continue;
         }
-        let Ok(text) = fs::read_to_string(path.join("manifest.json")) else {
+        let Some(active) = plugin_versions::active_plugin_dir(&path) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(active.join("manifest.json")) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2071,14 +1979,34 @@ fn installed_plugins_on_disk() -> HashMap<String, String> {
         let Some(id) = value.get("id").and_then(|item| item.as_str()) else {
             continue;
         };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let name = value
+            .get("name")
+            .and_then(|item| item.as_str())
+            .unwrap_or(id)
+            .to_string();
         let version = value
             .get("version")
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
-        installed.insert(id.to_string(), version);
+        records.push(InstalledPluginRecord {
+            id: id.to_string(),
+            name,
+            version,
+        });
     }
-    installed
+    records.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    records
+}
+
+fn installed_plugins_on_disk() -> HashMap<String, String> {
+    installed_plugin_records()
+        .into_iter()
+        .map(|record| (record.id, record.version))
+        .collect()
 }
 
 fn persist_path() -> PathBuf {
@@ -2566,6 +2494,14 @@ impl Default for Backend {
                 plugin_store_status: "尚未加载插件商店。点“刷新”获取可用插件。".into(),
                 plugin_store_busy: false,
                 plugin_note: String::new(),
+                plugin_update_auto_check: true,
+                plugin_update_auto_update: false,
+                plugin_update_busy: false,
+                plugin_update_status: "尚未检查更新。".into(),
+                plugin_update_available: 0,
+                has_plugin_updates: false,
+                plugin_updates: Vec::new(),
+                plugin_update_repo_url: update::PLUGIN_REPO_URL.into(),
                 online_tracks: Vec::new(),
                 has_online_tracks: false,
                 account_gateways: Vec::new(),
@@ -2589,6 +2525,23 @@ impl Default for Backend {
                 duplicate_summary: "尚未扫描曲库。".into(),
                 duplicate_note: String::new(),
                 update_note: String::new(),
+                app_update_auto_check: true,
+                app_update_auto_download: false,
+                app_update_busy: false,
+                app_update_downloading: false,
+                app_update_status: "尚未检查更新。".into(),
+                app_update_latest: String::new(),
+                app_update_available: false,
+                app_update_notes: String::new(),
+                app_update_repo_url: update::APP_REPO_URL.into(),
+                app_update_release_url: update::APP_RELEASES_URL.into(),
+                app_update_source_label: update::update_source_label(
+                    update::current_distribution_channel(),
+                )
+                .into(),
+                app_update_install_supported: update::app_install_supported(),
+                app_update_downloaded: false,
+                app_update_downloaded_version: String::new(),
                 log_export_note: String::new(),
                 backend_revision: 0,
             },
@@ -2612,10 +2565,14 @@ impl Default for Backend {
             update_tx,
             update_rx,
             update_pending: false,
+            app_update_status_before_check: String::new(),
             store_tx,
             store_rx,
             store_entries: Vec::new(),
             store_pending: false,
+            store_refresh_reason: StoreRefreshReason::Store,
+            store_refresh_manual: true,
+            plugin_update_status_before_check: String::new(),
             lyric_tx,
             lyric_rx,
             lyric_lookup_generation: 0,
@@ -2970,6 +2927,8 @@ impl Backend {
                 self.state.feedback = error.message.clone();
             }
         }
+        self.init_update_state();
+        self.maybe_start_auto_updates();
         self.rebuild_view();
     }
 
@@ -8378,149 +8337,214 @@ impl Backend {
         folders.sort();
         let mut rows: Vec<PluginRow> = Vec::new();
         let mut failures = 0usize;
+        let mut rollback_notes: Vec<String> = Vec::new();
         for folder in folders {
-            if !folder.join("manifest.json").is_file() {
+            if folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+            {
                 continue;
             }
+            let active_dir = match plugin_versions::active_plugin_dir(&folder) {
+                Some(active) => active,
+                None => {
+                    // A broken `current` pointer with a retained previous
+                    // version is repaired by rolling back, not dropped.
+                    if plugin_versions::read_pointer(&folder, plugin_versions::CURRENT_POINTER)
+                        .is_some()
+                        && let Some((_, dir)) = plugin_versions::rollback_to_previous(&folder)
+                    {
+                        dir
+                    } else {
+                        continue;
+                    }
+                }
+            };
             let fallback_id = folder
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("plugin")
                 .to_string();
-            let source = match PluginSource::load_dir(&folder) {
-                Ok(source) => source,
-                Err(error) => {
-                    failures += 1;
-                    let enabled = !self.persist.disabled_plugins.contains(&fallback_id);
-                    rows.push(PluginRow {
-                        id: fallback_id.clone(),
-                        name: fallback_id,
-                        version: "—".into(),
-                        status: format!("清单无效：{error}"),
-                        permissions: String::new(),
-                        description: String::new(),
-                        ok: false,
-                        enabled,
-                        network: false,
-                        network_allowed: true,
-                    });
-                    continue;
+            let versions_root = folder.join(plugin_versions::VERSIONS_DIR);
+            let mut active_dir = active_dir;
+            let mut tried_dirs: Vec<PathBuf> = vec![active_dir.clone()];
+            let mut last_error: Option<String> = None;
+            let mut loaded: Option<ScannedPlugin> = None;
+            for _attempt in 0..3 {
+                let attempt: Result<ScannedPlugin, String> = (|| {
+                    let source = PluginSource::load_dir(&active_dir)
+                        .map_err(|error| format!("清单无效：{error}"))?;
+                    let id = source.manifest.id.clone();
+                    let name = source.manifest.name.clone();
+                    let version = source.manifest.version.clone();
+                    let description = source.manifest.description.clone();
+                    let api_version = source.manifest.api_version;
+                    let permissions = describe_permissions(&source.manifest.permissions);
+                    let network_hosts = source.manifest.permissions.network.clone();
+                    let has_network = !network_hosts.is_empty();
+                    let storage = source.manifest.permissions.storage;
+                    let provider = source
+                        .manifest
+                        .provider
+                        .clone()
+                        .unwrap_or_else(|| "gateway".into());
+                    let meta = format!("{id} · v{version} · {provider} · Lua");
+                    let grant = self.persist.plugin_network_grants.get(&id).copied();
+                    let needs_consent = has_network && grant.is_none();
+                    let network_allowed = !has_network || grant.unwrap_or(false);
+                    let disabled = self.persist.disabled_plugins.contains(&id);
+                    let mut source = source;
+                    if !network_allowed {
+                        // Until the user grants network access (or after a
+                        // denial), the sandbox sees an empty allow-list so
+                        // host.http and download_media refuse every host.
+                        source.manifest.permissions.network.clear();
+                    }
+                    let (runtime, describe_value) = if disabled {
+                        (None, None)
+                    } else {
+                        let options = RuntimeOptions {
+                            data_dir: Some(data_dir().join("plugin_data").join(&id)),
+                            ..RuntimeOptions::default()
+                        };
+                        let mut runtime = PluginRuntime::with_options(&source, options)
+                            .map_err(|error| format!("加载失败：{error}"))?;
+                        let value = runtime
+                            .describe()
+                            .map_err(|error| format!("describe 失败：{error}"))?;
+                        (Some(runtime), Some(value))
+                    };
+                    Ok(ScannedPlugin {
+                        id,
+                        name,
+                        version,
+                        description,
+                        api_version,
+                        permissions,
+                        network_hosts,
+                        has_network,
+                        storage,
+                        provider,
+                        meta,
+                        needs_consent,
+                        network_allowed,
+                        runtime,
+                        describe_value,
+                    })
+                })();
+                match attempt {
+                    Ok(plugin) => {
+                        loaded = Some(plugin);
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = Some(error.clone());
+                        let can_rollback =
+                            active_dir != folder && active_dir.starts_with(&versions_root);
+                        if can_rollback {
+                            let previous = plugin_versions::previous_plugin_dir(&folder);
+                            if let Some((prev_name, prev_dir)) = previous
+                                && !tried_dirs.iter().any(|dir| dir == &prev_dir)
+                                && plugin_versions::rollback_to_previous(&folder).is_some()
+                            {
+                                let failed_name = active_dir
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("?")
+                                    .to_string();
+                                rollback_notes.push(format!(
+                                    "{fallback_id}：{failed_name} 启动失败，已回滚到 {prev_name}"
+                                ));
+                                active_dir = prev_dir;
+                                tried_dirs.push(active_dir.clone());
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                 }
+            }
+            let Some(plugin) = loaded else {
+                failures += 1;
+                let enabled = !self.persist.disabled_plugins.contains(&fallback_id);
+                rows.push(PluginRow {
+                    id: fallback_id.clone(),
+                    name: fallback_id,
+                    version: "—".into(),
+                    status: last_error.unwrap_or_else(|| "加载失败".into()),
+                    permissions: String::new(),
+                    description: String::new(),
+                    ok: false,
+                    enabled,
+                    network: false,
+                    network_allowed: true,
+                });
+                continue;
             };
-            let id = source.manifest.id.clone();
-            let name = source.manifest.name.clone();
-            let version = source.manifest.version.clone();
-            let permissions = describe_permissions(&source.manifest.permissions);
-            let network_hosts = source.manifest.permissions.network.clone();
-            let has_network = !network_hosts.is_empty();
-            let storage = source.manifest.permissions.storage;
-            let provider = source
-                .manifest
-                .provider
-                .clone()
-                .unwrap_or_else(|| "gateway".into());
-            let meta = format!("{id} · v{version} · {provider} · Lua");
-            if has_network {
+            let id = plugin.id.clone();
+            if plugin.has_network {
                 network_info.insert(
                     id.clone(),
                     PluginNetworkInfo {
-                        meta: meta.clone(),
-                        hosts: network_hosts.clone(),
-                        storage,
+                        meta: plugin.meta.clone(),
+                        hosts: plugin.network_hosts.clone(),
+                        storage: plugin.storage,
                     },
                 );
             }
-            let grant = self.persist.plugin_network_grants.get(&id).copied();
-            let needs_consent = has_network && grant.is_none();
-            let network_allowed = !has_network || grant.unwrap_or(false);
+            let network_allowed = plugin.network_allowed;
             if self.persist.disabled_plugins.contains(&id) {
                 rows.push(PluginRow {
                     id,
-                    name,
-                    version,
+                    name: plugin.name.clone(),
+                    version: plugin.version.clone(),
                     status: "已禁用".into(),
-                    permissions,
-                    description: source.manifest.description.clone(),
+                    permissions: plugin.permissions.clone(),
+                    description: plugin.description.clone(),
                     ok: true,
                     enabled: false,
-                    network: has_network,
+                    network: plugin.has_network,
                     network_allowed,
                 });
                 continue;
             }
-            let mut source = source;
-            if !network_allowed {
-                // Until the user grants network access (or after a denial),
-                // the sandbox sees an empty allow-list so host.http and
-                // download_media refuse every host.
-                source.manifest.permissions.network.clear();
+            if plugin.needs_consent && pending_consent.is_none() {
+                let hosts = plugin
+                    .network_hosts
+                    .iter()
+                    .map(|host| format!("• {host}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                pending_consent = Some((
+                    id.clone(),
+                    plugin.name.clone(),
+                    plugin.meta.clone(),
+                    hosts,
+                    plugin.storage,
+                ));
             }
-            let options = RuntimeOptions {
-                data_dir: Some(data_dir().join("plugin_data").join(&id)),
-                ..RuntimeOptions::default()
-            };
-            match PluginRuntime::with_options(&source, options) {
-                Ok(mut runtime) => match runtime.describe() {
-                    Ok(value) => {
-                        if needs_consent && pending_consent.is_none() {
-                            let hosts = network_hosts
-                                .iter()
-                                .map(|host| format!("• {host}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            pending_consent =
-                                Some((id.clone(), name.clone(), meta.clone(), hosts, storage));
-                        }
-                        if let Some(info) =
-                            parse_provider_describe(&value, runtime.manifest().provider.as_deref())
-                        {
-                            self.plugin_provider_info.insert(id.clone(), info);
-                        }
-                        rows.push(PluginRow {
-                            id,
-                            name,
-                            version,
-                            status: format!("已加载 · API v{}", runtime.manifest().api_version),
-                            permissions,
-                            description: describe_plugin(&value),
-                            ok: true,
-                            enabled: true,
-                            network: has_network,
-                            network_allowed,
-                        });
-                        self.plugin_runtimes.push(runtime);
-                    }
-                    Err(error) => {
-                        failures += 1;
-                        rows.push(PluginRow {
-                            id,
-                            name,
-                            version,
-                            status: format!("describe 失败：{error}"),
-                            permissions,
-                            description: String::new(),
-                            ok: false,
-                            enabled: true,
-                            network: has_network,
-                            network_allowed,
-                        });
-                    }
-                },
-                Err(error) => {
-                    failures += 1;
-                    rows.push(PluginRow {
-                        id,
-                        name,
-                        version,
-                        status: format!("加载失败：{error}"),
-                        permissions,
-                        description: String::new(),
-                        ok: false,
-                        enabled: true,
-                        network: has_network,
-                        network_allowed,
-                    });
-                }
+            let value = plugin
+                .describe_value
+                .as_ref()
+                .expect("enabled plugins are described");
+            if let Some(info) = parse_provider_describe(value, Some(plugin.provider.as_str())) {
+                self.plugin_provider_info.insert(id.clone(), info);
+            }
+            rows.push(PluginRow {
+                id,
+                name: plugin.name,
+                version: plugin.version,
+                status: format!("已加载 · API v{}", plugin.api_version),
+                permissions: plugin.permissions,
+                description: describe_plugin(value),
+                ok: true,
+                enabled: true,
+                network: plugin.has_network,
+                network_allowed,
+            });
+            if let Some(runtime) = plugin.runtime {
+                self.plugin_runtimes.push(runtime);
             }
         }
         if let Some((id, name, meta, hosts, storage)) = pending_consent {
@@ -8542,12 +8566,23 @@ impl Backend {
         }
         self.plugin_network_info = network_info;
         self.refresh_online_provider_name();
+        if self.lua_enabled {
+            // Stale likes from a gateway that no longer feeds "My Likes"
+            // (for example a video platform updated to expose favorites as
+            // playlist folders) must disappear as soon as plugins reload,
+            // without waiting for the Favorites tab to start a new sync.
+            self.prune_online_favorites_sources();
+        }
         let count = rows.len();
         self.state.plugin_count = format!("{count} 个插件已安装");
         let loaded = rows.iter().filter(|row| row.ok && row.enabled).count();
         let disabled = rows.iter().filter(|row| !row.enabled).count();
         self.state.has_plugins = count > 0;
         self.state.plugins = rows;
+        if !rollback_notes.is_empty() {
+            self.state.plugin_note = rollback_notes.join("；");
+        }
+        self.refresh_plugin_update_rows();
         self.state.lua_status = if count == 0 {
             format!(
                 "未发现插件。把含 manifest.json 的插件文件夹放进 {} 后重新加载。",
@@ -8578,7 +8613,13 @@ impl Backend {
                 let installed_version = installed.get(&entry.id);
                 let status = match installed_version {
                     Some(version) if version == &entry.version => "已安装".to_string(),
-                    Some(version) => format!("已安装 v{version}，可更新到 v{}", entry.version),
+                    Some(version) => match update::compare_versions(&entry.version, version) {
+                        Some(std::cmp::Ordering::Greater) => {
+                            format!("已安装 v{version}，可更新到 v{}", entry.version)
+                        }
+                        Some(_) => "已安装（高于商店）".to_string(),
+                        None => "已安装".to_string(),
+                    },
                     None => "未安装".to_string(),
                 };
                 StorePluginRow {
@@ -8594,6 +8635,53 @@ impl Backend {
             .collect();
         self.state.has_plugin_store = !rows.is_empty();
         self.state.plugin_store = rows;
+    }
+
+    /// Recompute the installed-plugin update list from the loaded store index
+    /// and the active version directories on disk.
+    fn refresh_plugin_update_rows(&mut self) {
+        let installed = installed_plugin_records();
+        let store_known = !self.store_entries.is_empty();
+        let mut rows = Vec::with_capacity(installed.len());
+        let mut updatable = 0i64;
+        for record in &installed {
+            let entry = self
+                .store_entries
+                .iter()
+                .find(|entry| entry.id == record.id);
+            let (latest, status, can_update) = match entry {
+                None if !store_known => (String::new(), "未检查".to_string(), false),
+                None => (String::new(), "仓库未收录".to_string(), false),
+                Some(entry) => {
+                    let order = update::compare_versions(&entry.version, &record.version);
+                    let can_update = order == Some(std::cmp::Ordering::Greater);
+                    let status = if entry.version == record.version {
+                        "已是最新".to_string()
+                    } else if can_update {
+                        format!("可更新到 v{}", entry.version)
+                    } else if order.is_some() {
+                        "高于仓库版本".to_string()
+                    } else {
+                        "无法比较".to_string()
+                    };
+                    (entry.version.clone(), status, can_update)
+                }
+            };
+            if can_update {
+                updatable += 1;
+            }
+            rows.push(PluginUpdateRow {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                installed_version: record.version.clone(),
+                latest_version: latest,
+                status,
+                updatable: can_update,
+            });
+        }
+        self.state.has_plugin_updates = updatable > 0;
+        self.state.plugin_update_available = updatable;
+        self.state.plugin_updates = rows;
     }
 
     fn build_diagnostic_log(&self, current: &str) -> String {
@@ -14085,6 +14173,547 @@ impl Backend {
     }
 }
 
+fn auto_update_checks_enabled() -> bool {
+    if std::env::var("LILT_DISABLE_UPDATE_CHECK").ok().as_deref() == Some("1") {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        // Unit tests must stay offline unless they opt in explicitly.
+        std::env::var("LILT_TEST_AUTO_UPDATE").is_ok()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+impl Backend {
+    fn init_update_state(&mut self) {
+        let data = data_dir();
+        self.persist.update.reconcile_pending_download(&data);
+        let prefs = self.persist.update.clone();
+        let current = update::current_app_version();
+        let latest = prefs.last_app_version.clone();
+        let available = !latest.is_empty()
+            && update::compare_versions(&latest, current) == Some(std::cmp::Ordering::Greater);
+        self.state.app_update_auto_check = prefs.app_auto_check;
+        let supports_download = update::app_install_supported();
+        self.state.app_update_auto_download = prefs.app_auto_download && supports_download;
+        self.state.app_update_latest = latest.clone();
+        self.state.app_update_available = available;
+        self.state.app_update_notes = prefs.last_app_notes.clone();
+        self.state.app_update_repo_url = update::APP_REPO_URL.into();
+        let release_url = if prefs.last_app_release_url.is_empty() {
+            None
+        } else {
+            Some(prefs.last_app_release_url.as_str())
+        };
+        self.state.app_update_release_url = update::update_source_url(release_url);
+        self.state.app_update_source_label =
+            update::update_source_label(update::current_distribution_channel()).into();
+        self.state.app_update_install_supported = supports_download;
+        let downloaded = available
+            && !prefs.pending_install_version.is_empty()
+            && prefs.pending_install_version == latest;
+        self.state.app_update_downloaded = downloaded;
+        self.state.app_update_downloaded_version = if downloaded {
+            latest.clone()
+        } else {
+            String::new()
+        };
+        self.state.app_update_busy = false;
+        self.state.app_update_downloading = false;
+        self.state.app_update_status = update::initial_app_update_status(
+            downloaded,
+            available,
+            &latest,
+            !prefs.last_app_version.is_empty(),
+        );
+        self.state.plugin_update_auto_check = prefs.plugin_auto_check;
+        self.state.plugin_update_auto_update = prefs.plugin_auto_update;
+        self.state.plugin_update_repo_url = update::PLUGIN_REPO_URL.into();
+        self.state.plugin_update_busy = false;
+        self.state.plugin_update_status = "尚未检查更新。".into();
+    }
+
+    /// Low-priority startup checks: only when due (24 h for automatic checks),
+    /// always on worker threads, and failures never touch playback or the UI.
+    fn maybe_start_auto_updates(&mut self) {
+        if !auto_update_checks_enabled() {
+            return;
+        }
+        let now = update::now_secs();
+        if self.persist.update.app_auto_check
+            && update::update_check_due(
+                self.persist.update.last_app_check,
+                now,
+                update::UPDATE_CHECK_INTERVAL_SECS,
+            )
+            && !self.update_pending
+        {
+            let _ = self.start_app_update_check(false);
+        }
+        if self.persist.update.plugin_auto_check
+            && update::update_check_due(
+                self.persist.update.last_plugin_check,
+                now,
+                update::UPDATE_CHECK_INTERVAL_SECS,
+            )
+            && !self.store_pending
+        {
+            let reason = if self.persist.update.plugin_auto_update {
+                StoreRefreshReason::CheckAndUpdate
+            } else {
+                StoreRefreshReason::CheckUpdates
+            };
+            let _ = self.start_plugin_store_refresh(reason, false);
+        }
+    }
+
+    fn start_app_update_check(&mut self, manual: bool) -> Result<(), CommandError> {
+        if self.update_pending {
+            if manual {
+                self.state.app_update_status = "更新任务进行中。".into();
+            }
+            return Ok(());
+        }
+        self.update_pending = true;
+        self.app_update_status_before_check = self.state.app_update_status.clone();
+        self.state.app_update_busy = true;
+        self.state.app_update_downloading = false;
+        self.state.app_update_status = "正在检查更新…".into();
+        self.persist.update.last_app_check = update::now_secs();
+        self.save_persist();
+        let tx = self.update_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-update-check".into())
+            .spawn(move || {
+                let result = update::fetch_latest_release();
+                let _ = tx.send(UpdateTaskResult::Checked { manual, result });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.update_pending = false;
+                self.state.app_update_busy = false;
+                if manual {
+                    self.state.app_update_status = "检查更新失败，请稍后重试。".into();
+                    Err(CommandError::new("update_failed", error.to_string()))
+                } else {
+                    self.state.app_update_status = self.app_update_status_before_check.clone();
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn start_app_update_download(&mut self) -> Result<(), CommandError> {
+        if !update::app_install_supported() {
+            self.state.app_update_status = "请通过官方渠道更新。".into();
+            return Ok(());
+        }
+        if !self.state.app_update_available {
+            self.state.app_update_status = "当前没有可用更新。".into();
+            return Ok(());
+        }
+        if self.update_pending {
+            self.state.app_update_status = "更新任务进行中。".into();
+            return Ok(());
+        }
+        let version = self.state.app_update_latest.clone();
+        let data = data_dir();
+        self.update_pending = true;
+        self.state.app_update_busy = true;
+        self.state.app_update_downloading = true;
+        self.state.app_update_status = format!("正在下载 {version}…");
+        let tx = self.update_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-update-download".into())
+            .spawn(move || {
+                let result = (|| -> Result<update::DownloadedUpdate, String> {
+                    let release = update::fetch_latest_release()?;
+                    if update::compare_versions(&release.version, &version)
+                        != Some(std::cmp::Ordering::Equal)
+                    {
+                        return Err(format!(
+                            "发布页最新版本已变为 {}，请重新检查更新。",
+                            release.version
+                        ));
+                    }
+                    let platform = update::current_update_platform();
+                    let asset = update::select_release_asset(&release, platform)
+                        .ok_or_else(|| "没有可用的安装包。".to_string())?;
+                    let checksum = update::fetch_asset_checksum(asset)?;
+                    update::download_release_asset(&release, asset, &checksum, &data)
+                })();
+                let _ = tx.send(UpdateTaskResult::Downloaded(result));
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(_error) => {
+                self.update_pending = false;
+                self.state.app_update_busy = false;
+                self.state.app_update_downloading = false;
+                self.state.app_update_status = "下载失败，请稍后重试。".into();
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_app_update_result(&mut self, result: UpdateTaskResult) {
+        match result {
+            UpdateTaskResult::Checked { manual, result } => {
+                self.update_pending = false;
+                self.state.app_update_busy = false;
+                self.state.app_update_downloading = false;
+                match result {
+                    Ok(release) => {
+                        let current = update::current_app_version().to_string();
+                        let available = update::compare_versions(&release.version, &current)
+                            == Some(std::cmp::Ordering::Greater);
+                        let page = update::release_page_url(&release);
+                        self.persist.update.last_app_version = release.version.clone();
+                        self.persist.update.last_app_notes = release.notes.clone();
+                        self.persist.update.last_app_release_url = page.clone();
+                        let source_url = update::update_source_url(Some(&page));
+                        self.state.app_update_latest = release.version.clone();
+                        self.state.app_update_available = available;
+                        self.state.app_update_notes = release.notes.clone();
+                        self.state.app_update_release_url = source_url;
+                        self.state.app_update_source_label =
+                            update::update_source_label(update::current_distribution_channel())
+                                .into();
+                        self.state.update_note = update::update_note_for(&current, &release.tag);
+                        self.persist.update.reconcile_pending_download(&data_dir());
+                        let downloaded = available
+                            && !self.persist.update.pending_install_version.is_empty()
+                            && self.persist.update.pending_install_version == release.version;
+                        self.state.app_update_downloaded = downloaded;
+                        self.state.app_update_downloaded_version = if downloaded {
+                            release.version.clone()
+                        } else {
+                            String::new()
+                        };
+                        if downloaded {
+                            self.state.app_update_status =
+                                format!("新版本 {} 已下载，待安装。", release.version);
+                        } else if available {
+                            self.state.app_update_status = "发现新版本。".into();
+                            if self.state.app_update_auto_download {
+                                if update::app_install_supported() {
+                                    let _ = self.start_app_update_download();
+                                } else {
+                                    self.state.app_update_status =
+                                        "发现新版本。请通过官方渠道更新。".into();
+                                }
+                            }
+                        } else {
+                            self.state.app_update_status = "已是最新版本。".into();
+                        }
+                        self.save_persist();
+                    }
+                    Err(_error) => {
+                        if manual {
+                            self.state.app_update_status = "检查更新失败，请稍后重试。".into();
+                        } else {
+                            // Automatic check failures are silent: restore the
+                            // previous status and retry after the interval.
+                            self.state.app_update_status =
+                                if self.app_update_status_before_check.is_empty() {
+                                    "尚未检查更新。".into()
+                                } else {
+                                    self.app_update_status_before_check.clone()
+                                };
+                        }
+                    }
+                }
+            }
+            UpdateTaskResult::Downloaded(result) => {
+                self.update_pending = false;
+                self.state.app_update_busy = false;
+                self.state.app_update_downloading = false;
+                match result {
+                    Ok(download) => {
+                        self.persist.update.pending_install_version = download.version.clone();
+                        self.persist.update.pending_install_asset = download.asset.clone();
+                        self.persist.update.pending_install_sha256 = download.sha256.clone();
+                        self.state.app_update_downloaded = true;
+                        self.state.app_update_downloaded_version = download.version.clone();
+                        self.state.app_update_status =
+                            format!("新版本 {} 已下载，待安装。", download.version);
+                        self.save_persist();
+                    }
+                    Err(_error) => {
+                        self.state.app_update_status = "下载失败，请稍后重试。".into();
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_plugin_store_refresh(
+        &mut self,
+        reason: StoreRefreshReason,
+        manual: bool,
+    ) -> Result<(), CommandError> {
+        if self.store_pending {
+            let message = "插件更新或商店任务正在进行中，请稍候…";
+            if reason == StoreRefreshReason::Store {
+                self.state.plugin_store_status = message.into();
+            } else {
+                self.state.plugin_update_status = message.into();
+            }
+            return Ok(());
+        }
+        self.store_pending = true;
+        self.store_refresh_reason = reason;
+        self.store_refresh_manual = manual;
+        self.persist.update.last_plugin_check = update::now_secs();
+        self.save_persist();
+        self.state.plugin_store_busy = true;
+        self.plugin_update_status_before_check = self.state.plugin_update_status.clone();
+        self.state.plugin_update_busy = reason != StoreRefreshReason::Store;
+        self.state.plugin_store_status = "正在加载插件商店…".into();
+        if reason != StoreRefreshReason::Store {
+            self.state.plugin_update_status = "正在检查更新…".into();
+        }
+        let tx = self.store_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-plugin-store".into())
+            .spawn(move || {
+                let result = fetch_store_entries();
+                let _ = tx.send(StoreTaskResult::Refreshed(result));
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                self.state.plugin_update_busy = false;
+                self.state.plugin_store_status =
+                    format!("插件商店加载失败：无法启动后台任务（{error}）");
+                if reason != StoreRefreshReason::Store {
+                    self.state.plugin_update_status = if manual {
+                        "检查失败，请稍后重试。".into()
+                    } else {
+                        self.plugin_update_status_before_check.clone()
+                    };
+                }
+                if manual {
+                    Err(CommandError::new("plugin_store_failed", error.to_string()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Update every installed plugin whose active version is older than the
+    /// loaded store version, sequentially on one low-priority worker.
+    fn start_plugin_update_all(&mut self) -> Result<(), CommandError> {
+        if self.store_pending {
+            self.state.plugin_update_status = "更新任务进行中。".into();
+            return Ok(());
+        }
+        let installed = installed_plugin_records();
+        let targets: Vec<StoreEntry> = installed
+            .iter()
+            .filter_map(|record| {
+                self.store_entries
+                    .iter()
+                    .find(|entry| {
+                        entry.id == record.id
+                            && update::compare_versions(&entry.version, &record.version)
+                                == Some(std::cmp::Ordering::Greater)
+                    })
+                    .cloned()
+            })
+            .collect();
+        if targets.is_empty() {
+            let count = installed.len();
+            self.state.plugin_update_busy = false;
+            self.state.plugin_update_status = if count == 0 {
+                "尚未安装 Lua 插件。".into()
+            } else {
+                "插件均为最新版本。".into()
+            };
+            return Ok(());
+        }
+        let count = targets.len();
+        self.store_pending = true;
+        self.store_refresh_reason = StoreRefreshReason::CheckAndUpdate;
+        self.store_refresh_manual = true;
+        self.state.plugin_store_busy = true;
+        self.state.plugin_update_busy = true;
+        self.state.plugin_update_status = format!("正在更新 {count} 个插件…");
+        let tx = self.store_tx.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("lilt-plugin-update".into())
+            .spawn(move || {
+                let mut outcomes = Vec::new();
+                for entry in targets {
+                    let result = install_store_entry(&entry);
+                    outcomes.push(PluginUpdateOutcome {
+                        id: entry.id.clone(),
+                        result,
+                    });
+                }
+                let _ = tx.send(StoreTaskResult::Updated { outcomes });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(_error) => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                self.state.plugin_update_busy = false;
+                self.state.plugin_update_status = "更新失败，请稍后重试。".into();
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_store_task_result(&mut self, result: StoreTaskResult) {
+        match result {
+            StoreTaskResult::Refreshed(result) => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                let reason = self.store_refresh_reason;
+                let manual = self.store_refresh_manual;
+                self.store_refresh_reason = StoreRefreshReason::Store;
+                self.store_refresh_manual = true;
+                match result {
+                    Ok(entries) => {
+                        let count = entries.len();
+                        self.store_entries = entries;
+                        self.refresh_store_rows();
+                        self.refresh_plugin_update_rows();
+                        self.state.plugin_store_status = if count == 0 {
+                            "插件商店目前没有可用插件。".into()
+                        } else {
+                            format!("插件商店已更新 · {count} 个可用插件")
+                        };
+                        let installed_count = self.state.plugin_updates.len();
+                        let updates = self.state.plugin_update_available;
+                        if reason == StoreRefreshReason::CheckAndUpdate && updates > 0 {
+                            self.state.plugin_update_busy = true;
+                            let _ = self.start_plugin_update_all();
+                        } else {
+                            self.state.plugin_update_busy = false;
+                            self.state.plugin_update_status = if installed_count == 0 {
+                                "尚未安装 Lua 插件。".into()
+                            } else if updates == 0 {
+                                "插件均为最新版本。".into()
+                            } else {
+                                format!("有 {updates} 个插件可更新。")
+                            };
+                        }
+                    }
+                    Err(_error) => {
+                        self.state.plugin_update_busy = false;
+                        self.state.plugin_store_status =
+                            "暂时无法加载插件商店，请稍后重试。".into();
+                        if reason != StoreRefreshReason::Store {
+                            if manual {
+                                self.state.plugin_update_status = "检查失败，请稍后重试。".into();
+                            } else {
+                                self.state.plugin_update_status =
+                                    if self.plugin_update_status_before_check.is_empty() {
+                                        "尚未检查更新。".into()
+                                    } else {
+                                        self.plugin_update_status_before_check.clone()
+                                    };
+                            }
+                        }
+                    }
+                }
+            }
+            StoreTaskResult::Installed { id, result } => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                match result {
+                    Ok((name, version)) => {
+                        if self.lua_enabled {
+                            self.scan_plugins();
+                        }
+                        self.refresh_store_rows();
+                        self.refresh_plugin_update_rows();
+                        self.state.plugin_store_status = if self.lua_enabled {
+                            format!("已安装 {name} v{version}。")
+                        } else {
+                            format!("已安装 {name} v{version}。打开 Lua 插件总开关后启用。")
+                        };
+                        self.state.plugin_update_status = format!("已安装 {name} v{version}。");
+                    }
+                    Err(error) => {
+                        self.refresh_store_rows();
+                        self.refresh_plugin_update_rows();
+                        self.state.plugin_store_status =
+                            format!("安装失败（{id}）：{}", network_error_text(&error));
+                    }
+                }
+            }
+            StoreTaskResult::Updated { outcomes } => {
+                self.store_pending = false;
+                self.state.plugin_store_busy = false;
+                self.state.plugin_update_busy = false;
+                if self.lua_enabled {
+                    self.scan_plugins();
+                }
+                self.refresh_store_rows();
+                self.refresh_plugin_update_rows();
+                let ok: Vec<String> = outcomes
+                    .iter()
+                    .filter_map(|outcome| {
+                        outcome
+                            .result
+                            .as_ref()
+                            .ok()
+                            .map(|(name, version)| format!("{name} v{version}"))
+                    })
+                    .collect();
+                let failures: Vec<String> =
+                    outcomes
+                        .iter()
+                        .filter_map(|outcome| {
+                            outcome.result.as_ref().err().map(|error| {
+                                format!("{}：{}", outcome.id, network_error_text(error))
+                            })
+                        })
+                        .collect();
+                self.state.plugin_update_status = if failures.is_empty() {
+                    if ok.is_empty() {
+                        "没有需要更新的 Lua 插件。".into()
+                    } else {
+                        format!("已更新 {} 个插件。", ok.len())
+                    }
+                } else if ok.is_empty() {
+                    "更新失败，请稍后重试。".into()
+                } else {
+                    format!("已更新 {} 个插件，部分失败。", ok.len())
+                };
+                self.state.plugin_store_status = self.state.plugin_update_status.clone();
+            }
+        }
+    }
+}
+
 impl lilt::Engine for Backend {
     fn state(&self) -> &Snapshot {
         &self.state
@@ -14107,49 +14736,10 @@ impl lilt::Engine for Backend {
             }
         }
         while let Ok(result) = self.update_rx.try_recv() {
-            self.update_pending = false;
-            self.state.update_note = match result {
-                Ok((current, tag)) => update_note_for(&current, &tag),
-                Err(error) => format!("检查更新失败：{}", network_error_text(&error)),
-            };
+            self.apply_app_update_result(result);
         }
         while let Ok(result) = self.store_rx.try_recv() {
-            self.store_pending = false;
-            self.state.plugin_store_busy = false;
-            match result {
-                StoreTaskResult::Refreshed(Ok(entries)) => {
-                    let count = entries.len();
-                    self.store_entries = entries;
-                    self.refresh_store_rows();
-                    self.state.plugin_store_status = if count == 0 {
-                        "插件商店目前没有可用插件。".into()
-                    } else {
-                        format!("插件商店已更新 · {count} 个可用插件")
-                    };
-                }
-                StoreTaskResult::Refreshed(Err(error)) => {
-                    self.state.plugin_store_status =
-                        format!("插件商店加载失败：{}", network_error_text(&error));
-                }
-                StoreTaskResult::Installed { id, result } => match result {
-                    Ok((name, version)) => {
-                        if self.lua_enabled {
-                            self.scan_plugins();
-                        }
-                        self.refresh_store_rows();
-                        self.state.plugin_store_status = if self.lua_enabled {
-                            format!("已安装 {name} v{version}。")
-                        } else {
-                            format!("已安装 {name} v{version}。打开 Lua 插件总开关后启用。")
-                        };
-                    }
-                    Err(error) => {
-                        self.refresh_store_rows();
-                        self.state.plugin_store_status =
-                            format!("安装失败（{id}）：{}", network_error_text(&error));
-                    }
-                },
-            }
+            self.apply_store_task_result(result);
         }
         while let Ok(event) = self.audio_events.try_recv() {
             match event {
@@ -14773,37 +15363,185 @@ impl lilt::Commands for Backend {
         Ok(())
     }
 
-    fn check_update(&mut self, current: String) -> Result<(), CommandError> {
+    fn check_update(&mut self, _current: String) -> Result<(), CommandError> {
         self.ensure_initialized();
-        let current = current.trim().to_string();
-        if current.is_empty() {
-            return Err(CommandError::new("update_failed", "缺少当前版本号。"));
+        self.start_app_update_check(true)
+    }
+
+    fn set_app_update_auto_check(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.update.app_auto_check = enabled;
+        self.state.app_update_auto_check = enabled;
+        self.save_persist();
+        if enabled
+            && !self.update_pending
+            && update::update_check_due(
+                self.persist.update.last_app_check,
+                update::now_secs(),
+                update::UPDATE_CHECK_INTERVAL_SECS,
+            )
+        {
+            let _ = self.start_app_update_check(false);
         }
-        if self.update_pending {
-            self.state.update_note = format!("上一次更新检查仍在进行（当前 {current}）…");
+        Ok(())
+    }
+
+    fn set_app_update_auto_download(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let supported = update::app_install_supported();
+        if enabled && !supported {
+            self.state.app_update_status = "请通过官方渠道更新。".into();
+        }
+        let enabled = enabled && supported;
+        self.persist.update.app_auto_download = enabled;
+        self.state.app_update_auto_download = enabled;
+        self.save_persist();
+        if enabled
+            && self.state.app_update_available
+            && !self.state.app_update_downloaded
+            && !self.update_pending
+        {
+            let _ = self.start_app_update_download();
+        }
+        Ok(())
+    }
+
+    fn check_app_update(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.start_app_update_check(true)
+    }
+
+    fn download_app_update(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !update::app_install_supported() {
+            self.state.app_update_status = "请通过官方渠道更新。".into();
+            return Err(CommandError::new("update_channel", "请通过官方渠道更新"));
+        }
+        if !self.persist.update.app_auto_download {
+            self.state.app_update_status = "当前为手动更新模式。".into();
+            return Err(CommandError::new(
+                "manual_update_mode",
+                "当前为手动更新模式",
+            ));
+        }
+        if self.state.app_update_downloaded {
+            self.state.app_update_status = format!(
+                "新版本 {} 已下载，待安装。",
+                self.state.app_update_downloaded_version
+            );
             return Ok(());
         }
-        self.state.update_note = format!("正在检查更新（当前 {current}）…");
-        self.update_pending = true;
-        let tx = self.update_tx.clone();
-        let wake = self.wake.clone();
-        let spawned = thread::Builder::new()
-            .name("lilt-update".into())
-            .spawn(move || {
-                let result = fetch_latest_release().map(|tag| (current, tag));
-                let _ = tx.send(result);
-                if let Some(wake) = wake {
-                    wake();
-                }
-            });
-        match spawned {
-            Ok(_) => Ok(()),
+        self.start_app_update_download()
+    }
+
+    fn install_app_update(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !update::app_install_supported() {
+            self.state.app_update_status = "请通过官方渠道更新。".into();
+            return Err(CommandError::new("update_channel", "请通过官方渠道更新"));
+        }
+        if !self.state.app_update_downloaded
+            || self.persist.update.pending_install_version.is_empty()
+            || self.persist.update.pending_install_asset.is_empty()
+        {
+            self.state.app_update_status = "尚未下载更新。".into();
+            return Err(CommandError::new("update_not_downloaded", "尚未下载更新"));
+        }
+        let path = update::update_download_path(
+            &data_dir(),
+            &self.persist.update.pending_install_version,
+            &self.persist.update.pending_install_asset,
+        );
+        match update::launch_downloaded_update(&path, &self.persist.update.pending_install_sha256) {
+            Ok(()) => {
+                self.state.app_update_status = "已启动安装程序，请按提示完成更新。".into();
+                Ok(())
+            }
             Err(error) => {
-                self.update_pending = false;
-                self.state.update_note = format!("检查更新失败：无法启动后台任务（{error}）");
-                Err(CommandError::new("update_failed", error.to_string()))
+                self.state.app_update_status = "无法启动安装程序。".into();
+                Err(CommandError::new("update_install_failed", error))
             }
         }
+    }
+
+    fn open_app_update_page(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let url = if self.state.app_update_release_url.starts_with("https://") {
+            self.state.app_update_release_url.clone()
+        } else {
+            update::update_source_url(None)
+        };
+        bern::platform::open_https(&url)
+            .map_err(|error| CommandError::new("open_url_failed", error.to_string()))
+    }
+
+    fn set_plugin_update_auto_check(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.update.plugin_auto_check = enabled;
+        self.state.plugin_update_auto_check = enabled;
+        self.save_persist();
+        if enabled && !self.store_pending {
+            let due = update::update_check_due(
+                self.persist.update.last_plugin_check,
+                update::now_secs(),
+                update::UPDATE_CHECK_INTERVAL_SECS,
+            );
+            if due {
+                let reason = if self.persist.update.plugin_auto_update {
+                    StoreRefreshReason::CheckAndUpdate
+                } else {
+                    StoreRefreshReason::CheckUpdates
+                };
+                let _ = self.start_plugin_store_refresh(reason, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_plugin_update_auto_update(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.persist.update.plugin_auto_update = enabled;
+        self.state.plugin_update_auto_update = enabled;
+        self.save_persist();
+        if enabled {
+            if self.state.plugin_update_available > 0 && !self.store_entries.is_empty() {
+                let _ = self.start_plugin_update_all();
+            } else if !self.store_pending {
+                let due = update::update_check_due(
+                    self.persist.update.last_plugin_check,
+                    update::now_secs(),
+                    update::UPDATE_CHECK_INTERVAL_SECS,
+                );
+                if due {
+                    let _ =
+                        self.start_plugin_store_refresh(StoreRefreshReason::CheckAndUpdate, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_plugin_updates(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        self.start_plugin_store_refresh(StoreRefreshReason::CheckUpdates, true)
+    }
+
+    fn update_installed_plugins(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        if !self.store_entries.is_empty()
+            && self.state.plugin_update_available > 0
+            && !self.store_pending
+        {
+            self.start_plugin_update_all()
+        } else {
+            self.start_plugin_store_refresh(StoreRefreshReason::CheckAndUpdate, true)
+        }
+    }
+
+    fn open_plugin_update_page(&mut self) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        bern::platform::open_https(update::PLUGIN_REPO_URL)
+            .map_err(|error| CommandError::new("open_url_failed", error.to_string()))
     }
 
     fn export_error_log(&mut self, current: String) -> Result<(), CommandError> {
@@ -16169,34 +16907,7 @@ impl lilt::Commands for Backend {
 
     fn refresh_plugin_store(&mut self) -> Result<(), CommandError> {
         self.ensure_initialized();
-        if self.store_pending {
-            self.state.plugin_store_status = "插件商店任务正在进行中，请稍候…".into();
-            return Ok(());
-        }
-        self.store_pending = true;
-        self.state.plugin_store_busy = true;
-        self.state.plugin_store_status = "正在加载插件商店…".into();
-        let tx = self.store_tx.clone();
-        let wake = self.wake.clone();
-        let spawned = thread::Builder::new()
-            .name("lilt-plugin-store".into())
-            .spawn(move || {
-                let result = fetch_store_entries();
-                let _ = tx.send(StoreTaskResult::Refreshed(result));
-                if let Some(wake) = wake {
-                    wake();
-                }
-            });
-        match spawned {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                self.store_pending = false;
-                self.state.plugin_store_busy = false;
-                self.state.plugin_store_status =
-                    format!("插件商店加载失败：无法启动后台任务（{error}）");
-                Err(CommandError::new("plugin_store_failed", error.to_string()))
-            }
-        }
+        self.start_plugin_store_refresh(StoreRefreshReason::Store, true)
     }
 
     fn install_store_plugin(&mut self, id: String) -> Result<(), CommandError> {
@@ -18373,26 +19084,26 @@ mod tests {
     fn update_version_comparison_orders_release_tags() {
         use std::cmp::Ordering;
         assert_eq!(
-            compare_release_versions("0.3.1", "0.3.0"),
+            update::compare_release_versions("0.3.1", "0.3.0"),
             Some(Ordering::Greater)
         );
         assert_eq!(
-            compare_release_versions("0.10.0", "0.9.9"),
+            update::compare_release_versions("0.10.0", "0.9.9"),
             Some(Ordering::Greater)
         );
         assert_eq!(
-            compare_release_versions("v0.3.1", "0.3.1"),
+            update::compare_release_versions("v0.3.1", "0.3.1"),
             Some(Ordering::Equal)
         );
         assert_eq!(
-            compare_release_versions("0.3.0-beta.6", "0.3.0"),
+            update::compare_release_versions("0.3.0-beta.6", "0.3.0"),
             Some(Ordering::Less)
         );
         assert_eq!(
-            compare_release_versions("0.3.1-beta.1", "0.3.1-beta.2"),
+            update::compare_release_versions("0.3.1-beta.1", "0.3.1-beta.2"),
             Some(Ordering::Less)
         );
-        assert_eq!(compare_release_versions("garbage", "0.3.1"), None);
+        assert_eq!(update::compare_release_versions("garbage", "0.3.1"), None);
     }
 
     #[test]
@@ -18403,20 +19114,27 @@ mod tests {
             { "tag_name": "v0.3.1", "draft": false },
             { "no_tag": true }
         ]);
-        assert_eq!(pick_latest_release(&releases).as_deref(), Some("v0.3.1"));
-        assert_eq!(pick_latest_release(&serde_json::json!([])), None);
         assert_eq!(
-            pick_latest_release(&serde_json::json!([{ "tag_name": "nightly", "draft": false }])),
+            update::pick_latest_release(&releases).as_deref(),
+            Some("v0.3.1")
+        );
+        assert_eq!(update::pick_latest_release(&serde_json::json!([])), None);
+        assert_eq!(
+            update::pick_latest_release(
+                &serde_json::json!([{ "tag_name": "nightly", "draft": false }])
+            ),
             None
         );
     }
 
     #[test]
     fn update_note_handles_beta_series_and_newer_releases() {
-        assert!(update_note_for("0.3.2", "v0.3.2-beta.2").contains("最新发行版为 0.3.2-beta.2"));
-        assert!(update_note_for("0.3.2", "v0.3.3").contains("发现新版本 0.3.3"));
-        assert!(update_note_for("0.3.2", "v0.3.2").contains("已是最新版本"));
-        assert!(update_note_for("0.3.3", "v0.3.2-beta.2").contains("比最新发行版"));
+        assert!(
+            update::update_note_for("0.3.2", "v0.3.2-beta.2").contains("最新发行版为 0.3.2-beta.2")
+        );
+        assert!(update::update_note_for("0.3.2", "v0.3.3").contains("发现新版本 0.3.3"));
+        assert!(update::update_note_for("0.3.2", "v0.3.2").contains("已是最新版本"));
+        assert!(update::update_note_for("0.3.3", "v0.3.2-beta.2").contains("比最新发行版"));
     }
 
     #[test]

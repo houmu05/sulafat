@@ -400,6 +400,17 @@ delegate_commands! {
     fn cancel_qr_login();
     fn refresh_online_session();
     fn check_update(current: String);
+    fn set_app_update_auto_check(enabled: bool);
+    fn set_app_update_auto_download(enabled: bool);
+    fn check_app_update();
+    fn download_app_update();
+    fn install_app_update();
+    fn open_app_update_page();
+    fn set_plugin_update_auto_check(enabled: bool);
+    fn set_plugin_update_auto_update(enabled: bool);
+    fn check_plugin_updates();
+    fn update_installed_plugins();
+    fn open_plugin_update_page();
     fn export_error_log(current: String);
 }
 

@@ -4273,6 +4273,21 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Label(title: tr! { "zh-Hans" => "进入存储设置", "en" => "Open storage" }, icon: "chevron.right", display: icon)
                         }
                     } => app.set_settings_section(SettingsSection::Storage)
+                    Button(id: settings_updates_btn, label: tr! { "zh-Hans" => "更新", "en" => "Updates" }, variant: settingscard, width: fill) {
+                        Row(gap: 14, padding: 16, align: center) {
+                            Stack(variant: icon_tile, width: 44, height: 44) {
+                                Column(width: 44, height: 44, align: center, padding_y: 10) {
+                                    Label(title: tr! { "zh-Hans" => "更新", "en" => "Updates" }, icon: "arrow.down.circle", display: icon, color: on_accent)
+                                }
+                            }
+                            Column(gap: 2) {
+                                Text(content: tr! { "zh-Hans" => "更新", "en" => "Updates" }, style: headline, bold: true)
+                                Text(content: tr! { "zh-Hans" => "Sulafat 主程序 · Lua 插件", "en" => "Sulafat app · Lua plugins" }, style: caption, emphasis: secondary)
+                            }
+                            Spacer
+                            Label(title: tr! { "zh-Hans" => "进入更新设置", "en" => "Open updates" }, icon: "chevron.right", display: icon)
+                        }
+                    } => app.set_settings_section(SettingsSection::Updates)
                     Button(id: settings_about_btn, label: tr! { "zh-Hans" => "关于 Sulafat", "en" => "About Sulafat" }, variant: settingscard, width: fill) {
                         Row(gap: 14, padding: 16, align: center) {
                             Stack(variant: icon_tile, width: 44, height: 44) {
@@ -5192,6 +5207,139 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                     }
                 }
             }
+            if app.settings_section == SettingsSection::Updates {
+                Column(gap: 14) {
+                    Stack(variant: panel) {
+                        Column(gap: 12, padding: 20) {
+                            Row(gap: 12, align: center) {
+                                Stack(variant: icon_tile, width: 40, height: 40) {
+                                    Column(width: 40, height: 40, align: center, padding_y: 9) {
+                                        Label(title: tr! { "zh-Hans" => "软件更新", "en" => "Application update" }, icon: "arrow.down.circle", display: icon, color: on_accent)
+                                    }
+                                }
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "软件更新", "en" => "Application update" }, style: headline, bold: true)
+                                    Text(content: tr! { "zh-Hans" => "Sulafat 主程序 · v{version}", "en" => "Sulafat · v{version}"; version: window.app_version }, style: caption, emphasis: secondary)
+                                }
+                                Spacer
+                                if app.app_update_auto_download {
+                                    Text(content: tr! { "zh-Hans" => "自动下载", "en" => "Auto-download" }, style: caption, color: accent)
+                                } else {
+                                    Text(content: tr! { "zh-Hans" => "手动更新", "en" => "Manual update" }, style: caption, color: accent)
+                                }
+                            }
+                            Text(content: app.app_update_status, style: body, lines: 2)
+                            if app.app_update_available {
+                                Stack(variant: note) {
+                                    Column(gap: 6, padding: 14) {
+                                        Row(gap: 8, align: center) {
+                                            Text(content: tr! { "zh-Hans" => "新版本 v{version}", "en" => "New version v{version}"; version: app.app_update_latest }, style: body, bold: true)
+                                            Spacer
+                                        }
+                                        if app.app_update_notes != "" {
+                                            Text(content: app.app_update_notes, style: caption, emphasis: secondary, lines: 12)
+                                        }
+                                        if !app.app_update_install_supported {
+                                            Text(content: tr! { "zh-Hans" => "请通过官方渠道更新。", "en" => "Update through the official channel." }, style: caption, emphasis: secondary)
+                                        }
+                                    }
+                                }
+                            }
+                            Divider
+                            Row(gap: 12, align: center) {
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "自动检查更新", "en" => "Check for updates automatically" }, style: body, bold: true)
+                                    Text(content: tr! { "zh-Hans" => "启动时在后台检查新版本", "en" => "Check for new versions in the background at startup" }, style: caption, emphasis: secondary)
+                                }
+                                Spacer
+                                Switch(id: settings_app_update_auto_check, label: tr! { "zh-Hans" => "自动检查更新", "en" => "Check for updates automatically" }, label_hidden: true, checked: app.app_update_auto_check) => app.set_app_update_auto_check(app.app_update_auto_check)
+                            }
+                            if app.app_update_install_supported {
+                                Row(gap: 12, align: center) {
+                                    Column(gap: 2) {
+                                        Text(content: tr! { "zh-Hans" => "自动下载并安装", "en" => "Download and install automatically" }, style: body, bold: true)
+                                        Text(content: tr! { "zh-Hans" => "发现新版本后自动下载，安装前确认", "en" => "Download new versions automatically; confirm before installing" }, style: caption, emphasis: secondary)
+                                    }
+                                    Spacer
+                                    Switch(id: settings_app_update_auto_download, label: tr! { "zh-Hans" => "自动下载并安装", "en" => "Download and install automatically" }, label_hidden: true, checked: app.app_update_auto_download) => app.set_app_update_auto_download(app.app_update_auto_download)
+                                }
+                            } else {
+                                Text(content: tr! { "zh-Hans" => "请通过官方渠道更新。", "en" => "Update through the official channel." }, style: caption, emphasis: secondary)
+                            }
+                            Divider
+                            Flow(gap: 8) {
+                                Button(id: app_update_check, label: tr! { "zh-Hans" => "检查更新", "en" => "Check for updates" }, icon: "arrow.clockwise", enabled: !app.app_update_busy) => app.check_app_update()
+                                if app.app_update_downloaded {
+                                    Button(id: app_update_install, label: tr! { "zh-Hans" => "安装更新", "en" => "Install update" }, icon: "arrow.down.circle", prominence: prominent) => app.install_app_update()
+                                }
+                                if app.app_update_auto_download && app.app_update_available && !app.app_update_downloaded && !app.app_update_busy && app.app_update_install_supported {
+                                    Button(id: app_update_download, label: tr! { "zh-Hans" => "下载更新", "en" => "Download update" }, icon: "arrow.down.circle") => app.download_app_update()
+                                }
+                                Button(id: app_update_open_page, label: tr! { "zh-Hans" => "前往官方渠道", "en" => "Open official channel" }, icon: "globe") => app.open_app_update_page()
+                            }
+                            Text(content: tr! { "zh-Hans" => "更新地址：{url}", "en" => "Update page: {url}"; url: app.app_update_release_url }, style: caption, emphasis: secondary)
+                        }
+                    }
+                    Stack(variant: panel) {
+                        Column(gap: 12, padding: 20) {
+                            Row(gap: 12, align: center) {
+                                Stack(variant: icon_tile, width: 40, height: 40) {
+                                    Column(width: 40, height: 40, align: center, padding_y: 9) {
+                                        Label(title: tr! { "zh-Hans" => "Lua 插件更新", "en" => "Lua plugin updates" }, icon: "puzzlepiece.extension", display: icon, color: on_accent)
+                                    }
+                                }
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "Lua 插件更新", "en" => "Lua plugin updates" }, style: headline, bold: true)
+                                    Text(content: tr! { "zh-Hans" => "已安装的 Lua 插件", "en" => "Installed Lua plugins" }, style: caption, emphasis: secondary)
+                                }
+                                Spacer
+                                if app.plugin_update_auto_update {
+                                    Text(content: tr! { "zh-Hans" => "自动更新", "en" => "Automatic update" }, style: caption, color: accent)
+                                } else {
+                                    Text(content: tr! { "zh-Hans" => "手动更新", "en" => "Manual update" }, style: caption, color: accent)
+                                }
+                            }
+                            Text(content: app.plugin_update_status, style: body, lines: 2)
+                            ForEach(items: app.plugin_updates, key: id) |item| {
+                                Row(gap: 10, padding_x: 4, padding_y: 6, align: center) {
+                                    Column(gap: 2) {
+                                        Text(content: item.name, style: body, bold: true)
+                                        Text(content: tr! { "zh-Hans" => "已安装 v{installed} · {status}", "en" => "Installed v{installed} · {status}"; installed: item.installed_version, status: item.status }, style: caption, emphasis: secondary)
+                                    }
+                                    Spacer
+                                    if item.updatable {
+                                        Button(id: plugin_update_item, label: tr! { "zh-Hans" => "更新", "en" => "Update" }, icon: "arrow.down.circle", enabled: !app.plugin_update_busy) => app.install_store_plugin(item.id)
+                                    }
+                                }
+                            }
+                            Divider
+                            Row(gap: 12, align: center) {
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "自动检查插件更新", "en" => "Check plugin updates automatically" }, style: body, bold: true)
+                                    Text(content: tr! { "zh-Hans" => "启动时在后台检查插件版本", "en" => "Check plugin versions in the background at startup" }, style: caption, emphasis: secondary)
+                                }
+                                Spacer
+                                Switch(id: settings_plugin_update_auto_check, label: tr! { "zh-Hans" => "自动检查插件更新", "en" => "Check plugin updates automatically" }, label_hidden: true, checked: app.plugin_update_auto_check) => app.set_plugin_update_auto_check(app.plugin_update_auto_check)
+                            }
+                            Row(gap: 12, align: center) {
+                                Column(gap: 2) {
+                                    Text(content: tr! { "zh-Hans" => "自动更新 Lua 插件", "en" => "Update Lua plugins automatically" }, style: body, bold: true)
+                                    Text(content: tr! { "zh-Hans" => "发现新版本后自动更新", "en" => "Update plugins automatically when a new version is available" }, style: caption, emphasis: secondary)
+                                }
+                                Spacer
+                                Switch(id: settings_plugin_update_auto_update, label: tr! { "zh-Hans" => "自动更新 Lua 插件", "en" => "Update Lua plugins automatically" }, label_hidden: true, checked: app.plugin_update_auto_update) => app.set_plugin_update_auto_update(app.plugin_update_auto_update)
+                            }
+                            Divider
+                            Flow(gap: 8) {
+                                Button(id: plugin_update_check, label: tr! { "zh-Hans" => "检查插件更新", "en" => "Check plugin updates" }, icon: "arrow.clockwise", enabled: !app.plugin_update_busy) => app.check_plugin_updates()
+                                Button(id: plugin_update_all, label: tr! { "zh-Hans" => "更新已安装插件", "en" => "Update installed plugins" }, icon: "arrow.down.circle", prominence: prominent, enabled: !app.plugin_update_busy) => app.update_installed_plugins()
+                                Button(id: plugin_update_open_page, label: tr! { "zh-Hans" => "打开插件仓库", "en" => "Open plugin repository" }, icon: "globe") => app.open_plugin_update_page()
+                            }
+                            Text(content: tr! { "zh-Hans" => "插件仓库：{url}", "en" => "Plugin repository: {url}"; url: app.plugin_update_repo_url }, style: caption, emphasis: secondary)
+                        }
+                    }
+                }
+            }
             if app.settings_section == SettingsSection::About {
                 Stack(variant: panel) {
                     Column(gap: 8, padding: 20) {
@@ -5200,20 +5348,6 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: body)
                             Spacer
                             Text(content: tr! { "zh-Hans" => "{platform} · 原生测试版", "en" => "{platform} · native beta"; platform: app.platform_label }, style: caption, color: accent)
-                        }
-                        Adaptive(id: about_update_row) {
-                            Layout(size: expanded) {
-                                Row(gap: 10, align: center) {
-                                    Button(id: about_check_update, label: tr! { "zh-Hans" => "检查更新", "en" => "Check for updates" }, icon: "arrow.clockwise") => app.check_update(window.app_version)
-                                    Text(content: app.update_note, style: caption, emphasis: secondary)
-                                }
-                            }
-                            Layout(size: compact) {
-                                Column(gap: 8) {
-                                    Button(id: about_check_update, label: tr! { "zh-Hans" => "检查更新", "en" => "Check for updates" }, icon: "arrow.clockwise") => app.check_update(window.app_version)
-                                    Text(content: app.update_note, style: caption, emphasis: secondary)
-                                }
-                            }
                         }
                         Divider
                         Text(content: tr! { "zh-Hans" => "导出错误日志会生成一份诊断文本（版本、平台、曲库与插件状态、播放与存储摘要），并自动移除 Cookie、令牌、账号信息、URL 与个人路径。", "en" => "Exporting an error log writes a diagnostic summary (version, platform, library and plugin state, playback and storage) with cookies, tokens, account details, URLs and personal paths redacted." }, style: caption, emphasis: secondary)
