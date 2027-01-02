@@ -6,13 +6,13 @@
 
 ## 2027-01-02 v0.4.3-beta.1 测试版发布（UI 预览已确认；CI 验证中）
 
-- [~] **版本与发布说明草稿**：沿用 `0.4.3` 周期进入 `beta.1`；`lilt/Bern.toml`、`.github/workflows/multiplatform-beta.yml` 默认版本与发布说明、`scripts/build-windows-beta.ps1` 默认标签已升至 `0.4.3-beta.1`，`docs/BETA-RELEASE.md` 改为 beta.1 记录；Android `versionCode` 按脚本规则为 **403201**（高于 alpha.2 的 403102）；发布说明只列「功能更新：无」与「Bug 修复」FIX-116/117/118/120/121。仅版本/文档草稿，未重跑 cargo/`bern check`（沿用 FIX-116–121 的 308 passed / 6 ignored 与静态检查结果）。
-- [ ] **UI 预览确认（FIX-120）**：已生成静态模拟预览 `vibe_images/sulafat-android-upgrade-quality-button-preview.png`、`vibe_images/sulafat-android-upgrade-quality-confirm-preview.png`（基于 19:44 实际截图合成，非实机截图），待用户确认；确认前不提交、不推送。
-- [~] **发布 beta**：提交当前工作树，打 tag `v0.4.3-beta.1`、推送并监控 GitHub Actions 全平台构建；CI 完成后更新 `docs/BETA-RELEASE.md` 与发行状态。**当前进行中。**
+- [x] **版本与发布说明**：沿用 `0.4.3` 周期进入 `beta.1`；`lilt/Bern.toml`、`.github/workflows/multiplatform-beta.yml` 默认版本与发布说明、`scripts/build-windows-beta.ps1` 默认标签已升至 `0.4.3-beta.1`，`docs/BETA-RELEASE.md` 改为 beta.1 记录；Android `versionCode` 按脚本规则为 **403201**（高于 alpha.2 的 403102）；发布说明只列「功能更新：无」与「Bug 修复」FIX-116/117/118/120/121。已提交 `5dfe3c3`、推送 main 并推送 tag。
+- [x] **UI 预览确认（FIX-120）**：用户已确认方案 A（只统一高度与样式、宽度随文字）；静态预览 `vibe_images/sulafat-android-upgrade-quality-button-preview.png`、`vibe_images/sulafat-android-upgrade-quality-confirm-preview.png` 为基于 19:44 实际截图合成的非实机图，界面实现复用 `qualitychip` + `plain` capsule Button。
+- [~] **发布 beta**：tag `v0.4.3-beta.1` 已推送，GitHub Actions run `53298861307` 进行中；CI 完成后更新 `docs/BETA-RELEASE.md` 与发行状态。
 
 ## 2027-01-02 首个正式版前：下载音质升级与更新路径加固（单测/静态检查通过；原生/真机未验证；UI 预览待确认）
 
-- [~] **[FIX-120] 已下载音质记录与低音质→高音质升级**：`LocalOnlineLink` 新增 `actual_quality`/`requested_quality`（serde 默认兼容旧 state）；`Snapshot.current_upgrade_available` 与 `current_downloaded` 按 selected rank 计算，插件降级（实际低于请求，如免费账号）时按请求音质判定“已满足”，避免反复提示升级的死循环；低音质已知记录在选中更高音质时重新显示“升级音质”，新文件下载成功后才移除旧低音质文件（桌面 `remove_duplicate_file` 走系统回收站，Android SAF 删除前由 UI 弹出不可恢复确认）；旧记录无音质字段（rank 0）允许重新下载一次但**不会自动删除旧文件**（旧链接也可能是收藏同步建立的用户原始本地文件关联，避免 Android 永久删除误伤）；`set_online_quality`/下载完成/加载/删除后刷新两个字段。UI 三处按钮（桌面/堆叠/紧凑）复用 `qualitychip` 容器与 `plain` capsule Button（与音质胶囊同高、同底色、同 accent 色且居中），Android 确认弹窗已改，**静态模拟预览已生成并更新，待用户确认后才能提交**。验证：新增 3 个并改写 1 个后端单测（低音质升级、高→低仍隐藏、不同插件隔离、旧文件缺失、替换候选排除未知/更高/其他插件、旧无音质记录保留、降级封顶不循环）；仅单测、fmt/clippy/deny 与双端 `bern check`，**未做真实插件在线下载、未构建运行原生窗口、未构建 APK 或真机验证**。
+- [~] **[FIX-120] 已下载音质记录与低音质→高音质升级**：`LocalOnlineLink` 新增 `actual_quality`/`requested_quality`（serde 默认兼容旧 state）；`Snapshot.current_upgrade_available` 与 `current_downloaded` 按 selected rank 计算，插件降级（实际低于请求，如免费账号）时按请求音质判定“已满足”，避免反复提示升级的死循环；低音质已知记录在选中更高音质时重新显示“升级音质”，新文件下载成功后才移除旧低音质文件（桌面 `remove_duplicate_file` 走系统回收站，Android SAF 删除前由 UI 弹出不可恢复确认）；旧记录无音质字段（rank 0）允许重新下载一次但**不会自动删除旧文件**（旧链接也可能是收藏同步建立的用户原始本地文件关联，避免 Android 永久删除误伤）；`set_online_quality`/下载完成/加载/删除后刷新两个字段。UI 三处按钮（桌面/堆叠/紧凑）复用 `qualitychip` 容器与 `plain` capsule Button（与音质胶囊同高、同底色、同 accent 色且居中），Android 确认弹窗已改，**用户已确认方案 A 并随 `5dfe3c3` 提交**。验证：新增 3 个并改写 1 个后端单测（低音质升级、高→低仍隐藏、不同插件隔离、旧文件缺失、替换候选排除未知/更高/其他插件、旧无音质记录保留、降级封顶不循环）；仅单测、fmt/clippy/deny 与双端 `bern check`，**未做真实插件在线下载、未构建运行原生窗口、未构建 APK 或真机验证**。
 - [~] **[FIX-121] 更新包远端文件名路径穿越加固**：`parse_release_info` 与 `update_download_path` 只接受单个安全路径段（非空、≤128 字节、仅 ASCII 字母数字与 `.-_+`、不以 `.` 开头或结尾），拒绝 `v1.0.0-../../..` 这类 tag 预发布段或含 `../`、绝对路径、盘符的资产名；下载、状态恢复和安装前取路径均改为 `Option`，非法值直接拒绝并提示。验证：新增 2 个单测覆盖恶意 release/资产过滤与路径拒绝；仅单测/静态检查，**未做真实更新下载**。注意：这是防御性加固，更新元数据 Ed25519 签名与安装包代码签名仍未实现（见 D 段）。
 - [x] **UI 预览确认（FIX-120）**：用户已确认方案 A（只统一高度与样式、宽度随文字）；静态模拟预览 `vibe_images/sulafat-android-upgrade-quality-button-preview.png` 与 `vibe_images/sulafat-android-upgrade-quality-confirm-preview.png` 为基于实际截图合成的非实机图，界面实现复用 `qualitychip` + `plain` capsule Button；原生实际渲染/真机截图仍待补。
 
@@ -27,7 +27,7 @@
 - [~] **[FIX-120] 已下载音质记录与低音质→高音质升级（FIX-117 后续）**：本轮已实现，详见顶部 2027-01-02 记录；仅单测/静态检查，未做真实插件下载、原生窗口与 Android 真机验证，UI 预览待确认。
 - [x] **[FIX-118] Android SAF 重复歌曲两步确认删除**：新增 Android `trash::delete_saf_document`（`ndk_context` + JNI `DocumentsContract.deleteDocument`）；`remove_duplicates` 对 SAF URI 走删除、本地文件仍用系统回收站；Android 启用移除并清理被移除文件的 `local_online_links`，提示“已删除 N 个重复文件。”，摘要/明细改为“可删除（可能无法恢复）”；UI 按钮“移除重复项”，Android 两步确认（“移除重复文件？”→“确认永久删除重复文件？”→“永久删除”），桌面保留原回收站确认。验证：Android cargo check、APK 构建/安装；真机 SAF `.Sulafat/Sulafat Download` 两份相同 16 KB 测试 WAV 被识别为 1 组 1 个重复，两步确认后 `(1).wav` 删除、未编号 WAV 保留并提示“已删除 1 个重复文件。”，随后删除保留测试文件并重扫；现有“恭喜发财 (1).m4a”/未编号文件未动；最终包已确认包含新文案字符串。
 - [ ] **Android 入耳检测/耳机恢复（仅取证，未改代码）**：Baseus Bowie M2s Pro 真机日志：四次取下均收到 AVRCP `MEDIA_PAUSE` 并暂停；前三次重新佩戴收到 `MEDIA_PLAY` 后 Sulafat 均恢复 `PLAYING`；第四次 18:34:04 暂停后到 18:34:29 手动恢复前没有 `MEDIA_PLAY`、`ACTION_AUDIO_BECOMING_NOISY` 或音频路由变化。失败周期是耳机/系统未发送恢复事件，待换另一副耳机或检查 Baseus 入耳检测设置后复测。
-- [ ] **UI 预览确认**：`vibe_images/sulafat-android-download-hidden-preview.png`、`vibe_images/sulafat-android-saf-dedupe-confirm1-preview.png`、`vibe_images/sulafat-android-saf-dedupe-confirm2-preview.png` 为 19:37 构建的实际 Android 截图（最终包仅改摘要/明细文案）；FIX-120 的“升级音质”按钮与 Android 不可恢复确认弹窗尚无实际截图；以上均**待用户确认后提交**，当前工作树未提交。
+- [~] **UI 预览确认**：`vibe_images/sulafat-android-download-hidden-preview.png`、`vibe_images/sulafat-android-saf-dedupe-confirm1-preview.png`、`vibe_images/sulafat-android-saf-dedupe-confirm2-preview.png` 为 19:37 构建的实际 Android 截图（最终包仅改摘要/明细文案）；FIX-120 的静态模拟预览已由用户确认方案 A，相关改动已随 `5dfe3c3` 提交；FIX-120 的实际原生/真机截图仍待补。
 
 ## 当前任务
 
@@ -36,6 +36,7 @@
 - [x] 外部 Lua 插件接入（`sulafat.netease` / `sulafat.bilibili` 独立仓库）：公开搜索、歌词、取流、按会员等级封顶的音质选择、Mock/Gateway 多平台登录选择、受限 HTTPS `host.http`（Windows WinHTTP / Android JNI / Linux rustls）、网络授权弹窗、插件商店、插件卸载、Lua 控制台。
 - [x] 在线播放边下边播（约 10 秒预缓冲）与完整缓存秒开（FEAT-027）；在线流缓存治理 V1（FEAT-032：稳定键、sidecar、配额、LRU、租约、取消、Spool、恢复清理）。
 - [~] **真实账号与联网回归**：真实 VIP/SVIP 音质提升与会员识别仅有离线单测/探针；真实扫码登录、插件商店下载安装、检查更新、本地无歌词歌曲的在线歌词查找未做全量真实联网回归；写入类操作（歌单/收藏/评论/推荐/一起听等）未接 UI。
+- [ ] **视频平台收藏夹不进入我喜欢（Android 真机剩余）**：后端 `favorite_gateways` 过滤与单测已完成（FIX-077），但 Android 真机部分尚未完成：构建/安装新 APK、把 `sulafat.bilibili` 从 v0.1.0 升级到 v0.1.1、重新加载插件，验证默认收藏夹不进入“我喜欢”且普通音乐源红心同步正常（自 `docs/HISTORY.md` 恢复）。
 - [ ] 登录入口扩展：把插件已实现的短信/密码登录与导出 Cookie 接到账户页。
 - [~] 本地歌曲自动补全封面与歌词（保守匹配、拒绝翻唱/钢琴版、本机缓存；关闭插件后隐藏匹配媒体）：已落地 FEAT-034/FIX-036/FIX-055，播放本地曲目缺封面或歌词时后台在线补全并缓存，关闭 Lua 隐藏；**Windows 真实网易云已实测；Android/Linux 与 `sulafat.bilibili` 未实测，未做全库批量预取**。
 - [ ] 在线歌词/封面来源回退（如第三方源）的 Rust 原生 HTTP 客户端、限流/超时/重试/取消与缓存；保持「关掉插件 = 纯本地播放器」：中止在途请求、清空在线列表并断言零请求。
@@ -52,6 +53,7 @@
 - [ ] 键盘快捷键（空格播放/暂停、Ctrl+K 搜索等）；键盘焦点与 UIA 审计；100%/125%/150% 多尺寸截图矩阵；窗口最小宽度与右侧队列同时打开时的极端布局测试。
 - [ ] 推荐与列表的更多排序/策略（推荐已含本地行为评分与队列意图，可继续扩展冷启动与排除项 UI；加入“最近加入”首页区块可选）。
 - [ ] 正在播放页/compact 布局的 Android 真机实拍与手感验收（歌词滚动动画也需原生窗口/真机复核）。
+- [ ] **打开方式关联后曲目显示封面（详细信息视图）**：Windows 11 资源管理器“详细信息”视图不支持缩略图，仍显示关联应用图标；已注册 ShellEx 仅让大/中图标等视图使用内嵌封面（FIX-078），未实现自定义图标处理器；如要详细信息列表也显示封面，需要另案设计 Shell 图标处理器并实测（自 `docs/HISTORY.md` 恢复）。
 
 ### C. 引擎、持久化与性能
 
@@ -62,6 +64,7 @@
 - [ ] 设置持久化补全：当前页/分页与推荐权重重启后不保留（按需增加）；补充重启持久化回归单测。
 - [ ] 播放格式矩阵（M4A/AAC/OGG/Opus 实听）、音频设备切换/独占/错误恢复；`seek` 边界与循环模式在结尾处的行为。
 - [ ] 全库扫描时同时重建多份 `album_entries` 的性能优化；艺术家分组每页重建；缓存派生列表。
+- [ ] **P3 内嵌封面按需重新提取**：`IndexedTrack.cover` 是 `PathBuf`，只有扫描时调用 `cache_cover`，缓存缺失时无法从音频标签重新提取，因此不能对仍被引用的内嵌封面做硬容量淘汰；后续改为可重新解析的 `CoverKey`/按需提取后才能进入真正容量管理。当前孤儿回收/在线 LRU 不依赖它（自 `docs/HISTORY.md` 恢复）。
 
 ### D. 发行工程
 
@@ -69,9 +72,17 @@
 - [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出过 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`；最新 `0.4.3-alpha.2` 的 CI 构建状态见 GitHub Release 与 `docs/BETA-RELEASE.md`，安装测试仍待验证。
 - [ ] 在另一台干净 Windows 机器安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）；Android 真机已在本机 Redmi K70 覆盖安装验证（见顶部当前轮次），仍需其他机型/干净环境复测。
 - [ ] Windows 代码签名与 SmartScreen；更新元数据 Ed25519 签名（自动检查/后台下载/确认安装与 SHA-256 校验已实现，见 2027-01-02 FEAT-062）。
+- [ ] **Android Developer Verification 注册**：在 Android Developer Console 为非 Play 分发注册 applicationId `dev.lilt.player`、开发者身份与 APK 签名证书 SHA-256 指纹（release 证书 `7abfdce0e78404cea98aba776a1610979231d2b39b7da3b1d0bbeb059d6ae1a4`）；开源仓库注册流程待评估；未注册时认证设备上可能需要一次性 Advanced Flow（自 `docs/HISTORY.md` 恢复）。
+- [ ] **Android 签名与 Play App Signing 规划**：保持 applicationId 与签名证书稳定、`versionCode` 通过 `scripts/patch-android-version.py` 单调递增；若未来上架 Google Play，需规划 Google Play App Signing 上传密钥与应用签名密钥差异，并改用 Play In-App Updates/商店跳转而非 `REQUEST_INSTALL_PACKAGES` 自更新（自 `docs/HISTORY.md` 恢复）。
+- [ ] **Android 更新渠道真机验证**：分别以 `LILT_DISTRIBUTION_CHANNEL=direct-apk` / `google-play` / `third-party-store`（配 `LILT_ANDROID_STORE_URL`）构建 APK，在真机验证“前往官方更新渠道”打开正确页面、自动检查静默失败不弹窗、Android 版不出现自动下载开关与安装按钮；未开始（自 `docs/HISTORY.md` 恢复）。
 - [ ] 将页面/冒烟测试进一步自动化；若脚本或产品再改，重跑 `scripts\build-windows-beta.ps1` 并更新 `docs/BETA-RELEASE.md` 的校验和/大小/结果。
 
 ### E. 等待用户决定
 
 - [ ] **外观 DPI 缩放**：2026-12-27 在 Bern 0.7.1 上评估无运行时 UI 缩放/字号缩放 API（升级 0.7.4 后未复核），系统 DPI 已自动跟随；是否接受仅“跟随系统”或改用分页/重载方案。
 - [ ] **播放引擎**：当前为本机 Rust 引擎（Symphonia 解码 + rubato 重采样 + cpal 输出），在线插件解析后走同一引擎；是否更换。
+
+### F. 依赖升级待评估（自 docs/HISTORY.md 恢复）
+
+- [ ] **评估 Bern 0.7.4 → 0.8.1（未开始）**：Cargo 提示 `bern-ffi` / `bern-adapter-cli` 0.7.4（可用 0.8.1）。0.8.0 新增 `Menu` 动态子节点、`Button`/`IconButton` 按住连发 `repeat`、`auto_focus` 与统一 `Esc`/IME 分发、无边框多实例 `utility` 悬浮窗、`Window(keep_screen_on:)`、`WebPage(init_script:)`、统一 Tooltip 与 `ScrollView(clip:)`、`photo`/`save_video`/剪贴板图像/Android `install_packages` 与 TV 支持、`bern-protocol` 多文件模块与多 trait 合并、胶水依赖精确 `=x.y.z`；0.8.1 七端 `Stack` 悬停 `scale`/`shadow` 统一、Windows 凭据改 DPAPI 加密文件并迁移旧 Credential Manager 条目；`bern-adapter-cli` 自身 0.7.4→0.8.1 无源码变更。升级需同步 `lilt/Cargo.toml`、`lilt/Cargo.lock`、`packaging/windows/{glue,tools}-Cargo.lock`、本地 `.tools/bern-cli`、CI `BERN_VERSION`、`scripts/linux-cargo-wrapper.sh` 的固定规则（0.8 起 Bern 自律锁定，sed 可能需调整）；风险是 `scripts/patch-winui-runtime.py`、`scripts/patch-android-runtime.py`、`scripts/patch-android-version.py` 与 vendored `bern-gtk` 的锚点按 0.7.4 编写，需逐项验证。**不混入本次 beta，先单独评估再决定是否升级。**
+- [ ] **target-lexicon 0.13.5 → 0.13.6（非 Sulafat 直接依赖）**：Cargo 提示 `target-lexicon v0.13.5 (available: v0.13.6)`；`lilt/Cargo.lock` 与 `packaging/windows/{glue,tools}-Cargo.lock` 均不含该 crate，来源应为工具链或其他工程。0.13.6 仅新增目标三元组（Arm64_32/watchOS、z/OS、Hyperlight 等），暂不处理，待工具链升级时复核。
