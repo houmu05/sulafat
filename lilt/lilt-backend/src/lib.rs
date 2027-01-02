@@ -129,6 +129,10 @@ const SAF_LAYOUT_DIRS: [&str; 4] = [
 const DOWNLOAD_COVER_MAX_BYTES: usize = 4 * 1024 * 1024;
 static SAF_EXPORT_LOCK: Mutex<()> = Mutex::new(());
 
+/// Output attenuation while a short system sound takes audio focus. The
+/// user's own volume stays unchanged and is restored when focus returns.
+const AUDIO_DUCK_FACTOR: f32 = 0.3;
+
 const BRAND_ACCENT: (u8, u8, u8) = (240, 100, 108);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -455,6 +459,14 @@ struct LocalOnlineLink {
     provider: String,
     #[serde(default)]
     source_name: String,
+    /// Quality actually served by the plugin when this file was downloaded.
+    /// Empty for legacy links and for links created only to associate a local
+    /// file with an online favorite, so an unknown link is never auto-deleted.
+    #[serde(default)]
+    actual_quality: String,
+    /// Quality the user asked for when starting the download.
+    #[serde(default)]
+    requested_quality: String,
 }
 
 #[derive(Clone)]
@@ -645,6 +657,8 @@ struct OnlineDownloadOutcome {
     path: PathBuf,
     label: String,
     warning: Option<String>,
+    actual_quality: String,
+    requested_quality: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1209,6 +1223,9 @@ pub struct Backend {
     /// First differing drag sample while confirming a real seek preview.
     seek_preview_candidate: Option<(Instant, i64)>,
     volume: f32,
+    /// Whether the output is temporarily lowered for an Android notification.
+    /// Never persisted; the user-facing volume remains `volume`.
+    audio_ducked: bool,
     audio_error: Option<String>,
     initialized: bool,
     current_lyrics: Vec<LyricEntry>,
@@ -2382,6 +2399,19 @@ fn online_quality_key(quality: &OnlineQuality) -> &'static str {
     }
 }
 
+/// Higher is better. Unknown/empty qualities are 0 so a legacy link is never
+/// treated as a known-quality download.
+fn online_quality_rank(quality: &str) -> u8 {
+    match quality.trim().to_ascii_lowercase().as_str() {
+        "standard" => 1,
+        "higher" => 2,
+        "exhigh" => 3,
+        "lossless" => 4,
+        "hires" => 5,
+        _ => 0,
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
@@ -2676,6 +2706,8 @@ impl Default for Backend {
                 current_source: String::new(),
                 current_quality: String::new(),
                 current_online: false,
+                current_downloaded: false,
+                current_upgrade_available: false,
                 download_note: String::new(),
                 download_busy: false,
                 source_detail_open: false,
@@ -2775,7 +2807,7 @@ impl Default for Backend {
                 platform_label: platform_label(),
                 storage_android: cfg!(target_os = "android"),
                 has_duplicates: false,
-                duplicates_removable: cfg!(not(target_os = "android")),
+                duplicates_removable: true,
                 duplicate_rows: Vec::new(),
                 duplicate_summary: "尚未扫描曲库。".into(),
                 duplicate_note: String::new(),
@@ -2868,6 +2900,7 @@ impl Default for Backend {
             current_duration_ms: 0,
             seek_preview_candidate: None,
             volume: 0.8,
+            audio_ducked: false,
             audio_error: None,
             initialized: false,
             current_lyrics: Vec::new(),
@@ -2922,6 +2955,31 @@ impl Default for Backend {
 }
 
 impl Backend {
+    /// Temporarily attenuate the audio output for an Android notification.
+    /// This does not change the user's saved volume or snapshot value.
+    pub fn set_audio_ducked(&mut self, ducked: bool) {
+        if self.audio_ducked == ducked {
+            return;
+        }
+        self.audio_ducked = ducked;
+        self.apply_audio_volume();
+    }
+
+    fn effective_volume(&self) -> f32 {
+        self.volume
+            * if self.audio_ducked {
+                AUDIO_DUCK_FACTOR
+            } else {
+                1.0
+            }
+    }
+
+    fn apply_audio_volume(&self) {
+        if let Some(audio) = &self.audio {
+            let _ = audio.set_volume(self.effective_volume());
+        }
+    }
+
     /// Publish a complete snapshot and advance the backend revision only when
     /// observable state actually changed. The adapter uses
     /// [`publish_if_changed`] so unchanged wake-ups allocate nothing.
@@ -3188,7 +3246,7 @@ impl Backend {
         self.audio_events = audio_events;
         match AudioHandle::start(audio_tx, self.wake.clone()) {
             Ok(handle) => {
-                handle.set_volume(self.volume).ok();
+                handle.set_volume(self.effective_volume()).ok();
                 self.audio = Some(handle);
             }
             Err(error) => {
@@ -3603,6 +3661,7 @@ impl Backend {
         }
         self.state.duplicate_note.clear();
         self.refresh_duplicates();
+        self.refresh_current_downloaded();
         let duplicate_groups = self.duplicate_groups.len();
         self.state.feedback = if duplicate_groups > 0 {
             format!(
@@ -3679,7 +3738,16 @@ impl Backend {
                     detail.push(artist.to_string());
                 }
                 detail.push(format_bytes(group.file_size));
-                detail.push(if keep { "保留" } else { "移入回收站" }.to_string());
+                detail.push(
+                    if keep {
+                        "保留"
+                    } else if cfg!(target_os = "android") {
+                        "可删除"
+                    } else {
+                        "移入回收站"
+                    }
+                    .to_string(),
+                );
                 self.state.duplicate_rows.push(DuplicateRow {
                     id: id.clone(),
                     index: group_label.clone(),
@@ -3692,6 +3760,13 @@ impl Backend {
         self.state.has_duplicates = !self.duplicate_groups.is_empty();
         self.state.duplicate_summary = if self.duplicate_groups.is_empty() {
             "未发现内容相同的重复歌曲。".into()
+        } else if cfg!(target_os = "android") {
+            format!(
+                "发现 {} 组内容相同的歌曲，{} 个重复文件可删除（可能无法恢复；约 {}）。",
+                self.duplicate_groups.len(),
+                duplicate_files,
+                format_bytes(reclaimable)
+            )
         } else {
             format!(
                 "发现 {} 组内容相同的歌曲，{} 个重复文件可移入回收站（约 {}）。",
@@ -5328,7 +5403,7 @@ impl Backend {
             return Err(CommandError::new("audio_failed", error.to_string()));
         }
         self.current_audio_path = Some(audio_path);
-        audio.set_volume(self.volume).ok();
+        audio.set_volume(self.effective_volume()).ok();
         audio
             .set_paused(!playing)
             .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
@@ -5355,6 +5430,8 @@ impl Backend {
         self.state.current_source.clear();
         self.state.current_quality.clear();
         self.state.current_online = false;
+        self.state.current_downloaded = false;
+        self.state.current_upgrade_available = false;
         self.state.download_note.clear();
         self.current_lyrics.clear();
         self.lyric_cursor = -2;
@@ -5456,10 +5533,15 @@ impl Backend {
         if let Some(label) = online_quality {
             self.state.current_quality = label;
             self.state.current_online = true;
+            self.state.current_downloaded = false;
+            self.state.current_upgrade_available = false;
         } else {
             self.state.current_source = "本地曲库".into();
             self.state.current_quality = "本地文件".into();
+            self.state.current_downloaded = false;
+            self.state.current_upgrade_available = false;
         }
+        self.refresh_current_downloaded();
         self.state.has_lyrics = !self.current_lyrics.is_empty();
         self.refresh_lyric_flags();
         let is_online_track =
@@ -7598,7 +7680,46 @@ impl Backend {
                 self.state.download_busy = false;
                 match outcome {
                     Ok(outcome) => {
-                        let note = match outcome.warning.as_deref() {
+                        let mut warning = outcome.warning.clone();
+                        if let Some(info) = self.online_track_cache.get(&track_id).cloned() {
+                            let local_id = outcome.path.display().to_string();
+                            let new_rank = online_quality_rank(&outcome.actual_quality);
+                            // Replace an older, known lower-quality download only
+                            // after the new file was written and verified. Legacy
+                            // links without quality metadata (rank 0) may also be
+                            // favorite associations for the user's own file, so
+                            // they are kept rather than deleted automatically.
+                            let replaced =
+                                self.replaceable_download_links(&info.song, &local_id, new_rank);
+                            for old_id in replaced {
+                                match remove_duplicate_file(&old_id) {
+                                    Ok(()) => {
+                                        self.persist.local_online_links.remove(&old_id);
+                                    }
+                                    Err(error) => {
+                                        let message = format!("旧音质文件未能移除：{error}");
+                                        warning = Some(match warning {
+                                            Some(existing) => format!("{existing}；{message}"),
+                                            None => message,
+                                        });
+                                    }
+                                }
+                            }
+                            self.persist.local_online_links.insert(
+                                local_id,
+                                LocalOnlineLink {
+                                    id: info.song.id.clone(),
+                                    remote_id: info.song.remote_id.clone(),
+                                    plugin_id: info.song.plugin_id.clone(),
+                                    provider: info.song.provider.clone(),
+                                    source_name: info.song.source_name.clone(),
+                                    actual_quality: outcome.actual_quality.clone(),
+                                    requested_quality: outcome.requested_quality.clone(),
+                                },
+                            );
+                            self.save_persist();
+                        }
+                        let note = match warning.as_deref() {
                             Some(warning) => {
                                 format!("已下载到 {}（{warning}）", outcome.label)
                             }
@@ -7608,20 +7729,7 @@ impl Backend {
                         if self.state.current_id == track_id {
                             self.state.download_note = note;
                         }
-                        if let Some(info) = self.online_track_cache.get(&track_id) {
-                            let local_id = outcome.path.display().to_string();
-                            self.persist.local_online_links.insert(
-                                local_id,
-                                LocalOnlineLink {
-                                    id: info.song.id.clone(),
-                                    remote_id: info.song.remote_id.clone(),
-                                    plugin_id: info.song.plugin_id.clone(),
-                                    provider: info.song.provider.clone(),
-                                    source_name: info.song.source_name.clone(),
-                                },
-                            );
-                            self.save_persist();
-                        }
+                        self.refresh_current_downloaded();
                         if !self.state.scanning {
                             let folder = self.state.folder.clone();
                             let _ = self.begin_scan(folder);
@@ -7678,6 +7786,8 @@ impl Backend {
                                 plugin_id: outcome.online.plugin_id.clone(),
                                 provider: outcome.online.provider.clone(),
                                 source_name: outcome.online.source_name.clone(),
+                                actual_quality: String::new(),
+                                requested_quality: String::new(),
                             },
                         );
                         if outcome.desired && !outcome.changed && outcome.online.favorited_at > 0 {
@@ -8342,6 +8452,109 @@ impl Backend {
         self.play_online_song(song, true, 0)
     }
 
+    /// Best quality actually served for a local copy linked to this online
+    /// track whose file still exists. Unknown/legacy links count as 0.
+    #[cfg(test)]
+    fn online_song_downloaded_rank(&self, song: &OnlineSong) -> u8 {
+        self.persist
+            .local_online_links
+            .iter()
+            .filter(|(local_id, link)| {
+                link.plugin_id == song.plugin_id
+                    && link.remote_id == song.remote_id
+                    && track_source_exists(local_id)
+            })
+            .map(|(_, link)| online_quality_rank(&link.actual_quality))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether an existing downloaded copy satisfies the selected quality.
+    /// A link whose requested quality was at least the selected one counts as
+    /// satisfied even when the plugin served a lower tier (membership cap), so
+    /// the UI does not loop offering an upgrade the account cannot get.
+    fn online_song_satisfies_quality(&self, song: &OnlineSong, selected_rank: u8) -> bool {
+        selected_rank > 0
+            && self
+                .persist
+                .local_online_links
+                .iter()
+                .any(|(local_id, link)| {
+                    link.plugin_id == song.plugin_id
+                        && link.remote_id == song.remote_id
+                        && track_source_exists(local_id)
+                        && {
+                            let actual_rank = online_quality_rank(&link.actual_quality);
+                            actual_rank > 0
+                                && (actual_rank >= selected_rank
+                                    || online_quality_rank(&link.requested_quality)
+                                        >= selected_rank)
+                        }
+                })
+    }
+
+    /// Known lower-or-equal quality downloads that may be removed after a
+    /// successful new download. Legacy links (rank 0), higher-quality copies
+    /// and other plugins are never candidates.
+    fn replaceable_download_links(
+        &self,
+        song: &OnlineSong,
+        new_local_id: &str,
+        new_rank: u8,
+    ) -> Vec<String> {
+        if new_rank == 0 {
+            return Vec::new();
+        }
+        self.persist
+            .local_online_links
+            .iter()
+            .filter(|(old_id, link)| {
+                old_id.as_str() != new_local_id
+                    && link.plugin_id == song.plugin_id
+                    && link.remote_id == song.remote_id
+            })
+            .filter_map(|(old_id, link)| {
+                let old_rank = online_quality_rank(&link.actual_quality);
+                (old_rank > 0 && old_rank <= new_rank && track_source_exists(old_id))
+                    .then(|| old_id.clone())
+            })
+            .collect()
+    }
+
+    fn refresh_current_downloaded(&mut self) {
+        let selected_rank = online_quality_rank(online_quality_key(&self.state.online_quality));
+        if !self.state.current_online {
+            self.state.current_downloaded = false;
+            self.state.current_upgrade_available = false;
+            return;
+        }
+        let Some(info) = self.online_track_cache.get(&self.state.current_id) else {
+            self.state.current_downloaded = false;
+            self.state.current_upgrade_available = false;
+            return;
+        };
+        self.state.current_downloaded =
+            self.online_song_satisfies_quality(&info.song, selected_rank);
+        // A known lower-quality download can be upgraded. Unknown legacy links
+        // (rank 0) show "download" once but never auto-delete the old file.
+        self.state.current_upgrade_available = !self.state.current_downloaded
+            && self
+                .persist
+                .local_online_links
+                .iter()
+                .any(|(local_id, link)| {
+                    link.plugin_id == info.song.plugin_id
+                        && link.remote_id == info.song.remote_id
+                        && track_source_exists(local_id)
+                        && {
+                            let actual_rank = online_quality_rank(&link.actual_quality);
+                            actual_rank > 0
+                                && actual_rank < selected_rank
+                                && online_quality_rank(&link.requested_quality) < selected_rank
+                        }
+                });
+    }
+
     /// Download the current online track at the selected quality into the
     /// music library folder so the next scan picks it up.
     fn download_current(&mut self) -> Result<(), CommandError> {
@@ -8366,6 +8579,12 @@ impl Backend {
             self.state.download_note = message.clone();
             return Err(CommandError::new("not_online_track", message));
         };
+        let selected_rank = online_quality_rank(online_quality_key(&self.state.online_quality));
+        if self.online_song_satisfies_quality(&info.song, selected_rank) {
+            let message = format!("《{}》已下载，无需重复下载", info.song.title);
+            self.state.download_note = message.clone();
+            return Err(CommandError::new("already_downloaded", message));
+        }
         let source_name = Self::online_source_name(&info.song);
         let Some(index) = self
             .plugin_runtimes
@@ -8997,6 +9216,8 @@ impl Backend {
                     plugin_id: record.plugin_id.clone(),
                     provider: record.provider.clone(),
                     source_name: record.source_name.clone(),
+                    actual_quality: String::new(),
+                    requested_quality: String::new(),
                 };
                 if self.persist.local_online_links.get(&local_id) != Some(&link) {
                     self.persist
@@ -13482,6 +13703,8 @@ fn run_online_download_worker(
         .map_err(|message| format!("{source_name}：{message}"))?;
     let permissions = runtime.manifest().permissions.clone();
     let suffix = resolved.suffix.clone();
+    let actual_quality = resolved.actual_quality.clone();
+    let requested_quality = quality_key.to_string();
     match target {
         DownloadTarget::Folder(dir) => {
             fs::create_dir_all(dir).map_err(|error| format!("无法创建下载目录：{error}"))?;
@@ -13511,6 +13734,8 @@ fn run_online_download_worker(
                 path,
                 label,
                 warning,
+                actual_quality,
+                requested_quality,
             })
         }
         DownloadTarget::SafTree {
@@ -13561,6 +13786,8 @@ fn run_online_download_worker(
                 path,
                 label,
                 warning,
+                actual_quality,
+                requested_quality,
             })
         }
     }
@@ -16728,6 +16955,7 @@ impl lilt::Commands for Backend {
                 }
             }
         }
+        self.refresh_current_downloaded();
         Ok(())
     }
 
@@ -16898,11 +17126,7 @@ impl lilt::Commands for Backend {
         let mut failed: Vec<String> = Vec::new();
         for group in &groups {
             for id in &group.duplicates {
-                let Some(path) = local_file_path(id) else {
-                    failed.push(format!("{}：不是本地文件", track_file_name(id)));
-                    continue;
-                };
-                match trash::move_to_trash(&path) {
+                match remove_duplicate_file(id) {
                     Ok(()) => {
                         trashed += 1;
                         removed.insert(id.clone());
@@ -16936,14 +17160,31 @@ impl lilt::Commands for Backend {
                 self.save_queue_state(false);
                 self.refresh_queue_rows();
             }
+            let links_before = self.persist.local_online_links.len();
+            self.persist
+                .local_online_links
+                .retain(|id, _| !removed.contains(id));
+            if self.persist.local_online_links.len() != links_before {
+                self.save_persist();
+            }
         }
         self.refresh_duplicates();
+        self.refresh_current_downloaded();
         self.rebuild_view();
-        let mut note = format!("已将 {trashed} 个重复文件移入回收站。");
+        let mut note = if cfg!(target_os = "android") {
+            format!("已删除 {trashed} 个重复文件。")
+        } else {
+            format!("已将 {trashed} 个重复文件移入回收站。")
+        };
         if !failed.is_empty() {
             note.push_str(&format!(
-                " 仍有 {} 个未能移入回收站：{}",
+                " 仍有 {} 个未能{}：{}",
                 failed.len(),
+                if cfg!(target_os = "android") {
+                    "删除"
+                } else {
+                    "移入回收站"
+                },
                 failed.join("；")
             ));
         }
@@ -17046,6 +17287,7 @@ impl lilt::Commands for Backend {
         self.save_queue_state(false);
         self.state.current_favorite = self.is_favorite_for_track(&self.state.current_id);
         self.refresh_duplicates();
+        self.refresh_current_downloaded();
         self.rebuild_view();
         self.state.feedback = format!("已将“{}”移入回收站。", track.title);
         Ok(())
@@ -17135,11 +17377,17 @@ impl lilt::Commands for Backend {
             self.state.app_update_status = "尚未下载更新。".into();
             return Err(CommandError::new("update_not_downloaded", "尚未下载更新"));
         }
-        let path = update::update_download_path(
+        let Some(path) = update::update_download_path(
             &data_dir(),
             &self.persist.update.pending_install_version,
             &self.persist.update.pending_install_asset,
-        );
+        ) else {
+            self.state.app_update_status = "待安装的更新文件名不合法，请重新检查更新。".into();
+            return Err(CommandError::new(
+                "update_install_failed",
+                "待安装的更新文件名不合法，请重新检查更新",
+            ));
+        };
         match update::launch_downloaded_update(&path, &self.persist.update.pending_install_sha256) {
             Ok(()) => {
                 self.state.app_update_status = "已启动安装程序，请按提示完成更新。".into();
@@ -17558,6 +17806,8 @@ impl lilt::Commands for Backend {
                             plugin_id: record.plugin_id.clone(),
                             provider: record.provider.clone(),
                             source_name: record.source_name.clone(),
+                            actual_quality: String::new(),
+                            requested_quality: String::new(),
                         },
                     );
                     if record.favorited_at > 0 {
@@ -18445,9 +18695,10 @@ impl lilt::Commands for Backend {
         let percent = percent.clamp(0, 100);
         self.volume = percent as f32 / 100.0;
         self.state.volume = percent;
+        let volume = self.effective_volume();
         if let Some(audio) = &self.audio {
             audio
-                .set_volume(self.volume)
+                .set_volume(volume)
                 .map_err(|e| CommandError::new("audio_failed", e.to_string()))?;
         }
         if self.persist.volume != Some(percent) {
@@ -19465,6 +19716,32 @@ fn local_file_path(id: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(id))
+}
+
+fn track_source_exists(id: &str) -> bool {
+    if is_saf_url(id) {
+        bern::files::open(id).is_ok()
+    } else {
+        Path::new(id).is_file()
+    }
+}
+
+fn remove_duplicate_file(id: &str) -> Result<(), String> {
+    if is_saf_url(id) {
+        #[cfg(target_os = "android")]
+        {
+            return trash::delete_saf_document(id);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            return Err("当前平台不支持删除 SAF 文档".into());
+        }
+    }
+    let path = PathBuf::from(id);
+    if !path.is_file() {
+        return Err("文件不存在，可能已被移动".into());
+    }
+    trash::move_to_trash(&path)
 }
 
 fn materialize_document(url: &str) -> Result<PathBuf, CommandError> {
@@ -24081,6 +24358,319 @@ return {
         assert!(error.message.contains("本地"));
         assert!(backend.state.download_note.contains("本地"));
         assert!(!backend.state.download_busy);
+    }
+
+    fn test_download_link(
+        song: &OnlineSong,
+        actual_quality: &str,
+        requested_quality: &str,
+    ) -> LocalOnlineLink {
+        LocalOnlineLink {
+            id: song.id.clone(),
+            remote_id: song.remote_id.clone(),
+            plugin_id: song.plugin_id.clone(),
+            provider: song.provider.clone(),
+            source_name: song.source_name.clone(),
+            actual_quality: actual_quality.into(),
+            requested_quality: requested_quality.into(),
+        }
+    }
+
+    fn test_download_backend(song: &OnlineSong) -> Backend {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend.online_track_cache.insert(
+            song.id.clone(),
+            OnlineTrackInfo {
+                meta: String::new(),
+                cover_path: None,
+                lyric: None,
+                lyric_note: String::new(),
+                song: song.clone(),
+                source_name: "哔哩哔哩".into(),
+                actual_quality: "exhigh".into(),
+            },
+        );
+        backend.state.has_current = true;
+        backend.state.current_id = song.id.clone();
+        backend.state.current_online = true;
+        backend.state.online_quality = OnlineQuality::Exhigh;
+        backend
+    }
+
+    #[test]
+    fn downloaded_online_track_hides_download_button_and_refuses_duplicate() {
+        let dir =
+            std::env::temp_dir().join(format!("lilt-downloaded-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.m4a");
+        fs::write(&path, b"downloaded").unwrap();
+
+        let song = test_online_song(
+            "sulafat.bilibili",
+            "哔哩哔哩",
+            "BV1",
+            "恭喜发财",
+            "181319",
+            "专辑",
+        );
+        let mut backend = test_download_backend(&song);
+        backend.persist.local_online_links.insert(
+            path.display().to_string(),
+            test_download_link(&song, "lossless", "lossless"),
+        );
+        backend.refresh_current_downloaded();
+        assert!(backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+
+        let error = <Backend as lilt::Commands>::download_current(&mut backend).unwrap_err();
+        assert_eq!(error.code, "already_downloaded");
+        assert!(backend.state.download_note.contains("已下载"));
+        assert!(!backend.state.download_busy);
+
+        // A different source with the same remote text is not the same track.
+        let other = test_online_song(
+            "sulafat.netease",
+            "网易云",
+            "BV1",
+            "恭喜发财",
+            "181319",
+            "专辑",
+        );
+        assert_eq!(backend.online_song_downloaded_rank(&other), 0);
+
+        // The saved link is not enough once the local file is gone.
+        fs::remove_file(&path).unwrap();
+        backend.refresh_current_downloaded();
+        assert!(!backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+        assert_eq!(backend.online_song_downloaded_rank(&song), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_rank_controls_downloaded_upgrade_and_replacement_candidates() {
+        let dir =
+            std::env::temp_dir().join(format!("lilt-download-quality-rank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let song = test_online_song(
+            "sulafat.netease",
+            "网易云",
+            "N1",
+            "晴天",
+            "181319",
+            "叶惠美",
+        );
+        let mut backend = test_download_backend(&song);
+        let other = test_online_song(
+            "sulafat.bilibili",
+            "哔哩哔哩",
+            "N1",
+            "晴天",
+            "181319",
+            "叶惠美",
+        );
+        let files = [
+            ("standard", "standard"),
+            ("higher", "higher"),
+            ("exhigh", "exhigh"),
+            ("legacy", ""),
+            ("hires", "hires"),
+        ];
+        let mut paths = HashMap::new();
+        for (name, quality) in files {
+            let path = dir.join(format!("{name}.m4a"));
+            fs::write(&path, b"audio").unwrap();
+            let local_id = path.display().to_string();
+            backend.persist.local_online_links.insert(
+                local_id.clone(),
+                test_download_link(&song, quality, quality),
+            );
+            paths.insert(name.to_string(), path);
+        }
+        let other_path = dir.join("other-plugin.m4a");
+        fs::write(&other_path, b"audio").unwrap();
+        backend.persist.local_online_links.insert(
+            other_path.display().to_string(),
+            test_download_link(&other, "standard", "standard"),
+        );
+
+        // Selecting a quality at or below an existing known download hides it.
+        backend.state.online_quality = OnlineQuality::Lossless;
+        backend.refresh_current_downloaded();
+        assert!(backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+        backend.state.online_quality = OnlineQuality::Hires;
+        backend.refresh_current_downloaded();
+        assert!(backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+
+        // Selecting a lower quality than the downloaded copy still hides it.
+        backend.state.online_quality = OnlineQuality::Standard;
+        backend.refresh_current_downloaded();
+        assert!(backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+
+        let new_path = dir.join("new-hires.m4a");
+        fs::write(&new_path, b"new audio").unwrap();
+        let mut replaced = backend.replaceable_download_links(
+            &song,
+            &new_path.display().to_string(),
+            online_quality_rank("lossless"),
+        );
+        replaced.sort();
+        assert_eq!(
+            replaced.len(),
+            3,
+            "standard/higher/exhigh are replaceable: {replaced:?}"
+        );
+        for expected in ["standard", "higher", "exhigh"] {
+            assert!(replaced.contains(&paths[expected].display().to_string()));
+        }
+        assert!(!replaced.contains(&paths["legacy"].display().to_string()));
+        assert!(!replaced.contains(&paths["hires"].display().to_string()));
+        assert!(!replaced.contains(&other_path.display().to_string()));
+        assert!(!replaced.contains(&new_path.display().to_string()));
+
+        // A missing old file is already stale and must not be selected.
+        fs::remove_file(&paths["exhigh"]).unwrap();
+        let replaced = backend.replaceable_download_links(
+            &song,
+            &new_path.display().to_string(),
+            online_quality_rank("lossless"),
+        );
+        assert_eq!(replaced.len(), 2);
+        assert!(!replaced.contains(&paths["exhigh"].display().to_string()));
+
+        // Unknown actual quality never authorizes replacing anything.
+        assert!(
+            backend
+                .replaceable_download_links(&song, &new_path.display().to_string(), 0)
+                .is_empty()
+        );
+
+        // Only a lower known quality remains, so selecting lossless offers an
+        // upgrade instead of reporting the track as fully downloaded.
+        fs::remove_file(&paths["hires"]).unwrap();
+        backend.state.online_quality = OnlineQuality::Lossless;
+        backend.refresh_current_downloaded();
+        assert!(!backend.state.current_downloaded);
+        assert!(backend.state.current_upgrade_available);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_link_without_quality_allows_one_redownload_and_keeps_old_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-download-quality-legacy-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old_path = dir.join("legacy.m4a");
+        fs::write(&old_path, b"old audio").unwrap();
+        let song = test_online_song(
+            "sulafat.netease",
+            "网易云",
+            "N2",
+            "七里香",
+            "181319",
+            "七里香",
+        );
+        let mut backend = test_download_backend(&song);
+        let old_id = old_path.display().to_string();
+        backend
+            .persist
+            .local_online_links
+            .insert(old_id.clone(), test_download_link(&song, "", ""));
+        backend.refresh_current_downloaded();
+        assert!(!backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+        let error = <Backend as lilt::Commands>::download_current(&mut backend).unwrap_err();
+        assert_ne!(error.code, "already_downloaded");
+        assert_eq!(error.code, "plugin_missing");
+
+        // Completion records the quality of the new file and never treats a
+        // legacy link as a known download eligible for automatic deletion.
+        let new_path = dir.join("new.m4a");
+        fs::write(&new_path, b"new audio").unwrap();
+        backend.handle_online_task(OnlineTaskResult::Download {
+            track_id: song.id.clone(),
+            outcome: Ok(OnlineDownloadOutcome {
+                path: new_path.clone(),
+                label: new_path.display().to_string(),
+                warning: None,
+                actual_quality: "lossless".into(),
+                requested_quality: "exhigh".into(),
+            }),
+        });
+        assert!(old_path.is_file(), "legacy file must be preserved");
+        let new_link = backend
+            .persist
+            .local_online_links
+            .get(&new_path.display().to_string())
+            .expect("new download link");
+        assert_eq!(new_link.actual_quality, "lossless");
+        assert_eq!(new_link.requested_quality, "exhigh");
+        assert!(backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_download_satisfies_selected_quality_without_an_upgrade_loop() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-download-quality-capped-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capped.m4a");
+        fs::write(&path, b"audio").unwrap();
+        let song = test_online_song(
+            "sulafat.netease",
+            "网易云",
+            "N3",
+            "稻香",
+            "181319",
+            "魔杰座",
+        );
+        let mut backend = test_download_backend(&song);
+        backend.persist.local_online_links.insert(
+            path.display().to_string(),
+            test_download_link(&song, "higher", "exhigh"),
+        );
+        backend.refresh_current_downloaded();
+        assert!(backend.state.current_downloaded);
+        assert!(!backend.state.current_upgrade_available);
+        let error = <Backend as lilt::Commands>::download_current(&mut backend).unwrap_err();
+        assert_eq!(error.code, "already_downloaded");
+
+        // A genuinely higher selection may still be tried once.
+        backend.state.online_quality = OnlineQuality::Hires;
+        backend.refresh_current_downloaded();
+        assert!(!backend.state.current_downloaded);
+        assert!(backend.state.current_upgrade_available);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ducking_lowers_output_without_changing_the_saved_volume() {
+        let mut backend = Backend::default();
+        backend.volume = 0.8;
+        backend.state.volume = 80;
+        assert!((backend.effective_volume() - 0.8).abs() < 0.000_01);
+
+        backend.set_audio_ducked(true);
+        assert!((backend.effective_volume() - 0.24).abs() < 0.000_01);
+        assert_eq!(backend.state.volume, 80);
+        assert!((backend.volume - 0.8).abs() < 0.000_01);
+
+        backend.set_audio_ducked(false);
+        assert!((backend.effective_volume() - 0.8).abs() < 0.000_01);
     }
 
     #[test]

@@ -107,7 +107,7 @@ impl UpdatePrefs {
                 &self.pending_install_version,
                 &self.pending_install_asset,
             )
-            .is_file();
+            .is_some_and(|path| path.is_file());
         if !valid {
             self.pending_install_version.clear();
             self.pending_install_asset.clear();
@@ -243,6 +243,10 @@ pub fn parse_release_info(value: &serde_json::Value) -> Option<ReleaseInfo> {
         if parse_release_version(tag).is_none() {
             continue;
         }
+        let version = tag.trim().trim_start_matches('v');
+        if !is_safe_update_segment(version) {
+            continue;
+        }
         let newer = match &best {
             None => true,
             Some(current) => compare_versions(tag, &current.tag) == Some(Ordering::Greater),
@@ -266,6 +270,9 @@ pub fn parse_release_info(value: &serde_json::Value) -> Option<ReleaseInfo> {
                 let Some(name) = asset.get("name").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
+                if !is_safe_update_segment(name) {
+                    continue;
+                }
                 let Some(url) = asset
                     .get("browser_download_url")
                     .and_then(serde_json::Value::as_str)
@@ -287,7 +294,7 @@ pub fn parse_release_info(value: &serde_json::Value) -> Option<ReleaseInfo> {
             }
         }
         best = Some(ReleaseInfo {
-            version: tag.trim().trim_start_matches('v').to_string(),
+            version: version.to_string(),
             tag: tag.trim().to_string(),
             notes,
             html_url,
@@ -590,8 +597,27 @@ pub fn update_error_text(error: &str) -> String {
     error.to_string()
 }
 
-pub fn update_download_path(data_dir: &Path, version: &str, asset: &str) -> PathBuf {
-    data_dir.join("updates").join(version).join(asset)
+/// Release metadata is fetched over the network and later persisted in
+/// `state.json`, so both the version and the asset name must be a single
+/// harmless path component. Without this check a tag such as
+/// `v1.0.0-../../..` or an asset named `../x` could escape `<data>/updates`.
+pub fn is_safe_update_segment(text: &str) -> bool {
+    const MAX_SEGMENT_BYTES: usize = 128;
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_SEGMENT_BYTES
+        && bytes[0] != b'.'
+        && bytes[bytes.len() - 1] != b'.'
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+pub fn update_download_path(data_dir: &Path, version: &str, asset: &str) -> Option<PathBuf> {
+    if !is_safe_update_segment(version) || !is_safe_update_segment(asset) {
+        return None;
+    }
+    Some(data_dir.join("updates").join(version).join(asset))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -610,7 +636,8 @@ pub fn download_release_asset(
     expected_sha256: &str,
     data_dir: &Path,
 ) -> Result<DownloadedUpdate, String> {
-    let destination = update_download_path(data_dir, &release.version, &asset.name);
+    let destination = update_download_path(data_dir, &release.version, &asset.name)
+        .ok_or_else(|| "更新包文件名不合法，已拒绝下载".to_string())?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("无法创建更新目录：{error}"))?;
     }
@@ -771,6 +798,88 @@ mod tests {
         assert_eq!(
             pick_latest_release(&releases).as_deref(),
             Some("v0.4.2-beta4")
+        );
+    }
+
+    #[test]
+    fn release_parser_skips_path_traversal_versions_and_asset_names() {
+        let releases = serde_json::json!([
+            {
+                "tag_name": "v9.9.9-../../evil",
+                "draft": false,
+                "body": "hostile",
+                "assets": [{
+                    "name": "Sulafat-9.9.9-windows-x64-setup.exe",
+                    "browser_download_url": "https://github.com/houmu05/sulafat/releases/download/v9.9.9/Sulafat-9.9.9-windows-x64-setup.exe",
+                    "size": 1
+                }]
+            },
+            {
+                "tag_name": "v1.0.0",
+                "draft": false,
+                "body": "stable",
+                "assets": [
+                    {
+                        "name": "../outside.exe",
+                        "browser_download_url": "https://github.com/houmu05/sulafat/releases/download/v1.0.0/outside.exe",
+                        "size": 1
+                    },
+                    {
+                        "name": "Sulafat-1.0.0-windows-x64-setup.exe",
+                        "browser_download_url": "https://github.com/houmu05/sulafat/releases/download/v1.0.0/Sulafat-1.0.0-windows-x64-setup.exe",
+                        "size": 1
+                    }
+                ]
+            }
+        ]);
+        let release = parse_release_info(&releases).unwrap();
+        assert_eq!(release.version, "1.0.0");
+        assert_eq!(release.assets.len(), 1);
+        assert_eq!(
+            release.assets[0].name,
+            "Sulafat-1.0.0-windows-x64-setup.exe"
+        );
+    }
+
+    #[test]
+    fn update_download_path_rejects_escapes_and_non_ascii_names() {
+        let data = Path::new("data");
+        for (version, asset) in [
+            ("1.0.0", "../outside.exe"),
+            ("1.0.0", "..\\outside.exe"),
+            ("1.0.0", "sub/asset.exe"),
+            ("1.0.0", "C:asset.exe"),
+            ("1.0.0", ".hidden"),
+            ("1.0.0", "trailing."),
+            ("../../evil", "asset.exe"),
+            ("..", "asset.exe"),
+            ("1.0.0 稳定版", "asset.exe"),
+            ("1.0.0", ""),
+        ] {
+            assert!(
+                update_download_path(data, version, asset).is_none(),
+                "expected ({version:?}, {asset:?}) to be rejected"
+            );
+        }
+        assert_eq!(
+            update_download_path(data, "1.0.0", "Sulafat-1.0.0-windows-x64-setup.exe"),
+            Some(
+                data.join("updates")
+                    .join("1.0.0")
+                    .join("Sulafat-1.0.0-windows-x64-setup.exe")
+            )
+        );
+        assert_eq!(
+            update_download_path(
+                data,
+                "0.4.3-beta.2",
+                "Sulafat-0.4.3-beta.2-android-arm64.apk"
+            ),
+            Some(
+                data.join("updates")
+                    .join("0.4.3-beta.2")
+                    .join("Sulafat-0.4.3-beta.2-android-arm64.apk")
+            )
         );
     }
 

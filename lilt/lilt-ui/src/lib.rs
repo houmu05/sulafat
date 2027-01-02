@@ -393,8 +393,13 @@ pub struct LiltDraft {
     pub remove_track_id: String,
     /// Plugin id waiting for uninstall confirmation.
     pub plugin_uninstall_id: String,
-    /// Whether the duplicate-file trash confirmation is open.
-    pub duplicate_remove_confirm: bool,
+    /// Duplicate-file removal confirmation stage: 0 closed, 1 first
+    /// confirmation, 2 final irreversible confirmation.
+    pub duplicate_remove_stage: i64,
+    /// Android only: whether replacing a lower-quality downloaded file with a
+    /// higher-quality download was confirmed. Mirrors the irreversible SAF
+    /// deletion warning used for duplicate files.
+    pub download_upgrade_stage: i64,
     /// Zero-based drag indices written by the queue and playlist reorder lists.
     pub queue_from: i64,
     pub queue_to: i64,
@@ -548,7 +553,18 @@ pub fn shell_frame(app: lilt::Client, borderless: bool, #[session] draft: LiltDr
         Stack(variant: shell) {
             shell_adaptive(app: app, borderless: borderless)
             Watch(value: app.playlist_add_tick) => draft.playlist_target.set("")
+            Watch(value: app.current_id) => draft.download_upgrade_stage.set(0)
+            Watch(value: app.download_busy) => draft.download_upgrade_stage.set(0)
             if app.plugin_consent_pending { plugin_consent_modal(app: app) }
+            if app.current_upgrade_available && draft.download_upgrade_stage == 1 {
+                Alert(
+                    title: tr! { "zh-Hans" => "升级下载音质？", "en" => "Upgrade downloaded quality?" },
+                    message: tr! { "zh-Hans" => "新音质下载完成后会替换旧的低音质文件。Android SAF 中的旧文件将被永久删除，可能无法恢复；此操作不可撤销。", "en" => "The old lower-quality file is replaced after the new download completes. On Android SAF the old file is permanently deleted and may not be recoverable; this cannot be undone." }
+                ) {
+                    AlertAction(id: upgrade_download_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.download_upgrade_stage.set(0)
+                    AlertAction(id: upgrade_download_accept, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, role: destructive) => app.download_current()
+                } => draft.download_upgrade_stage.set(0)
+            }
             if app.page == Page::NowPlaying && app.has_current && draft.now_info_open { now_song_info_modal(app: app) }
             if app.source_detail_open { favorite_source_modal(app: app) }
             if draft.playlist_target != "" { add_to_playlist_modal(app: app) }
@@ -2911,8 +2927,22 @@ pub fn now_actions(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
             } else {
                 Row(gap: 8, align: center) {
                     now_quality_menu(app: app)
-                    if app.current_online {
-                        Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                    if app.current_online && !app.current_downloaded {
+                        if app.current_upgrade_available {
+                            if app.storage_android {
+                                Stack(variant: qualitychip) {
+                                    Button(id: now_upgrade_android, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => draft.download_upgrade_stage.set(1)
+                                }
+                            } else {
+                                Stack(variant: qualitychip) {
+                                    Button(id: now_upgrade, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                                }
+                            }
+                        } else {
+                            Stack(variant: qualitychip) {
+                                Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                            }
+                        }
                     }
                     Spacer
                     IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain, height: 40, font_size: 18) => draft.now_info_open.toggle()
@@ -2939,8 +2969,22 @@ pub fn now_actions_stacked(app: lilt::Client, #[session] draft: LiltDraft) -> im
                 Spacer
             }
             Row(gap: 6, align: center) {
-                if app.current_online {
-                    Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                if app.current_online && !app.current_downloaded {
+                    if app.current_upgrade_available {
+                        if app.storage_android {
+                            Stack(variant: qualitychip) {
+                                Button(id: now_upgrade_android, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => draft.download_upgrade_stage.set(1)
+                            }
+                        } else {
+                            Stack(variant: qualitychip) {
+                                Button(id: now_upgrade, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                            }
+                        }
+                    } else {
+                        Stack(variant: qualitychip) {
+                            Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                        }
+                    }
                 }
                 Spacer
                 IconButton(id: now_info_toggle, icon: "info.circle", label: tr! { "zh-Hans" => "歌曲信息", "en" => "Track info" }, prominence: plain) => draft.now_info_open.toggle()
@@ -3374,8 +3418,22 @@ pub fn now_actions_compact(app: lilt::Client, #[session] draft: LiltDraft) -> im
         Column(gap: 8) {
             Row(gap: 6, align: center) {
                 now_quality_menu(app: app)
-                if app.current_online {
-                    Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                if app.current_online && !app.current_downloaded {
+                    if app.current_upgrade_available {
+                        if app.storage_android {
+                            Stack(variant: qualitychip) {
+                                Button(id: now_upgrade_android, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => draft.download_upgrade_stage.set(1)
+                            }
+                        } else {
+                            Stack(variant: qualitychip) {
+                                Button(id: now_upgrade, label: tr! { "zh-Hans" => "升级音质", "en" => "Upgrade quality" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                            }
+                        }
+                    } else {
+                        Stack(variant: qualitychip) {
+                            Button(id: now_download, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, icon: "arrow.down.circle", prominence: plain, shape: capsule, height: 32, enabled: app.lua_enabled && !app.download_busy) => app.download_current()
+                        }
+                    }
                 }
                 Spacer
                 if app.current_favorite {
@@ -5161,15 +5219,35 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                             Text(content: tr! { "zh-Hans" => "重复歌曲", "en" => "Duplicate songs" }, style: body, bold: true)
                             Text(content: tr! { "zh-Hans" => "扫描时先按文件大小分组，只对大小相同的音频计算 SHA-256 内容哈希；文件名不同但内容相同的歌曲会列在这里，每组默认保留文件名更干净的一首。", "en" => "Scanning groups files by size first and hashes only same-size audio with SHA-256. Songs with identical content but different file names are listed here; the cleaner file name is kept in each group." }, style: caption, emphasis: secondary)
                             Text(content: app.duplicate_summary, style: caption, emphasis: secondary)
+                            Watch(value: app.has_duplicates) => draft.duplicate_remove_stage.set(0)
                             if app.has_duplicates {
-                                if draft.duplicate_remove_confirm {
+                                if draft.duplicate_remove_stage == 1 {
+                                    if app.storage_android {
+                                        Alert(
+                                            title: tr! { "zh-Hans" => "移除重复文件？", "en" => "Remove duplicate files?" },
+                                            message: tr! { "zh-Hans" => "每组只保留文件名最干净的一首，其余重复文件将从 Android 的 SAF 文件夹中删除。此操作可能无法恢复；下一步还会再确认一次。", "en" => "Each group keeps the file with the cleanest name; the other duplicate files will be deleted from the Android SAF folder. This may not be recoverable; you will confirm once more next." }
+                                        ) {
+                                            AlertAction(id: duplicate_remove_android_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.duplicate_remove_stage.set(0)
+                                            AlertAction(id: duplicate_remove_android_continue, label: tr! { "zh-Hans" => "继续", "en" => "Continue" }, role: destructive) => draft.duplicate_remove_stage.set(2)
+                                        } => draft.duplicate_remove_stage.set(0)
+                                    } else {
+                                        Alert(
+                                            title: tr! { "zh-Hans" => "将重复文件移入回收站？", "en" => "Move duplicate files to the trash?" },
+                                            message: tr! { "zh-Hans" => "每组只保留文件名最干净的一首，其余重复文件会移入系统回收站（可恢复），不会永久删除。", "en" => "Each group keeps the file with the cleanest name; the other duplicate files move to the system trash (recoverable), not permanently deleted." }
+                                        ) {
+                                            AlertAction(id: duplicate_remove_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.duplicate_remove_stage.set(0)
+                                            AlertAction(id: duplicate_remove_accept, label: tr! { "zh-Hans" => "移入回收站", "en" => "Move to trash" }, role: destructive) => app.remove_duplicates()
+                                        } => draft.duplicate_remove_stage.set(0)
+                                    }
+                                }
+                                if draft.duplicate_remove_stage == 2 {
                                     Alert(
-                                        title: tr! { "zh-Hans" => "将重复文件移入回收站？", "en" => "Move duplicate files to the trash?" },
-                                        message: tr! { "zh-Hans" => "每组只保留文件名最干净的一首，其余重复文件会移入系统回收站（可恢复），不会永久删除。", "en" => "Each group keeps the file with the cleanest name; the other duplicate files move to the system trash (recoverable), not permanently deleted." }
+                                        title: tr! { "zh-Hans" => "确认永久删除重复文件？", "en" => "Permanently delete duplicate files?" },
+                                        message: tr! { "zh-Hans" => "Android SAF 文件夹中的文件将被删除，可能无法从系统回收站恢复。此操作不可撤销，请再次确认。", "en" => "Files in the Android SAF folder will be deleted and may not be recoverable from the system trash. This cannot be undone; please confirm again." }
                                     ) {
-                                        AlertAction(id: duplicate_remove_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.duplicate_remove_confirm.set(false)
-                                        AlertAction(id: duplicate_remove_accept, label: tr! { "zh-Hans" => "移入回收站", "en" => "Move to trash" }, role: destructive) => app.remove_duplicates()
-                                    } => draft.duplicate_remove_confirm.set(false)
+                                        AlertAction(id: duplicate_remove_final_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, role: cancel) => draft.duplicate_remove_stage.set(0)
+                                        AlertAction(id: duplicate_remove_final_accept, label: tr! { "zh-Hans" => "永久删除", "en" => "Delete permanently" }, role: destructive) => app.remove_duplicates()
+                                    } => draft.duplicate_remove_stage.set(0)
                                 }
                                 Stack(variant: note) {
                                     Column(gap: 6, padding: 12) {
@@ -5195,7 +5273,7 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Row(gap: 8, align: center) {
                                     Button(id: duplicates_keep, label: tr! { "zh-Hans" => "保留重复项", "en" => "Keep duplicates" }, icon: "checkmark") => app.keep_duplicates()
                                     if app.duplicates_removable {
-                                        Button(id: duplicates_remove, label: tr! { "zh-Hans" => "移入回收站", "en" => "Move to trash" }, icon: "trash", role: destructive) => draft.duplicate_remove_confirm.set(true)
+                                        Button(id: duplicates_remove, label: tr! { "zh-Hans" => "移除重复项", "en" => "Remove duplicates" }, icon: "trash", role: destructive) => draft.duplicate_remove_stage.set(1)
                                     }
                                     Spacer
                                 }

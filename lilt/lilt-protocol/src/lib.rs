@@ -676,6 +676,11 @@ pub mod lilt {
         pub current_quality: String,
         /// Whether the current track was resolved through an online gateway.
         pub current_online: bool,
+        /// Whether the current online track already has a downloaded local copy.
+        pub current_downloaded: bool,
+        /// Whether a downloaded copy exists at a lower quality than the
+        /// currently selected online quality.
+        pub current_upgrade_available: bool,
         /// Result line for downloading the current online track.
         #[content]
         pub download_note: String,

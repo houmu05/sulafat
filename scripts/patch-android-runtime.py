@@ -86,6 +86,261 @@ TOP_BAR_NEW = """                // lilt: phone pages carry their own title on t
                     chrome.any { it.leading != null || it.actions != null }
 """
 
+AUDIO_FOCUS_MARKER = "// lilt: notification ducking"
+
+NATIVE_FOCUS_ANCHOR = "    external fun nowPlayingCommand(name: ByteArray)\n"
+NATIVE_FOCUS_NEW = NATIVE_FOCUS_ANCHOR + (
+    "    // lilt: notification ducking\n"
+    "    external fun liltAudioFocus(ducked: Boolean)\n"
+)
+
+AUDIO_FOCUS_OLD = """/// The audio focus of what `bern::now_playing` shows, so that a call or
+/// another app's music stops it instead of sounding over it. Playing takes
+/// the focus and pausing gives it back. Lost for good, the music pauses; lost
+/// for a while, it pauses and the request stays, for the system to say when
+/// the focus is back and the music plays again. Where the system can lower
+/// the music under a short sound it does so without a word; where it cannot
+/// (AAudio's players) it says so here, and with no way to the engine's volume
+/// the music pauses for that while. All of this runs on the main thread.
+internal object BernAudioFocus {
+    val attributes: android.media.AudioAttributes = android.media.AudioAttributes.Builder()
+        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+    private val request by lazy {
+        android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attributes)
+            .setAcceptsDelayedFocusGain(true)
+            .setOnAudioFocusChangeListener(::changed, android.os.Handler(android.os.Looper.getMainLooper()))
+            .build()
+    }
+    private var manager: android.media.AudioManager? = null
+    /// What the engine showed last.
+    private var playing = false
+    /// Whether the system has the request, the focus given or still to come.
+    private var held = false
+    /// A pause the engine has not shown yet: what it shows until then is
+    /// late, not the user pressing play.
+    private var pausing = false
+    /// Paused until the focus comes back. The playback service stays in the
+    /// foreground meanwhile: from the background the system would not let it
+    /// back when the music plays again.
+    var away = false
+        private set
+
+    private fun send(name: String) = BernNative.nowPlayingCommand(name.toByteArray())
+
+    private fun pause() {
+        if (!playing) return
+        pausing = true
+        send("pause")
+    }
+
+    private fun release() {
+        if (held) manager?.abandonAudioFocusRequest(request)
+        held = false
+        away = false
+    }
+
+    private fun changed(change: Int) {
+        when (change) {
+            android.media.AudioManager.AUDIOFOCUS_GAIN -> if (away) {
+                away = false
+                send("play")
+            }
+            android.media.AudioManager.AUDIOFOCUS_LOSS -> pauseForGood()
+            android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> if (playing) {
+                away = true
+                pause()
+            }
+        }
+    }
+
+    /// Pause and stay paused, whatever the focus does: it was lost for good,
+    /// or the headphones came out and the music would go on in the room.
+    fun pauseForGood() {
+        val waited = away && !playing
+        release()
+        pause()
+        // The engine, paused all along, shows nothing new.
+        if (waited) BernNowPlaying.stopWaiting()
+    }
+
+    /// What the engine shows now.
+    fun update(context: Context, now: Boolean) {
+        playing = now
+        if (!now) {
+            pausing = false
+            if (!away) release()
+            return
+        }
+        if (pausing || (held && !away)) return
+        val manager = manager ?: (context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).also { manager = it }
+        when (manager.requestAudioFocus(request)) {
+            android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                held = true
+                away = false
+            }
+            // A call: the music waits for it to end.
+            android.media.AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                held = true
+                away = true
+                pause()
+            }
+            // Android 15 and later refuse it to an app behind others with no
+            // foreground service, unless the user just pressed play.
+            else -> pause()
+        }
+    }
+
+    /// Nothing plays any more.
+    fun stop() {
+        playing = false
+        pausing = false
+        release()
+    }
+}
+"""
+
+AUDIO_FOCUS_NEW = """/// What plays under the system's audio focus. Playing takes the focus and
+/// pausing gives it back. Loss for good (a call or another player taking
+/// over) pauses; a short loss (notifications, prompts) lowers the engine's
+/// volume to 30% and restores it when focus returns. Calls and ringtones
+/// still pause. All of this runs on the main thread.
+internal object BernAudioFocus {
+    val attributes: android.media.AudioAttributes = android.media.AudioAttributes.Builder()
+        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+    private val request by lazy {
+        android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attributes)
+            .setAcceptsDelayedFocusGain(true)
+            .setOnAudioFocusChangeListener(::changed, android.os.Handler(android.os.Looper.getMainLooper()))
+            .build()
+    }
+    private var manager: android.media.AudioManager? = null
+    /// What the engine showed last.
+    private var playing = false
+    /// Whether the system has the request, the focus given or still to come.
+    private var held = false
+    /// A pause the engine has not shown yet: what it shows until then is
+    /// late, not the user pressing play.
+    private var pausing = false
+    /// Paused until the focus comes back. The playback service stays in the
+    /// foreground meanwhile: from the background the system would not let it
+    /// back when the music plays again.
+    var away = false
+        private set
+    // lilt: notification ducking
+    /// Lowered instead of paused for a short notification or prompt.
+    private var ducked = false
+
+    private fun send(name: String) = BernNative.nowPlayingCommand(name.toByteArray())
+
+    private fun pause() {
+        if (!playing) return
+        pausing = true
+        send("pause")
+    }
+
+    // lilt: notification ducking
+    private fun inCallOrRingtone(): Boolean {
+        val mode = manager?.mode ?: return false
+        return mode == android.media.AudioManager.MODE_IN_CALL ||
+            mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
+            mode == android.media.AudioManager.MODE_RINGTONE
+    }
+
+    private fun duck() {
+        if (ducked) return
+        ducked = true
+        BernNative.liltAudioFocus(true)
+    }
+
+    private fun unduck() {
+        if (!ducked) return
+        ducked = false
+        BernNative.liltAudioFocus(false)
+    }
+
+    private fun release() {
+        unduck()
+        if (held) manager?.abandonAudioFocusRequest(request)
+        held = false
+        away = false
+    }
+
+    private fun changed(change: Int) {
+        when (change) {
+            android.media.AudioManager.AUDIOFOCUS_GAIN -> {
+                unduck()
+                if (away) {
+                    away = false
+                    send("play")
+                }
+            }
+            android.media.AudioManager.AUDIOFOCUS_LOSS -> pauseForGood()
+            android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> if (playing) {
+                if (inCallOrRingtone()) {
+                    away = true
+                    pause()
+                } else {
+                    duck()
+                }
+            }
+        }
+    }
+
+    /// Pause and stay paused, whatever the focus does: it was lost for good,
+    /// or the headphones came out and the music would go on in the room.
+    fun pauseForGood() {
+        val waited = away && !playing
+        release()
+        pause()
+        // The engine, paused all along, shows nothing new.
+        if (waited) BernNowPlaying.stopWaiting()
+    }
+
+    /// What the engine shows now.
+    fun update(context: Context, now: Boolean) {
+        playing = now
+        if (!now) {
+            pausing = false
+            unduck()
+            if (!away) release()
+            return
+        }
+        if (pausing || (held && !away)) return
+        val manager = manager ?: (context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).also { manager = it }
+        when (manager.requestAudioFocus(request)) {
+            android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                held = true
+                away = false
+            }
+            // A call: the music waits for it to end.
+            android.media.AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                held = true
+                away = true
+                pause()
+            }
+            // Android 15 and later refuse it to an app behind others with no
+            // foreground service, unless the user just pressed play.
+            else -> pause()
+        }
+    }
+
+    /// Nothing plays any more.
+    fun stop() {
+        playing = false
+        pausing = false
+        release()
+    }
+}
+"""
+
 OLD = """    private fun exportPath(source: File, tree: Uri): Uri {
         require(!java.nio.file.Files.isSymbolicLink(source.toPath())) { "Symbolic links cannot be exported" }
         require(source.isFile || source.isDirectory) { "The file to export no longer exists" }
@@ -226,6 +481,30 @@ def main() -> int:
             print("error: top-bar patch did not apply", file=sys.stderr)
             return 1
         text = patched
+        changed = True
+    if AUDIO_FOCUS_MARKER not in text:
+        if AUDIO_FOCUS_OLD not in text:
+            print(
+                "error: BernRuntime.kt anchor for the audio-focus patch was not found "
+                "(Bern template changed?)",
+                file=sys.stderr,
+            )
+            return 1
+        patched = text.replace(AUDIO_FOCUS_OLD, AUDIO_FOCUS_NEW, 1)
+        if AUDIO_FOCUS_MARKER not in patched:
+            print("error: audio-focus patch did not apply", file=sys.stderr)
+            return 1
+        text = patched
+        changed = True
+    if "external fun liltAudioFocus" not in text:
+        if NATIVE_FOCUS_ANCHOR not in text:
+            print(
+                "error: BernRuntime.kt anchor for the liltAudioFocus declaration was not found "
+                "(Bern template changed?)",
+                file=sys.stderr,
+            )
+            return 1
+        text = text.replace(NATIVE_FOCUS_ANCHOR, NATIVE_FOCUS_NEW, 1)
         changed = True
     views_path = path.with_name("BernViews.kt")
     if views_path.is_file():

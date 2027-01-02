@@ -266,13 +266,69 @@ impl LiltEngine {
     }
 }
 
+#[cfg(target_os = "android")]
+mod android_audio_focus {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static APPLIED: AtomicBool = AtomicBool::new(false);
+    static WAKER: Mutex<Option<bern::wake::Waker>> = Mutex::new(None);
+
+    pub(super) fn remember_waker() {
+        if let Some(waker) = bern::wake::waker() {
+            let mut slot = WAKER.lock().unwrap_or_else(|error| error.into_inner());
+            *slot = Some(waker);
+        }
+    }
+
+    pub(super) fn request(ducked: bool) {
+        REQUESTED.store(ducked, Ordering::Release);
+        let waker = WAKER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            let _ = waker.wake();
+        }
+    }
+
+    pub(super) fn take() -> Option<bool> {
+        let requested = REQUESTED.load(Ordering::Acquire);
+        if APPLIED.swap(requested, Ordering::AcqRel) == requested {
+            None
+        } else {
+            Some(requested)
+        }
+    }
+}
+
+/// The Android runtime lowers music during a short notification instead of
+/// pausing it. The runtime calls this native method; the engine applies the
+/// change on its next wake so all audio work stays on the engine thread.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bern_runtime_BernNative_liltAudioFocus(
+    _env: *mut core::ffi::c_void,
+    _class: *mut core::ffi::c_void,
+    ducked: u8,
+) {
+    android_audio_focus::request(ducked != 0);
+}
+
 impl lilt::Engine for LiltEngine {
     fn state(&self) -> &Snapshot {
         &self.snapshot
     }
 
     fn wake(&mut self) {
+        #[cfg(target_os = "android")]
+        android_audio_focus::remember_waker();
         <Backend as lilt::Engine>::wake(&mut self.backend);
+        #[cfg(target_os = "android")]
+        if let Some(ducked) = android_audio_focus::take() {
+            self.backend.set_audio_ducked(ducked);
+        }
         self.apply_now_playing_commands();
         self.apply_opened_files();
         self.refresh_snapshot();

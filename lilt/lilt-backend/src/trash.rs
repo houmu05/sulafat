@@ -26,6 +26,87 @@ pub(crate) fn move_to_trash(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Delete a document through the Android Storage Access Framework. The
+/// provider decides whether the file can be recovered; many external-storage
+/// providers delete it permanently.
+#[cfg(target_os = "android")]
+pub(crate) fn delete_saf_document(uri: &str) -> Result<(), String> {
+    use jni::objects::{JObject, JString, JValue};
+
+    if !uri.trim_start().starts_with("content://") {
+        return Err("不是 Android 文档地址".into());
+    }
+    let android = std::panic::catch_unwind(ndk_context::android_context)
+        .map_err(|_| "Android 文档服务不可用（缺少 JVM 上下文）".to_string())?;
+    // SAFETY: ndk-context holds the JavaVM pointer installed by the runtime.
+    let vm = unsafe { jni::JavaVM::from_raw(android.vm().cast()) }
+        .map_err(|error| format!("Android 文档服务不可用：{error}"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|error| format!("Android 文档服务无法连接线程：{error}"))?;
+    let result = (|| -> Result<bool, jni::errors::Error> {
+        // The context is a borrowed reference owned by the runtime; this
+        // wrapper is only used for the duration of the calls below.
+        let context = unsafe { JObject::from_raw(android.context() as jni::sys::jobject) };
+        let resolver = env
+            .call_method(
+                &context,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )?
+            .l()?;
+        let uri_class = env.find_class("android/net/Uri")?;
+        let text = env.new_string(uri)?;
+        let parsed = env
+            .call_static_method(
+                &uri_class,
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&text)],
+            )?
+            .l()?;
+        let documents = env.find_class("android/provider/DocumentsContract")?;
+        env.call_static_method(
+            &documents,
+            "deleteDocument",
+            "(Landroid/content/ContentResolver;Landroid/net/Uri;)Z",
+            &[JValue::Object(&resolver), JValue::Object(&parsed)],
+        )?
+        .z()
+    })();
+    let pending = if env.exception_check().unwrap_or(false) {
+        env.exception_occurred().ok()
+    } else {
+        None
+    };
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    if let Some(throwable) = pending {
+        let mut described = None;
+        if let Ok(value) = env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[]) {
+            if let Ok(object) = value.l() {
+                let text = JString::from(object);
+                if let Ok(java) = env.get_string(&text) {
+                    described = Some(String::from(java));
+                }
+            }
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        if let Some(text) = described {
+            return Err(format!("Android SAF 删除失败：{text}"));
+        }
+    }
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("文档提供方没有删除这个文件".into()),
+        Err(error) => Err(format!("Android SAF 删除失败：{error}")),
+    }
+}
+
 #[cfg(windows)]
 fn windows_trash(path: &Path) -> Result<(), String> {
     use std::ffi::c_void;

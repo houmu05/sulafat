@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version label (for example 0.4.3-alpha.2)
+        description: Release version label (for example 0.4.3-beta.1)
         required: true
-        default: 0.4.3-alpha.2
+        default: 0.4.3-beta.1
         type: string
   push:
     tags:
@@ -452,17 +452,15 @@ jobs:
           echo
           echo "### 功能更新"
           echo
-          echo "- 缩略图新增 16 MiB 内存 LRU（超限淘汰到 8 MiB 低水位），编码 PNG 经 \`lilt-thumb:\` served URL 直接交给界面解码，首次读盘后命中内存。"
-          echo "- 设置→存储新增单一「封面缩略图缓存」上限选项（32/64/128/256 MB，默认 64 MB），切换后后台按新容量清理；\`LILT_THUMB_CACHE_LIMIT_MB\` 仍可覆盖。"
-          echo "- 封面与在线缓存新增元数据索引 \`covers/cover-index.json\`，记录 key、路径、大小、最后访问时间与清理状态；淘汰在线原图时同步移除派生缩略图与内存项。"
+          echo "无。"
+          echo
           echo "### Bug 修复"
           echo
-          echo "- 修复生成的 384/768 封面缩略图只增不减：默认 64 MiB 上限、48 MiB 触发、40 MiB 目标按最近使用时间淘汰，解码 worker 按可用 CPU 取 2～4 个并保留最新缩略图。"
-          echo "- 修复封面与在线歌词缓存留在数据目录被系统备份/换机迁移打包：统一迁至平台缓存目录，启动时清理旧目录，旧缓存可再生成。"
-          echo "- 修复本地红心在在线已喜欢/已收藏时重复写入（网易云重复 like 刷新「最近喜欢」排序、哔哩哔哩重复加入默认收藏夹）：先查询在线喜欢状态，已匹配时只补关联、不再写在线，插件 \`setFavorite\` 也改为幂等。"
-          echo "- 修复内嵌封面失去引用后从不清理：完整扫描后按首次发现时间账本保留 7 天后回收孤儿封面，同图多曲共享只在最后无引用时删除，在线封面与非 hex 文件不受影响。"
-          echo "- 修复在线原图只增不减：建立独立 128 MiB LRU（96 MiB 触发、80 MiB 目标），当前视图/播放封面受保护，缺失后按冷却重新下载，离线时无封面降级。"
-          echo "- 修复封面缓存使用跨工具链不稳定的 64 位 DefaultHasher：内嵌封面与在线封面/歌词/头像/专辑键改用 SHA-256，已存在缓存校验大小与内容、损坏自动重建，并清理旧 16 位键缓存。"
+          echo "- 修复 Android 通知/提示音抢占音频焦点时音乐直接暂停：非通话/铃声模式改为压低到 30%，通话/铃声模式仍暂停，并在焦点恢复后继续播放。"
+          echo "- 修复已下载的在线歌曲仍显示「下载」并可能重复生成文件：已下载时隐藏下载入口并拒绝重复下载。"
+          echo "- 修复 Android SAF 曲库的重复歌曲无法移除：支持两步确认后删除，并明确提示可能无法从系统回收站恢复。"
+          echo "- 修复已下载低音质在线歌曲切到更高音质后无法升级：记录下载音质，选中更高音质时提供「升级音质」，新文件成功后才替换旧文件；旧记录允许重下一次但不自动删除旧文件。"
+          echo "- 加固更新包路径处理：只接受安全的版本号与资产文件名，拒绝异常的远端 release 路径。"
           echo "### 包内容与选择建议"
           echo
           echo "- **Windows x64**："
@@ -474,7 +472,7 @@ jobs:
           echo "  - \`.deb\` / \`.tar.gz\`：Ubuntu 24.04+（GTK 4.14+、libadwaita 1.5+、ALSA）发行包；CI 已用 \`ldd\` 核对无缺失动态库，Flatpak 内也做了 \`ldd\` 校验。"
           echo "- **Android arm64**：\`Sulafat-${VERSION}-android-arm64.apk\`"
           echo "  - Compose 原生界面 + Rust 引擎，包含 \`arm64-v8a\` 原生库，\`minSdk 28\`。"
-          echo "  - 本版 Android versionCode 为 403102（0.4.3-alpha.2），高于 v0.4.3-alpha.1 的 403101，同一签名可直接覆盖升级。"
+          echo "  - 本版 Android versionCode 为 403201（0.4.3-beta.1），高于 v0.4.3-alpha.2 的 403102，同一签名可直接覆盖升级。"
           echo "  - **签名**：优先使用 Sulafat release keystore 签名（CI 会校验证书 SHA-256 指纹）；若未配置密钥 secret 则回退为 debug 签名。可直接侧载，不能上架应用商店；跨构建升级需同一签名，切换签名前先卸载。"
           echo
           echo "### 安装 Flatpak 单文件包"
