@@ -1,10 +1,10 @@
 # Sulafat / 天琴 0.4.3-beta.1 — 多平台原生测试版发布准备
 
-- 发行标签：`v0.4.3-beta.1`（UI 预览已确认，提交并打 tag 后由 CI 构建）
+- 发行标签：`v0.4.3-beta.1`（已发布，GitHub Actions run `53298861307` 全平台成功）
 - 应用版本：`0.4.3-beta.1`（[`lilt/Bern.toml`](../lilt/Bern.toml)）
 - 平台：Windows x64、Linux x86_64/arm64、Android arm64（GitHub Actions 三平台 CI 构建）
 - 工具链：rustc 1.100.1、cargo 1.100.1、Bern 0.7.4
-- 发布：2027-01-02（Asia/Shanghai）发布中；GitHub Release 标题为 “Sulafat 0.4.3-beta.1 (multi-platform beta)”（prerelease，CI 完成后更新状态）
+- 发布：2027-01-02 20:58（Asia/Shanghai）已发布；GitHub Release “Sulafat 0.4.3-beta.1 (multi-platform beta)”（prerelease，CI run `53298861307` 全平台成功）
 - 发布地址：<https://github.com/houmu05/sulafat/releases/tag/v0.4.3-beta.1>
 - 版本规则：按 `AGENTS.md` §0 的「新功能 → alpha、修 bug → beta」规则；自上版 `v0.4.3-alpha.2` 无新增功能，仅修复与文档整理，同一 `0.4.3` 周期进入 `beta.1`。
 - 历史验收记录与逐轮记录归档：[HISTORY.md](HISTORY.md)
@@ -33,9 +33,9 @@
 
 ## 3. CI 与发行产物
 
-- tag `v0.4.3-beta.1` 推送后由 `.github/workflows/multiplatform-beta.yml` 触发全平台构建、打包并创建/更新 GitHub prerelease；当前构建状态待 CI 完成后更新。
-- 预期资产：Windows x64 `Sulafat-0.4.3-beta.1-windows-x64-setup.exe`（推荐）/ `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
-- Android：`0.4.3-beta.1` 的 `versionCode` 为 **403201**（高于 `v0.4.3-alpha.2` 的 403102，同签名可覆盖升级）；CI 在 `bern package` 后执行 `scripts/patch-android-version.py --check` 并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`。
+- tag `v0.4.3-beta.1` 推送后由 `.github/workflows/multiplatform-beta.yml` 触发全平台构建、打包并创建/更新 GitHub prerelease；run [`53298861307`](https://github.com/houmu05/sulafat/actions/runs/53298861307) 全平台成功（prepare、Windows x64、Linux x86_64/arm64、Android arm64、release 均通过），Release 已创建。
+- 已发布资产：Windows x64 `Sulafat-0.4.3-beta.1-windows-x64-setup.exe`（推荐）/ `zip`、Linux x86_64/arm64 `deb` / `flatpak` / `tar.gz`、Android arm64 `apk`，以及每个文件的 `.sha256` 与 `SHA256SUMS.txt`。
+- Android：`0.4.3-beta.1` 的 `versionCode` 为 **403201**（高于 `v0.4.3-alpha.2` 的 403102，同签名可覆盖升级）；CI 在 `bern package` 后执行 `scripts/patch-android-version.py --check` 并用 `aapt2 dump badging` 核对 APK 的 `versionCode`/`versionName`。发布后本地复核 release APK：`versionCode=403201`、`versionName=0.4.3-beta.1`，SHA-256 与发布 `.sha256` 一致（`9813888289b55dc699fe211d096ab08a2e1d61905f08a840e5a0c49c7162550e`）。
 
 ## 4. 已知限制 / 未验证
 
@@ -44,4 +44,4 @@
 - FIX-116：30% 压低量未做声学测量或 `-2`/`-3` 焦点回调日志验证；抓到的 QQ 通知未产生 `MediaFocusControl` 请求。
 - FIX-117/118：上一轮 Android 真机验证基于 `0.4.3-alpha.2` 构建；本 beta 版本尚未重新构建 APK 或真机回归。
 - `scan_plugins` 仍在 UI 命令线程同步执行 `PluginRuntime::new + describe`，异常插件最长可阻塞约 40 秒；异步化尚未实现。
-- 通用限制：Windows `setup.exe` 未代码签名（SmartScreen 可能提示）；Android 使用 release 签名时同签名可直接覆盖升级，切换签名前需卸载；CI 尚未完成前，本文件不宣告发行产物可用。
+- 通用限制：Windows `setup.exe` 未代码签名（SmartScreen 可能提示）；Android 使用 release 签名时同签名可直接覆盖升级，切换签名前需卸载。

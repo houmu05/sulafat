@@ -4,11 +4,11 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
-## 2027-01-02 v0.4.3-beta.1 测试版发布（UI 预览已确认；CI 验证中）
+## 2027-01-02 v0.4.3-beta.1 测试版发布（已发布；CI 全平台成功）
 
 - [x] **版本与发布说明**：沿用 `0.4.3` 周期进入 `beta.1`；`lilt/Bern.toml`、`.github/workflows/multiplatform-beta.yml` 默认版本与发布说明、`scripts/build-windows-beta.ps1` 默认标签已升至 `0.4.3-beta.1`，`docs/BETA-RELEASE.md` 改为 beta.1 记录；Android `versionCode` 按脚本规则为 **403201**（高于 alpha.2 的 403102）；发布说明只列「功能更新：无」与「Bug 修复」FIX-116/117/118/120/121。已提交 `5dfe3c3`、推送 main 并推送 tag。
 - [x] **UI 预览确认（FIX-120）**：用户已确认方案 A（只统一高度与样式、宽度随文字）；静态预览 `vibe_images/sulafat-android-upgrade-quality-button-preview.png`、`vibe_images/sulafat-android-upgrade-quality-confirm-preview.png` 为基于 19:44 实际截图合成的非实机图，界面实现复用 `qualitychip` + `plain` capsule Button。
-- [~] **发布 beta**：tag `v0.4.3-beta.1` 已推送，GitHub Actions run `53298861307` 进行中；CI 完成后更新 `docs/BETA-RELEASE.md` 与发行状态。
+- [x] **发布 beta**：tag `v0.4.3-beta.1` 已推送并发布；GitHub Actions run `53298861307` 全平台成功（含 release job），Release 已创建（2027-01-02 20:58 Asia/Shanghai）；已复核 Android APK `versionCode=403201`、`versionName=0.4.3-beta.1`、SHA-256 与发布 `.sha256` 一致；`docs/BETA-RELEASE.md` 已回填状态。
 
 ## 2027-01-02 首个正式版前：下载音质升级与更新路径加固（单测/静态检查通过；原生/真机未验证；UI 预览待确认）
 
@@ -68,8 +68,8 @@
 
 ### D. 发行工程
 
-- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.3-alpha.2` 发布准备完成（版本与发布说明提交 `e5c1502`，tag `v0.4.3-alpha.2` 指向该提交；CI 产物状态以 GitHub Release 与 `docs/BETA-RELEASE.md` 为准）。
-- [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出过 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`；最新 `0.4.3-alpha.2` 的 CI 构建状态见 GitHub Release 与 `docs/BETA-RELEASE.md`，安装测试仍待验证。
+- [x] 跨平台 CI（`.github/workflows/multiplatform-beta.yml`）：Windows x64 setup/zip、Linux x86_64/arm64 deb/flatpak/tar.gz、Android arm64 APK（v0.3.2 起 release 签名）；`v0.4.2-beta1` 已由 CI run #53077044947 全流程构建发布；最新 `v0.4.3-beta.1` 已发布（版本与发布说明提交 `5dfe3c3`，tag `v0.4.3-beta.1`；CI run `53298861307` 全平台成功；发布说明、发布资产与验收见 `docs/BETA-RELEASE.md`）。
+- [~] Windows 安装器：保持/恢复 Bern 原生 `setup.exe`（`lilt/Bern.toml` `installer = "exe"`），Windows 工作流产出/上传 `Sulafat-<version>-windows-x64-setup.exe` 并保留便携 ZIP（撤销 FEAT-037 的 MSI 切换，FIX-062）；本机已产出过 `Lilt-0.4.2-alpha.1-windows-x64-setup.exe`；最新 `0.4.3-beta.1` 已由 CI run `53298861307` 成功构建 `Sulafat-0.4.3-beta.1-windows-x64-setup.exe` 与便携 ZIP；本机安装测试仍待验证（见 GitHub Release 与 `docs/BETA-RELEASE.md`）。
 - [ ] 在另一台干净 Windows 机器安装运行验证（当前仅开发机隔离数据目录+夹具库与 CI 构建）；Android 真机已在本机 Redmi K70 覆盖安装验证（见顶部当前轮次），仍需其他机型/干净环境复测。
 - [ ] Windows 代码签名与 SmartScreen；更新元数据 Ed25519 签名（自动检查/后台下载/确认安装与 SHA-256 校验已实现，见 2027-01-02 FEAT-062）。
 - [ ] **Android Developer Verification 注册**：在 Android Developer Console 为非 Play 分发注册 applicationId `dev.lilt.player`、开发者身份与 APK 签名证书 SHA-256 指纹（release 证书 `7abfdce0e78404cea98aba776a1610979231d2b39b7da3b1d0bbeb059d6ae1a4`）；开源仓库注册流程待评估；未注册时认证设备上可能需要一次性 Advanced Flow（自 `docs/HISTORY.md` 恢复）。
