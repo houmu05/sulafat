@@ -124,6 +124,29 @@ pub(crate) fn serve(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+/// Forget every generated thumbnail derived from one original cover key and
+/// drop its in-memory copies. Used when the online original cache evicts a
+/// file, so a later miss is visible instead of being masked by a stale thumb.
+pub(crate) fn forget_original(thumb_root: &Path, key: &str) {
+    if !valid_key(key) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(thumb_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(side) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path().join(format!("{key}.png"));
+        let _ = fs::remove_file(&path);
+        memory_remove(&served_url(side, key));
+    }
+}
+
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 200

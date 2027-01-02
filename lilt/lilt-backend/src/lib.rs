@@ -42,6 +42,7 @@ use stream_cache::{
 };
 use walkdir::WalkDir;
 
+mod cover_cache;
 mod online_search;
 mod plugin_versions;
 mod recommendation;
@@ -66,6 +67,12 @@ const ONLINE_STREAM_FALLBACK_BYTES: u64 = 256 * 1024;
 const ONLINE_STREAM_MIN_BUFFER_BYTES: u64 = 64 * 1024;
 const ONLINE_MEDIA_ATTEMPTS: u32 = 3;
 const ONLINE_MEDIA_RETRY_DELAY_MS: u64 = 250;
+/// Embedded covers that are no longer referenced by the scanned library are
+/// kept for this long (measured from their first observation as orphans) so
+/// pending UI or thumbnail reads can finish before the file is removed.
+const EMBEDDED_ORPHAN_GRACE_SECS: u64 = 7 * 24 * 3600;
+/// Minimum interval between re-download attempts for an evicted online cover.
+const COVER_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const ONLINE_FAVORITES_PAGE_DELAY_MS: u64 = 400;
 const REMOTE_PLAYLIST_PAGE_SIZE: usize = 100;
 const REMOTE_PLAYLIST_MAX_PAGES: usize = 20;
@@ -173,6 +180,14 @@ struct ScannedTrack {
     album_artist: String,
     content_hash: String,
     file_size: u64,
+}
+
+/// Result of one library scan. `complete` is true only when the directory
+/// walk had no errors, every audio worker finished, and at least one audio
+/// file was found; embedded-cover orphan reclamation runs only then.
+struct ScanOutcome {
+    tracks: Vec<ScannedTrack>,
+    complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -606,6 +621,9 @@ struct ArtistOnlineOutcome {
     albums: Vec<OnlineArtistAlbum>,
     /// Newly downloaded cached avatar for the matched online artist.
     avatar: Option<PathBuf>,
+    /// Gateway plugin id and URL that produced the avatar, kept so a cover
+    /// evicted by the online-cover LRU can be downloaded again on revisit.
+    avatar_source: Option<(String, String)>,
     providers: usize,
     problems: Vec<String>,
     /// True when a page cap stopped a catalog before it ended.
@@ -752,6 +770,12 @@ enum OnlineTaskResult {
         generation: u64,
         album_ids: Vec<String>,
     },
+    /// A retried avatar download after the cached file was evicted.
+    ArtistAvatar {
+        generation: u64,
+        artist: String,
+        avatar: Option<PathBuf>,
+    },
     AlbumSongs {
         generation: u64,
         album_id: String,
@@ -774,6 +798,11 @@ enum OnlineTaskResult {
     PlayMedia {
         generation: u64,
         outcome: OnlineMediaOutcome,
+    },
+    /// A retried cover download for the currently playing online track.
+    PlayCover {
+        track_id: String,
+        cover_path: Option<String>,
     },
     Download {
         track_id: String,
@@ -1113,8 +1142,8 @@ pub struct Backend {
     query: String,
     audio: Option<AudioHandle>,
     audio_events: Receiver<AudioEvent>,
-    scan_tx: Sender<Result<Vec<ScannedTrack>, String>>,
-    scan_rx: Receiver<Result<Vec<ScannedTrack>, String>>,
+    scan_tx: Sender<Result<ScanOutcome, String>>,
+    scan_rx: Receiver<Result<ScanOutcome, String>>,
     duplicate_groups: Vec<DuplicateGroup>,
     update_tx: Sender<UpdateTaskResult>,
     update_rx: Receiver<UpdateTaskResult>,
@@ -1230,6 +1259,22 @@ pub struct Backend {
     lyric_clock_ms: u64,
     lyric_since_unix: f64,
     revision: u64,
+    /// When the online-cover LRU was last maintained (throttled in wake).
+    cover_cache_maintained_at: Option<Instant>,
+    /// How long a newly observed embedded-cover orphan is kept before removal.
+    /// Seven days gives pending UI/thumbnail reads a wide safety window.
+    cover_orphan_grace_secs: u64,
+    /// Covers directory scanned for embedded-cover orphans; None uses
+    /// `covers_root()`. Tests point this at a private temporary directory.
+    cover_orphan_root: Option<PathBuf>,
+    /// Gateway plugin id + URL of the current artist's online avatar.
+    artist_avatar_source: Option<(String, String)>,
+    /// Cancellation for background artist album-cover retries.
+    artist_cover_cancel: Option<CancelToken>,
+    /// Per-key retry cooldowns for covers missing from the online LRU cache.
+    artist_cover_retry_at: HashMap<String, Instant>,
+    online_album_cover_retry_at: HashMap<String, Instant>,
+    online_play_cover_retry_at: HashMap<String, Instant>,
 }
 
 /// A change notification from the backend.
@@ -2507,6 +2552,7 @@ impl Drop for Backend {
             self.online_play_cancel.take(),
             self.online_search_cancel.take(),
             self.artist_online_cancel.take(),
+            self.artist_cover_cancel.take(),
             self.online_album_cancel.take(),
             self.local_media_cancel.take(),
         ]
@@ -2863,6 +2909,14 @@ impl Default for Backend {
             lyric_clock_ms: 0,
             lyric_since_unix: 0.0,
             revision: 0,
+            cover_cache_maintained_at: None,
+            cover_orphan_grace_secs: EMBEDDED_ORPHAN_GRACE_SECS,
+            cover_orphan_root: None,
+            artist_avatar_source: None,
+            artist_cover_cancel: None,
+            artist_cover_retry_at: HashMap::new(),
+            online_album_cover_retry_at: HashMap::new(),
+            online_play_cover_retry_at: HashMap::new(),
         }
     }
 }
@@ -3034,6 +3088,9 @@ impl Backend {
         self.recommendation = RecommendationStore::load(&recommendation_path());
         let cache = cache_root();
         migrate_legacy_cache_dirs(&data_dir(), &cache);
+        // Keys switched from 64-bit DefaultHasher to 64-hex SHA-256; old
+        // 16-hex-keyed online cover and lyric cache files can never be reused.
+        cover_cache::purge_legacy_online_keys(&cache.join("covers"), &cache.join("lyrics"));
         self.stream_cache = Some(StreamCache::new(&cache));
         self.favorites = self.persist.favorites.iter().cloned().collect();
         self.restore_queue_from_persist();
@@ -3513,9 +3570,9 @@ impl Backend {
         Ok(())
     }
 
-    fn apply_scan(&mut self, scanned: Vec<ScannedTrack>) {
-        let count = scanned.len();
-        self.library = scanned.into_iter().map(index_scanned).collect();
+    fn apply_scan(&mut self, outcome: ScanOutcome) {
+        let count = outcome.tracks.len();
+        self.library = outcome.tracks.into_iter().map(index_scanned).collect();
         for extra in &self.opened_tracks {
             if !self
                 .library
@@ -3557,6 +3614,44 @@ impl Backend {
         self.page = 0;
         self.hydrate_local_online_covers();
         self.rebuild_view();
+        // Only a complete, non-empty scan proves that the covers no longer in
+        // the library are orphans. Incomplete/failed scans leave every file
+        // alone. The ledger delays removal so pending UI/thumbnail reads finish.
+        if outcome.complete {
+            self.reclaim_embedded_cover_orphans();
+        }
+    }
+
+    /// Reclaim embedded-cover copies that no library track references anymore.
+    /// Only unprefixed hex files are candidates; online originals are governed
+    /// by the online-cover LRU and never touched here.
+    fn reclaim_embedded_cover_orphans(&mut self) {
+        let root = self.cover_orphan_root.clone().unwrap_or_else(covers_root);
+        let mut live_stems: HashSet<String> = HashSet::new();
+        for item in &self.library {
+            if let Some(stem) = item.cover.as_deref().and_then(cover_hash) {
+                live_stems.insert(stem);
+            }
+        }
+        let previous = cover_cache::load_orphan_ledger(&root);
+        let now = now_secs();
+        let (delete, ledger) = cover_cache::plan_embedded_orphans(
+            &root,
+            &live_stems,
+            &previous,
+            now,
+            self.cover_orphan_grace_secs,
+        );
+        for path in delete {
+            if let Some(stem) = cover_hash(&path) {
+                // Derived thumbnails go with their orphaned original.
+                let _ = fs::remove_file(&path);
+                thumb_cache::forget_original(&root.join("thumbs"), &stem);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        cover_cache::save_orphan_ledger(&root, &ledger);
     }
 
     fn refresh_duplicates(&mut self) {
@@ -4672,6 +4767,7 @@ impl Backend {
             let cover = album
                 .cover_path
                 .clone()
+                .filter(|path| path.is_file())
                 .or_else(|| artist_album_cover_path(&album.plugin_id, &album.remote_id));
             self.state.detail_has_cover = cover.is_some();
             self.state.detail_cover = cover
@@ -4680,6 +4776,9 @@ impl Backend {
                 .unwrap_or_else(|| MediaSource::new(""));
             self.state.detail_meta = format!("在线专辑 · {}", album.source_name);
             self.ensure_online_album_songs(&album);
+            if !self.state.detail_has_cover {
+                self.ensure_online_album_cover(&album);
+            }
             let loaded = self.online_album_songs.len() as u64;
             let count = if loaded > 0 { loaded } else { album.song_count };
             self.state.detail_count = if count > 0 {
@@ -4732,6 +4831,9 @@ impl Backend {
         // Kick off the online lookup before composing the snapshot so the
         // loading status and any cached results are shown immediately.
         self.ensure_artist_online(&selected_name);
+        // Missing online covers (for example evicted by the LRU) are fetched
+        // again when the artist page is revisited, at most once per cooldown.
+        self.ensure_artist_missing_covers(&selected_name);
         let mut indices: Vec<usize> = self
             .library
             .iter()
@@ -5068,7 +5170,7 @@ impl Backend {
         }
         if let Some(path) = full {
             self.state.has_cover_full = true;
-            self.state.cover_full = MediaSource::file(&path);
+            self.state.cover_full = cover_full_source(&path);
         } else {
             self.state.has_cover_full = false;
             self.state.cover_full = MediaSource::new("");
@@ -5284,6 +5386,13 @@ impl Backend {
             self.save_recommendation();
         }
         if let Some(index) = self.by_id.get(&track.id).copied() {
+            if self.library[index]
+                .online_cover
+                .as_ref()
+                .is_some_and(|path| !path.is_file())
+            {
+                self.library[index].online_cover = None;
+            }
             let item = &self.library[index];
             let full_cover = original_cover_path(item);
             let local_cover = display_cover(item, THUMB_DETAIL_SIDE).or_else(|| full_cover.clone());
@@ -5294,7 +5403,7 @@ impl Backend {
             }
             if let Some(cover) = full_cover {
                 self.state.has_cover_full = true;
-                self.state.cover_full = MediaSource::file(&cover);
+                self.state.cover_full = cover_full_source(&cover);
             } else {
                 self.state.has_cover_full = false;
                 self.state.cover_full = MediaSource::new("");
@@ -5318,7 +5427,7 @@ impl Backend {
                 self.state.has_cover = true;
                 self.state.cover = cover_media_source(&small);
                 self.state.has_cover_full = true;
-                self.state.cover_full = MediaSource::file(cover);
+                self.state.cover_full = cover_full_source(cover);
                 cover_path = Some(small);
             }
             if !info.meta.is_empty() {
@@ -5332,6 +5441,14 @@ impl Backend {
             } else if !info.lyric_note.is_empty() {
                 self.state.lyric_note = info.lyric_note.clone();
             }
+        }
+        if online_info
+            .as_ref()
+            .is_some_and(|info| info.cover_path.as_ref().is_none_or(|path| !path.is_file()))
+        {
+            // The online-cover LRU may have evicted this track's cover; visiting
+            // it again downloads it in the background and fills the view later.
+            self.ensure_current_online_cover();
         }
         if let Some(info) = &online_info {
             self.state.current_source = info.source_name.clone();
@@ -5390,7 +5507,7 @@ impl Backend {
                     self.state.has_cover = true;
                     self.state.cover = cover_media_source(&small);
                     self.state.has_cover_full = true;
-                    self.state.cover_full = MediaSource::file(&path);
+                    self.state.cover_full = cover_full_source(&path);
                     cover_path = Some(path);
                 }
             }
@@ -5920,6 +6037,8 @@ impl Backend {
         self.artist_online_generation = self.artist_online_generation.wrapping_add(1);
         self.artist_online_requested.clear();
         self.artist_online_failed = false;
+        self.artist_avatar_source = None;
+        self.artist_cover_retry_at.clear();
         self.artist_online_songs.clear();
         self.artist_online_albums.clear();
         self.state.artist_online_tracks.clear();
@@ -5946,6 +6065,7 @@ impl Backend {
         for token in [
             self.online_search_cancel.take(),
             self.artist_online_cancel.take(),
+            self.artist_cover_cancel.take(),
             self.online_album_cancel.take(),
         ]
         .into_iter()
@@ -5987,6 +6107,10 @@ impl Backend {
         }
         self.artist_online_requested = artist.to_string();
         self.artist_online_failed = false;
+        self.artist_avatar_source = None;
+        if let Some(token) = self.artist_cover_cancel.take() {
+            token.cancel();
+        }
         self.artist_online_songs.clear();
         self.artist_online_albums.clear();
         self.state.artist_online_tracks.clear();
@@ -6062,6 +6186,9 @@ impl Backend {
             && outcome.albums.is_empty()
             && (outcome.providers == 0 || !outcome.problems.is_empty());
         self.state.artist_online_status = artist_online_status_text(&outcome);
+        self.artist_avatar_source = outcome.avatar_source.clone();
+        self.artist_cover_retry_at
+            .insert(outcome.artist.clone(), Instant::now());
         if let Some(path) = outcome.avatar.as_ref() {
             self.state.artist_cover = cover_media_source(path);
             self.state.has_artist_cover = true;
@@ -6120,6 +6247,8 @@ impl Backend {
             // Resolve the remote album through its own gateway, then fetch its
             // tracks in the same worker.
             self.state.detail_online_status = "正在加载在线专辑…".into();
+            self.online_album_cover_retry_at
+                .insert(album.id.clone(), Instant::now());
             let placeholder = album.clone();
             let tx = self.online_task_tx.clone();
             let wake = self.wake.clone();
@@ -6278,6 +6407,11 @@ impl Backend {
             Ok((mut album, songs)) => {
                 self.online_album_failed = false;
                 album.id = album_id.to_string();
+                album.cover_path = album.cover_path.take().filter(|path| path.is_file());
+                // The lookup worker downloads the resolved album cover as a
+                // separate phase; do not start a duplicate retry before it lands.
+                self.online_album_cover_retry_at
+                    .insert(album_id.to_string(), Instant::now());
                 self.online_album_info = Some(album);
                 self.apply_online_album_songs(album_id, Ok(songs));
             }
@@ -6299,8 +6433,9 @@ impl Backend {
     /// request never blocks the track list.
     fn apply_online_album_cover(&mut self, album_id: &str, cover_path: PathBuf) {
         let mut changed = false;
+        self.online_album_cover_retry_at.remove(album_id);
         for album in &mut self.artist_online_albums {
-            if album.id == album_id && album.cover_path.is_none() {
+            if album.id == album_id {
                 album.cover_path = Some(cover_path.clone());
                 changed = true;
             }
@@ -6327,6 +6462,334 @@ impl Backend {
                 self.rebuild_view();
             }
         }
+    }
+
+    /// Gateway matching one plugin id, for background cover re-downloads.
+    fn online_gateway_for_plugin(&self, plugin_id: &str) -> Option<OnlineGateway> {
+        let index = self
+            .plugin_runtimes
+            .iter()
+            .position(|runtime| runtime.manifest().id == plugin_id)?;
+        self.gateway_at(index)
+    }
+
+    /// Online originals referenced by the current playback/view. The LRU keeps
+    /// these files even when the cache is over budget.
+    fn protected_online_cover_paths(&self) -> HashSet<PathBuf> {
+        let mut protected = HashSet::new();
+        if self.state.has_current {
+            if let Some(info) = self.online_track_cache.get(&self.state.current_id)
+                && let Some(path) = &info.cover_path
+            {
+                protected.insert(path.clone());
+            }
+            if let Some(&index) = self.by_id.get(&self.state.current_id)
+                && let Some(path) = &self.library[index].online_cover
+            {
+                protected.insert(path.clone());
+            }
+        }
+        if let Some(album) = &self.online_album_info {
+            if let Some(path) = &album.cover_path {
+                protected.insert(path.clone());
+            }
+            if let Some(path) = artist_album_cover_path(&album.plugin_id, &album.remote_id) {
+                protected.insert(path);
+            }
+        }
+        for album in &self.artist_online_albums {
+            if let Some(path) = &album.cover_path {
+                protected.insert(path.clone());
+            }
+            if let Some(path) = artist_album_cover_path(&album.plugin_id, &album.remote_id) {
+                protected.insert(path);
+            }
+        }
+        if !self.state.artist_name.is_empty()
+            && let Some(path) = artist_cover_path(&artist_avatar_cache_key(&self.state.artist_name))
+        {
+            protected.insert(path);
+        }
+        protected
+    }
+
+    /// Drop in-memory cover references whose files were evicted or removed.
+    /// Returns true when any reference changed.
+    fn invalidate_missing_online_cover_refs(&mut self) -> bool {
+        let mut changed = false;
+        for item in &mut self.library {
+            if item
+                .online_cover
+                .as_ref()
+                .is_some_and(|path| !path.is_file())
+            {
+                item.online_cover = None;
+                changed = true;
+            }
+        }
+        for album in &mut self.artist_online_albums {
+            if album
+                .cover_path
+                .as_ref()
+                .is_some_and(|path| !path.is_file())
+            {
+                album.cover_path = None;
+                changed = true;
+            }
+        }
+        if let Some(album) = &mut self.online_album_info
+            && album
+                .cover_path
+                .as_ref()
+                .is_some_and(|path| !path.is_file())
+        {
+            album.cover_path = None;
+            changed = true;
+        }
+        let mut current_cover_lost = false;
+        let current_id = self.state.current_id.clone();
+        for (id, info) in self.online_track_cache.iter_mut() {
+            if info.cover_path.as_ref().is_some_and(|path| !path.is_file()) {
+                info.cover_path = None;
+                changed = true;
+                if self.state.has_current && *id == current_id {
+                    current_cover_lost = true;
+                }
+            }
+        }
+        if current_cover_lost && self.state.current_online {
+            self.state.has_cover = false;
+            self.state.cover = MediaSource::new("");
+            self.state.has_cover_full = false;
+            self.state.cover_full = MediaSource::new("");
+            self.ensure_current_online_cover();
+        }
+        changed
+    }
+
+    /// Enforce the online-cover original budget (separate from thumbnails).
+    /// Runs from wake, throttled so snapshot churn does not scan the directory
+    /// on every event.
+    fn maintain_online_cover_cache(&mut self) {
+        if let Some(last) = self.cover_cache_maintained_at
+            && last.elapsed() < Duration::from_secs(5)
+        {
+            return;
+        }
+        self.cover_cache_maintained_at = Some(Instant::now());
+        let protected = self.protected_online_cover_paths();
+        cover_cache::trim(
+            &covers_root(),
+            cover_cache::online_limit_bytes(),
+            &protected,
+        );
+        if self.invalidate_missing_online_cover_refs() {
+            self.rebuild_view();
+        }
+    }
+
+    /// Re-download the current online track cover when the cache file is gone.
+    fn ensure_current_online_cover(&mut self) {
+        if !self.lua_enabled || !self.state.has_current {
+            return;
+        }
+        let Some(info) = self.online_track_cache.get(&self.state.current_id).cloned() else {
+            return;
+        };
+        if info.cover_path.as_ref().is_some_and(|path| path.is_file()) {
+            return;
+        }
+        if info.song.cover_url.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .online_play_cover_retry_at
+            .get(&info.song.id)
+            .is_some_and(|last| now.duration_since(*last) < COVER_RETRY_COOLDOWN)
+        {
+            return;
+        }
+        let Some(gateway) = self.online_gateway_for_plugin(&info.song.plugin_id) else {
+            return;
+        };
+        self.online_play_cover_retry_at
+            .insert(info.song.id.clone(), now);
+        let song = info.song.clone();
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let _ = thread::Builder::new()
+            .name("lilt-play-cover".into())
+            .spawn(move || {
+                let cancel = CancelToken::new();
+                let cover_path = catch_worker_panic(|| {
+                    let Ok(mut runtime) =
+                        PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+                    else {
+                        return None;
+                    };
+                    online_fetch_cover(&mut runtime, &song, &cancel)
+                })
+                .unwrap_or(None);
+                let track_id = song.id.clone();
+                let _ = tx.send(OnlineTaskResult::PlayCover {
+                    track_id,
+                    cover_path,
+                });
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+    }
+
+    /// Re-download one online album cover after its cached original was evicted.
+    fn ensure_online_album_cover(&mut self, album: &OnlineArtistAlbum) {
+        if !self.lua_enabled || album.cover_url.is_none() || album.remote_id.trim().is_empty() {
+            return;
+        }
+        if album.cover_path.as_ref().is_some_and(|path| path.is_file())
+            || artist_album_cover_path(&album.plugin_id, &album.remote_id).is_some()
+        {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .online_album_cover_retry_at
+            .get(&album.id)
+            .is_some_and(|last| now.duration_since(*last) < COVER_RETRY_COOLDOWN)
+        {
+            return;
+        }
+        let Some(gateway) = self.online_gateway_for_plugin(&album.plugin_id) else {
+            return;
+        };
+        self.online_album_cover_retry_at
+            .insert(album.id.clone(), now);
+        let generation = self.online_album_generation;
+        let album_id = album.id.clone();
+        let mut album = album.clone();
+        album.cover_path = None;
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let _ = thread::Builder::new()
+            .name("lilt-album-cover".into())
+            .spawn(move || {
+                let cancel = CancelToken::new();
+                let cover =
+                    catch_worker_panic(|| download_online_album_cover(&gateway, &album, &cancel))
+                        .unwrap_or(None);
+                if let Some(cover_path) = cover.filter(|path| path.is_file()) {
+                    let _ = tx.send(OnlineTaskResult::AlbumCover {
+                        generation,
+                        album_id,
+                        cover_path,
+                    });
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+            });
+    }
+
+    /// Re-download artist avatar/album covers that were evicted from the LRU
+    /// while the artist page is revisited. Failures retry at most once per
+    /// cooldown interval and otherwise leave the page without covers.
+    fn ensure_artist_missing_covers(&mut self, artist: &str) {
+        if !self.lua_enabled || artist.trim().is_empty() {
+            return;
+        }
+        let avatar_key = artist_avatar_cache_key(artist);
+        let avatar_missing =
+            self.artist_avatar_source.is_some() && artist_cover_path(&avatar_key).is_none();
+        let jobs: Vec<ArtistAlbumCoverJob> = self
+            .artist_online_albums
+            .iter()
+            .filter_map(|album| {
+                let url = album.cover_url.as_ref()?;
+                if album.cover_path.as_ref().is_some_and(|path| path.is_file())
+                    || artist_album_cover_path(&album.plugin_id, &album.remote_id).is_some()
+                {
+                    return None;
+                }
+                Some(ArtistAlbumCoverJob {
+                    album_id: album.id.clone(),
+                    plugin_id: album.plugin_id.clone(),
+                    remote_id: album.remote_id.clone(),
+                    url: url.clone(),
+                })
+            })
+            .collect();
+        if !avatar_missing && jobs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .artist_cover_retry_at
+            .get(artist)
+            .is_some_and(|last| now.duration_since(*last) < COVER_RETRY_COOLDOWN)
+        {
+            return;
+        }
+        let avatar_source = self.artist_avatar_source.clone().filter(|_| avatar_missing);
+        let gateways: Vec<OnlineGateway> = self
+            .search_gateways()
+            .into_iter()
+            .filter(|gateway| {
+                jobs.iter().any(|job| job.plugin_id == gateway.plugin_id)
+                    || avatar_source
+                        .as_ref()
+                        .is_some_and(|(plugin_id, _)| plugin_id == &gateway.plugin_id)
+            })
+            .collect();
+        if gateways.is_empty() {
+            return;
+        }
+        self.artist_cover_retry_at.insert(artist.to_string(), now);
+        if let Some(token) = self.artist_cover_cancel.take() {
+            token.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.artist_cover_cancel = Some(cancel.clone());
+        let generation = self.artist_online_generation;
+        let worker_artist = artist.to_string();
+        let tx = self.online_task_tx.clone();
+        let wake = self.wake.clone();
+        let _ = thread::Builder::new()
+            .name("lilt-artist-covers".into())
+            .spawn(move || {
+                if let Some((plugin_id, url)) = avatar_source {
+                    let avatar = catch_worker_panic(|| {
+                        let gateway = gateways.iter().find(|g| g.plugin_id == plugin_id)?;
+                        let runtime =
+                            PluginRuntime::with_options(&gateway.source, gateway.options.clone())
+                                .ok()?;
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        let bytes = runtime
+                            .download_media(&url, BTreeMap::new(), ARTIST_AVATAR_MAX_BYTES)
+                            .ok()?;
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        save_artist_cover(&avatar_key, &bytes)
+                    })
+                    .unwrap_or(None);
+                    if avatar.is_some() {
+                        let _ = tx.send(OnlineTaskResult::ArtistAvatar {
+                            generation,
+                            artist: worker_artist.clone(),
+                            avatar,
+                        });
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    }
+                }
+                if !jobs.is_empty() {
+                    run_artist_album_cover_worker(&gateways, generation, jobs, &tx, &wake, &cancel);
+                }
+            });
     }
 
     fn hydrate_local_online_covers(&mut self) {
@@ -7001,7 +7464,7 @@ impl Backend {
                     else {
                         continue;
                     };
-                    if album.cover_path.is_none() {
+                    if album.cover_path.as_ref().is_none_or(|path| !path.is_file()) {
                         album.cover_path =
                             artist_album_cover_path(&album.plugin_id, &album.remote_id);
                     }
@@ -7031,6 +7494,25 @@ impl Backend {
                         !self.state.artist_online_albums.is_empty();
                     if self.state.page == Page::Artist || self.state.page == Page::Album {
                         self.rebuild_view();
+                    }
+                }
+            }
+            OnlineTaskResult::ArtistAvatar {
+                generation,
+                artist,
+                avatar,
+            } => {
+                if generation != self.artist_online_generation
+                    || !self.lua_enabled
+                    || self.artist_online_requested != artist
+                {
+                    return;
+                }
+                if let Some(path) = avatar.filter(|path| path.is_file()) {
+                    self.artist_cover_retry_at.remove(&artist);
+                    if self.state.artist_name == artist {
+                        self.state.artist_cover = cover_media_source(&path);
+                        self.state.has_artist_cover = true;
                     }
                 }
             }
@@ -7089,6 +7571,28 @@ impl Backend {
                     return;
                 }
                 self.apply_online_media(outcome);
+            }
+            OnlineTaskResult::PlayCover {
+                track_id,
+                cover_path,
+            } => {
+                if !self.lua_enabled {
+                    return;
+                }
+                let Some(path) = cover_path.map(PathBuf::from).filter(|path| path.is_file()) else {
+                    return;
+                };
+                if let Some(info) = self.online_track_cache.get_mut(&track_id) {
+                    info.cover_path = Some(path.clone());
+                }
+                if self.state.has_current && self.state.current_id == track_id {
+                    let small = small_cover_for_original(&path);
+                    self.state.has_cover = true;
+                    self.state.cover = cover_media_source(&small);
+                    self.state.has_cover_full = true;
+                    self.state.cover_full = cover_full_source(&path);
+                    self.set_palette_for_cover(Some(&path));
+                }
             }
             OnlineTaskResult::Download { track_id, outcome } => {
                 self.state.download_busy = false;
@@ -7637,7 +8141,7 @@ impl Backend {
             self.state.has_cover = true;
             self.state.cover = cover_media_source(&small);
             self.state.has_cover_full = true;
-            self.state.cover_full = MediaSource::file(path);
+            self.state.cover_full = cover_full_source(path);
             self.set_palette_for_cover(Some(path));
         }
         match lyric {
@@ -9642,12 +10146,14 @@ fn pick_online_song(
 }
 
 fn local_media_cache_key(track: &Track) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    track.id.hash(&mut hasher);
-    track.title.hash(&mut hasher);
-    track.artist.hash(&mut hasher);
-    track.duration_ms.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    // Length-prefixed SHA-256: stable across Rust toolchains (DefaultHasher is
+    // explicitly not) and shared by the online cover and online lyric caches.
+    cover_cache::key_from_parts(&[
+        track.id.as_bytes(),
+        track.title.as_bytes(),
+        track.artist.as_bytes(),
+        &track.duration_ms.to_le_bytes(),
+    ])
 }
 
 fn cover_file_extension(data: &[u8]) -> Option<&'static str> {
@@ -9685,20 +10191,27 @@ fn save_cover_file(prefix: &str, key: &str, data: &[u8]) -> Option<PathBuf> {
     let dir = covers_root();
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{prefix}_{key}.{ext}"));
-    let temp = dir.join(format!(
-        ".{prefix}_{key}.{ext}.tmp-{}-{}",
-        std::process::id(),
-        NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed)
-    ));
-    if fs::write(&temp, data).is_err() {
-        let _ = fs::remove_file(&temp);
+    if !write_file_atomic(&path, data) {
         return None;
     }
-    if stream_cache::atomic_replace(&temp, &path).is_err() {
-        let _ = fs::remove_file(&temp);
-        if !path.is_file() {
-            return None;
+    // A cover for the same logical key in a different encoding would shadow
+    // the new file in find_cover_file; keep only the fresh extension.
+    for other_ext in ["jpg", "png", "webp", "gif", "bmp"] {
+        if other_ext == ext {
+            continue;
         }
+        let stale = dir.join(format!("{prefix}_{key}.{other_ext}"));
+        if stale.is_file() {
+            let _ = fs::remove_file(stale);
+        }
+    }
+    if cover_cache::is_online_cover_name(
+        &path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    ) {
+        cover_cache::note_saved(&dir, &path);
     }
     Some(path)
 }
@@ -9712,9 +10225,7 @@ fn save_local_online_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
 }
 
 fn artist_avatar_cache_key(artist: &str) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    lilt_domain::normalize(artist).hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    cover_cache::key_from_parts(&[b"artist", lilt_domain::normalize(artist).as_bytes()])
 }
 
 fn artist_cover_path(key: &str) -> Option<PathBuf> {
@@ -9726,10 +10237,7 @@ fn save_artist_cover(key: &str, data: &[u8]) -> Option<PathBuf> {
 }
 
 fn artist_album_cover_key(plugin_id: &str, remote_id: &str) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    plugin_id.hash(&mut hasher);
-    remote_id.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    cover_cache::key_from_parts(&[b"album", plugin_id.as_bytes(), remote_id.as_bytes()])
 }
 
 fn artist_album_cover_path(plugin_id: &str, remote_id: &str) -> Option<PathBuf> {
@@ -10499,6 +11007,7 @@ fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
     let cover = album
         .cover_path
         .clone()
+        .filter(|path| path.is_file())
         .or_else(|| artist_album_cover_path(&album.plugin_id, &album.remote_id));
     AlbumCard {
         id: album.id.clone(),
@@ -11071,6 +11580,7 @@ fn download_online_album_cover(
     if let Some(cached) = album
         .cover_path
         .clone()
+        .filter(|path| path.is_file())
         .or_else(|| artist_album_cover_path(&album.plugin_id, &album.remote_id))
     {
         return Some(cached);
@@ -11171,6 +11681,7 @@ fn run_artist_online_worker(
     let mut truncated = false;
     let avatar_key = artist_avatar_cache_key(&artist);
     let mut avatar: Option<PathBuf> = None;
+    let mut avatar_source: Option<(String, String)> = None;
     for gateway in gateways {
         if cancel.is_cancelled() {
             break;
@@ -11214,6 +11725,11 @@ fn run_artist_online_worker(
                     if let Some(pick) = pick_online_artist(&value, query) {
                         if avatar_url.is_none() {
                             avatar_url = pick.cover_url;
+                            if avatar.is_none()
+                                && let Some(url) = avatar_url.as_ref()
+                            {
+                                avatar_source = Some((gateway.plugin_id.clone(), url.clone()));
+                            }
                         }
                         if !artist_ids.contains(&pick.id) {
                             artist_ids.push(pick.id);
@@ -11291,6 +11807,7 @@ fn run_artist_online_worker(
         songs,
         albums,
         avatar,
+        avatar_source,
         providers,
         problems,
         truncated,
@@ -11322,6 +11839,7 @@ fn run_artist_flight(
             songs: Vec::new(),
             albums: Vec::new(),
             avatar: None,
+            avatar_source: None,
             providers: 1,
             problems: vec!["在线来源查找后台任务异常终止".into()],
             truncated: false,
@@ -14220,15 +14738,14 @@ fn online_fetch_cover(
         if bytes.is_empty() || cancel.is_cancelled() {
             return None;
         }
-        let cover_dir = covers_root();
-        fs::create_dir_all(&cover_dir).ok()?;
         let safe_id: String = song
             .remote_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
-        let path = cover_dir.join(format!("online_{safe_id}.jpg"));
-        fs::write(&path, bytes).ok()?;
+        // Checked atomic write: validates an existing file, records it in the
+        // online-cover LRU index and drops stale extensions for the same key.
+        let path = save_cover_file("online", &safe_id, &bytes)?;
         if let Some(key) = cover_hash(&path) {
             let _ = generate_cover_thumb(&path, &key, THUMB_DETAIL_SIDE);
         }
@@ -14499,7 +15016,12 @@ fn describe_permissions(permissions: &lilt_lua::Permissions) -> String {
 /// Only served thumbnails or tiny originals reach the UI: a multi-megapixel
 /// embedded cover is never decoded just to paint a grid cell.
 fn effective_cover(item: &IndexedTrack) -> Option<&Path> {
-    item.cover.as_deref().or(item.online_cover.as_deref())
+    // A cached online cover can be evicted by the online-cover LRU while the
+    // library item still holds its old path; never hand a missing file to the UI.
+    item.cover
+        .as_deref()
+        .filter(|path| path.is_file())
+        .or_else(|| item.online_cover.as_deref().filter(|path| path.is_file()))
 }
 
 fn display_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
@@ -14519,8 +15041,18 @@ fn served_thumb_path(cover: &Path, side: u32) -> Option<PathBuf> {
 fn cover_media_source(path: &Path) -> MediaSource {
     match thumb_cache::served_url_for_path(&thumb_root(), path) {
         Some(url) => MediaSource::new(url),
-        None => MediaSource::file(path),
+        None => {
+            cover_cache::touch(&covers_root(), path);
+            MediaSource::file(path)
+        }
     }
+}
+
+/// File URL for a full-size original cover. Online originals are recorded in
+/// the online-cover LRU index when handed to the engine.
+fn cover_full_source(path: &Path) -> MediaSource {
+    cover_cache::touch(&covers_root(), path);
+    MediaSource::file(path)
 }
 
 /// The original artwork file, used by large cover slots (homepage cards,
@@ -15862,10 +16394,11 @@ impl lilt::Engine for Backend {
         self.sync_window_mode();
         self.sync_exit_prompt();
         self.state.window_maximized = native_window::is_maximized();
+        self.maintain_online_cover_cache();
         while let Ok(result) = self.scan_rx.try_recv() {
             self.state.scanning = false;
             match result {
-                Ok(tracks) => self.apply_scan(tracks),
+                Ok(outcome) => self.apply_scan(outcome),
                 Err(error) => {
                     self.state.feedback = error;
                 }
@@ -15943,7 +16476,7 @@ impl lilt::Engine for Backend {
                     self.state.has_cover = true;
                     self.state.cover = cover_media_source(&small);
                     self.state.has_cover_full = true;
-                    self.state.cover_full = MediaSource::file(&cover);
+                    self.state.cover_full = cover_full_source(&cover);
                     self.set_palette_for_cover(Some(&cover));
                 }
             }
@@ -18526,13 +19059,19 @@ fn fill_scanned(
     }
 }
 
-fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
+fn scan_folder(root: &Path) -> Result<ScanOutcome, String> {
     ensure_local_layout(root);
     let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut complete = true;
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(_) => continue,
+            Err(_) => {
+                // A directory that cannot be listed may hide tracks; this scan
+                // no longer proves which cover files are still referenced.
+                complete = false;
+                continue;
+            }
         };
         if !entry.file_type().is_file() {
             continue;
@@ -18548,7 +19087,13 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
         if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
             continue;
         }
-        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let size = match entry.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
         files.push((path.to_path_buf(), ext, size));
     }
     let duplicate_sizes = colliding_sizes(files.iter().map(|(_, _, size)| *size));
@@ -18563,11 +19108,14 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
             .map(|(path, ext, size)| scan_local_file(path, ext, *size, &duplicate_sizes))
             .collect();
         apply_lyrics_folder_sidecars_local(root, &mut tracks);
-        return Ok(tracks);
+        return Ok(ScanOutcome {
+            complete: complete && !tracks.is_empty(),
+            tracks,
+        });
     }
     let chunk_size = files.len().div_ceil(workers);
     let mut parts: Vec<Vec<(usize, ScannedTrack)>> = Vec::new();
-    std::thread::scope(|scope| {
+    let all_workers_joined = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for (chunk_index, chunk) in files.chunks(chunk_size).enumerate() {
             let base = chunk_index * chunk_size;
@@ -18585,17 +19133,26 @@ fn scan_folder(root: &Path) -> Result<Vec<ScannedTrack>, String> {
                     .collect::<Vec<_>>()
             }));
         }
+        let mut all_ok = true;
         for handle in handles {
-            if let Ok(part) = handle.join() {
-                parts.push(part);
+            match handle.join() {
+                Ok(part) => parts.push(part),
+                Err(_) => all_ok = false,
             }
         }
+        all_ok
     });
+    if !all_workers_joined {
+        return Err("扫描媒体库时后台任务异常终止，已保留原有曲库。".into());
+    }
     let mut indexed: Vec<(usize, ScannedTrack)> = parts.into_iter().flatten().collect();
     indexed.sort_by_key(|(index, _)| *index);
     let mut tracks: Vec<ScannedTrack> = indexed.into_iter().map(|(_, track)| track).collect();
     apply_lyrics_folder_sidecars_local(root, &mut tracks);
-    Ok(tracks)
+    Ok(ScanOutcome {
+        complete: complete && !tracks.is_empty(),
+        tracks,
+    })
 }
 
 fn colliding_sizes(sizes: impl Iterator<Item = u64>) -> HashSet<u64> {
@@ -18651,7 +19208,7 @@ fn hash_saf_sha256(url: &str) -> Option<String> {
     hash_reader_sha256(bern::files::open(url).ok()?)
 }
 
-fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
+fn scan_saf_folder(root: &str) -> Result<ScanOutcome, String> {
     let entries = bern::files::walk(root, |entry| {
         if entry.folder {
             return !entry.name.starts_with('.');
@@ -18732,7 +19289,10 @@ fn scan_saf_folder(root: &str) -> Result<Vec<ScannedTrack>, String> {
         }
         tracks.push(scanned);
     }
-    Ok(tracks)
+    Ok(ScanOutcome {
+        complete: !tracks.is_empty(),
+        tracks,
+    })
 }
 
 fn scan_saf_one(url: &str, name: &str, ext: &str, lrc_url: Option<&str>) -> ScannedTrack {
@@ -18970,7 +19530,14 @@ fn materialize_document_to(cache_dir: &Path, url: &str) -> Result<PathBuf, Comma
 static NEXT_TMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 fn write_file_atomic(path: &Path, data: &[u8]) -> bool {
-    if path.is_file() {
+    // Reuse an existing file only when its size and bytes still match what we
+    // would write; a truncated or corrupt cache file is rebuilt instead of
+    // being trusted forever.
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && meta.len() == data.len() as u64
+        && fs::read(path).is_ok_and(|existing| existing == data)
+    {
         return true;
     }
     let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
@@ -18993,13 +19560,13 @@ fn write_file_atomic(path: &Path, data: &[u8]) -> bool {
 }
 
 fn cache_cover(data: &[u8]) -> Option<PathBuf> {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut hasher);
-    let hash = format!("{:016x}", hasher.finish());
+    let hash = cover_cache::sha256_hex(data);
     let ext = if data.starts_with(&[0xFF, 0xD8]) {
         "jpg"
     } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
         "png"
+    } else if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
+        "webp"
     } else if data.starts_with(b"GIF8") {
         "gif"
     } else if data.starts_with(b"BM") {
@@ -20120,7 +20687,9 @@ mod tests {
         let second = dir.join("Song (1).wav");
         write_test_wav(&first);
         fs::copy(&first, &second).unwrap();
-        let scanned = scan_folder(&dir).unwrap();
+        let outcome = scan_folder(&dir).unwrap();
+        assert!(outcome.complete);
+        let scanned = outcome.tracks;
         assert_eq!(scanned.len(), 2);
         assert!(scanned.iter().all(|item| item.file_size > 0));
         assert!(scanned.iter().all(|item| !item.content_hash.is_empty()));
@@ -20195,7 +20764,7 @@ mod tests {
         write_test_wav(&wav);
         fs::write(dir.join("sub").join("Song One.lrc"), "[00:01.00]Hello\n").unwrap();
         let root_url = bern::resources::file_url(&dir);
-        let tracks = scan_saf_folder(&root_url).unwrap();
+        let tracks = scan_saf_folder(&root_url).unwrap().tracks;
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].track.title, "Song One");
         assert_eq!(tracks[0].track.id, bern::resources::file_url(&wav));
@@ -20222,7 +20791,7 @@ mod tests {
         )
         .unwrap();
         let root_url = bern::resources::file_url(&dir);
-        let tracks = scan_saf_folder(&root_url).unwrap();
+        let tracks = scan_saf_folder(&root_url).unwrap().tracks;
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].lyrics.len(), 1);
         assert_eq!(tracks[0].lyrics[0].text, "Hello");
@@ -20294,7 +20863,10 @@ mod tests {
         );
         assert_eq!(backend.state.page, Page::NowPlaying);
 
-        backend.apply_scan(Vec::new());
+        backend.apply_scan(ScanOutcome {
+            tracks: Vec::new(),
+            complete: false,
+        });
         assert_eq!(backend.library.len(), 1);
         assert_eq!(backend.library[0].track.id, path_text);
         let _ = fs::remove_file(&path);
@@ -22627,6 +23199,7 @@ return {
                 cover_path: None,
             }],
             avatar: None,
+            avatar_source: None,
             providers: 1,
             problems: Vec::new(),
             truncated: false,
@@ -22660,6 +23233,7 @@ return {
             songs: Vec::new(),
             albums: Vec::new(),
             avatar: Some(avatar),
+            avatar_source: None,
             providers: 1,
             problems: Vec::new(),
             truncated: false,
@@ -23073,6 +23647,7 @@ return {
             songs: Vec::new(),
             albums: Vec::new(),
             avatar: None,
+            avatar_source: None,
             providers: 1,
             problems: vec!["timeout".into()],
             truncated: false,
@@ -23157,6 +23732,7 @@ return {
             )],
             albums: Vec::new(),
             avatar: None,
+            avatar_source: None,
             providers: 1,
             problems: Vec::new(),
             truncated: false,
@@ -24719,7 +25295,7 @@ return {
         )
         .unwrap();
 
-        let tracks = scan_folder(&dir).unwrap();
+        let tracks = scan_folder(&dir).unwrap().tracks;
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].lyrics.len(), 1);
         assert_eq!(tracks[0].lyrics[0].text, "Hello");
@@ -26580,5 +27156,297 @@ return {
             vec!["Vessels 2.0"]
         );
         assert!(online_album_search_queries("  ", "STARSET").is_empty());
+    }
+
+    #[test]
+    fn cover_and_online_cache_keys_use_stable_sha256() {
+        let track = test_track("local-key-id", "Song Key");
+        let key = local_media_cache_key(&track);
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(key, local_media_cache_key(&track));
+        let mut other = track.clone();
+        other.title = "Song Key 2".into();
+        assert_ne!(key, local_media_cache_key(&other));
+        let avatar = artist_avatar_cache_key("Artist Name");
+        assert_eq!(avatar.len(), 64);
+        assert_eq!(avatar, artist_avatar_cache_key("  artist name  "));
+        let album = artist_album_cover_key("test.plugin", "album-1");
+        assert_eq!(album.len(), 64);
+        assert_ne!(album, artist_album_cover_key("test.plugin", "album-2"));
+        assert_ne!(album, artist_album_cover_key("test.other", "album-1"));
+        let embedded = cache_cover(&[0xFF, 0xD8, 0xFF, 0xD9, 1, 2, 3]).unwrap();
+        let expected = cover_cache::sha256_hex(&[0xFF, 0xD8, 0xFF, 0xD9, 1, 2, 3]);
+        assert_eq!(
+            embedded.file_stem().and_then(|stem| stem.to_str()),
+            Some(expected.as_str())
+        );
+        let _ = fs::remove_file(embedded);
+    }
+
+    #[test]
+    fn corrupt_cover_cache_files_are_rebuilt_instead_of_reused() {
+        let data = [0xFF, 0xD8, 0xFF, 0xD9, 9, 8, 7, 6];
+        let cover = cache_cover(&data).unwrap();
+        assert_eq!(fs::read(&cover).unwrap(), data);
+        // Same path, wrong content: the next cache write must repair it.
+        fs::write(&cover, b"broken").unwrap();
+        let again = cache_cover(&data).unwrap();
+        assert_eq!(again, cover);
+        assert_eq!(fs::read(&again).unwrap(), data);
+        // Same length but different bytes is also treated as corrupt.
+        let mut wrong_same_len = data.to_vec();
+        wrong_same_len[4] = 0;
+        fs::write(&cover, &wrong_same_len).unwrap();
+        assert!(cache_cover(&data).is_some());
+        assert_eq!(fs::read(&cover).unwrap(), data);
+        // write_file_atomic applies the same size/content validation.
+        let direct = std::env::temp_dir().join(format!(
+            "lilt-atomic-check-{}-{}.bin",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::write(&direct, b"xxxx").unwrap();
+        assert!(write_file_atomic(&direct, b"yyyy"));
+        assert_eq!(fs::read(&direct).unwrap(), b"yyyy");
+        fs::write(&direct, b"yy").unwrap();
+        assert!(write_file_atomic(&direct, b"yyyy"));
+        assert_eq!(fs::read(&direct).unwrap(), b"yyyy");
+        let _ = fs::remove_file(&direct);
+        let _ = fs::remove_file(&cover);
+    }
+
+    #[test]
+    fn complete_scans_reclaim_orphaned_embedded_covers_and_incomplete_ones_do_not() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-orphan-gc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let stem_a = "a".repeat(64);
+        let stem_b = "b".repeat(64);
+        let stem_old = "c".repeat(64);
+        let stem_incomplete = "d".repeat(64);
+        let live = root.join(format!("{stem_a}.jpg"));
+        let new_live = root.join(format!("{stem_b}.jpg"));
+        let orphan = root.join(format!("{stem_old}.jpg"));
+        let incomplete_orphan = root.join(format!("{stem_incomplete}.jpg"));
+        let online = root.join("online_keep.jpg");
+        let note = root.join("note.txt");
+        fs::write(&live, b"live").unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
+        // Created only after the earlier complete scans, so it has never been
+        // observed as an orphan by a complete scan before the incomplete one.
+        fs::write(&online, b"online").unwrap();
+        fs::write(&note, b"note").unwrap();
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = false;
+        backend.cover_orphan_root = Some(root.clone());
+        backend.cover_orphan_grace_secs = 0;
+        let mut first = scanned_placeholder("local-1", "Song One", "flac");
+        first.cover = Some(live.clone());
+        let mut second = scanned_placeholder("local-2", "Song Two", "flac");
+        second.cover = Some(live.clone());
+        // Two tracks share the same embedded cover: it stays referenced.
+        backend.apply_scan(ScanOutcome {
+            tracks: vec![first, second],
+            complete: true,
+        });
+        assert!(
+            live.exists(),
+            "shared cover is still referenced by two tracks"
+        );
+        assert!(!orphan.exists(), "unreferenced embedded cover is reclaimed");
+        assert!(
+            online.exists(),
+            "online-prefixed covers are never orphan candidates"
+        );
+        assert!(note.exists(), "non-hex files are never touched");
+        // Removing one reference keeps the shared cover.
+        let mut shared_again = scanned_placeholder("local-2", "Song Two", "flac");
+        shared_again.cover = Some(live.clone());
+        backend.apply_scan(ScanOutcome {
+            tracks: vec![shared_again],
+            complete: true,
+        });
+        assert!(live.exists());
+        // An incomplete scan never reclaims, even when nothing references a file.
+        fs::write(&incomplete_orphan, b"incomplete").unwrap();
+        backend.apply_scan(ScanOutcome {
+            tracks: vec![scanned_placeholder("local-3", "Song Three", "flac")],
+            complete: false,
+        });
+        assert!(live.exists());
+        assert!(
+            incomplete_orphan.exists(),
+            "incomplete scans leave orphans alone"
+        );
+        // The last reference disappearing makes the cover an orphan.
+        fs::write(&new_live, b"new").unwrap();
+        let mut other = scanned_placeholder("local-4", "Song Four", "flac");
+        other.cover = Some(new_live.clone());
+        backend.apply_scan(ScanOutcome {
+            tracks: vec![other],
+            complete: true,
+        });
+        assert!(
+            !live.exists(),
+            "cover with no remaining reference is reclaimed"
+        );
+        assert!(new_live.exists());
+        assert!(online.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_or_missing_folders_do_not_report_a_complete_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-empty-scan-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let empty = scan_folder(&dir).unwrap();
+        assert!(empty.tracks.is_empty());
+        assert!(
+            !empty.complete,
+            "an empty folder must not trigger orphan cleanup"
+        );
+        let missing = scan_folder(&dir.join("missing-subdir")).unwrap();
+        assert!(missing.tracks.is_empty());
+        assert!(
+            !missing.complete,
+            "an unreadable/missing root is not a complete scan"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_online_cover_refs_are_cleared_and_existing_ones_survive() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-online-cover-evict-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.jpg");
+        fs::write(&existing, b"cover").unwrap();
+        let missing = dir.join("missing.jpg");
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = false;
+        let mut item = test_indexed(test_track("local-1", "Song"));
+        item.online_cover = Some(missing.clone());
+        backend.library.push(item);
+        backend.by_id.insert("local-1".into(), 0);
+        let album = OnlineArtistAlbum {
+            id: "p:album:a".into(),
+            remote_id: "a".into(),
+            plugin_id: "p".into(),
+            source_name: "P".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            song_count: 1,
+            cover_url: Some("https://example.test/a.jpg".into()),
+            cover_path: Some(missing.clone()),
+        };
+        backend.artist_online_albums = vec![album.clone()];
+        backend.online_album_info = Some(OnlineArtistAlbum {
+            cover_path: Some(existing.clone()),
+            ..album.clone()
+        });
+        let card = online_album_card(&backend.artist_online_albums[0]);
+        assert!(!card.has_cover, "an evicted album cover path is not shown");
+        let song = test_online_song("p", "P", "s1", "Song", "Artist", "Album");
+        backend.online_track_cache.insert(
+            "online-1".into(),
+            OnlineTrackInfo {
+                meta: String::new(),
+                cover_path: Some(missing.clone()),
+                lyric: None,
+                lyric_note: String::new(),
+                song,
+                source_name: "P".into(),
+                actual_quality: "high".into(),
+            },
+        );
+        backend.state.has_current = true;
+        backend.state.current_id = "online-1".into();
+        backend.state.current_online = true;
+        backend.state.has_cover = true;
+        assert!(backend.invalidate_missing_online_cover_refs());
+        assert!(backend.library[0].online_cover.is_none());
+        assert!(backend.artist_online_albums[0].cover_path.is_none());
+        assert_eq!(
+            backend
+                .online_album_info
+                .as_ref()
+                .unwrap()
+                .cover_path
+                .as_deref(),
+            Some(existing.as_path()),
+            "a still-present cover reference is kept"
+        );
+        assert!(
+            backend
+                .online_track_cache
+                .get("online-1")
+                .unwrap()
+                .cover_path
+                .is_none()
+        );
+        assert!(!backend.state.has_cover);
+        // Protected paths include the current track, detail and artist covers.
+        backend.library[0].online_cover = Some(existing.clone());
+        backend.state.current_id = "local-1".into();
+        backend.state.current_online = false;
+        let protected = backend.protected_online_cover_paths();
+        assert!(protected.contains(&existing));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_online_album_cover_triggers_one_retry_attempt_and_degrades_offline() {
+        let entry = r#"return { call = function() error("offline") end }"#;
+        let (gateway, dir, _source) = test_online_gateway("cover_retry", entry);
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend
+            .plugin_runtimes
+            .push(PluginRuntime::with_options(&gateway.source, gateway.options.clone()).unwrap());
+        let album = OnlineArtistAlbum {
+            id: "test.cover_retry:album:a1".into(),
+            remote_id: "a1".into(),
+            plugin_id: "test.cover_retry".into(),
+            source_name: "Gateway cover_retry".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            song_count: 1,
+            cover_url: Some("https://127.0.0.1:9/cover.jpg".into()),
+            cover_path: None,
+        };
+        backend.ensure_online_album_cover(&album);
+        let first = backend
+            .online_album_cover_retry_at
+            .get(&album.id)
+            .copied()
+            .expect("missing cover starts a download attempt");
+        // A second rebuild within the cooldown must not spawn another attempt.
+        backend.ensure_online_album_cover(&album);
+        assert_eq!(
+            backend.online_album_cover_retry_at.get(&album.id).copied(),
+            Some(first)
+        );
+        // The offline download fails quietly; no cover path is invented.
+        thread::sleep(Duration::from_millis(80));
+        assert!(backend.state.detail_cover.file_name().is_none());
+        assert!(album.cover_path.is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 }
