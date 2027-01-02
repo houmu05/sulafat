@@ -158,6 +158,20 @@ pub mod lilt {
         Gb4,
     }
 
+    /// Disk quota for generated cover thumbnails (384/768 px). The memory
+    /// cache and eviction watermarks stay internal.
+    #[value]
+    pub enum ThumbCacheLimit {
+        #[label(tr! { "zh-Hans" => "32 MB", "en" => "32 MB" })]
+        Mb32,
+        #[label(tr! { "zh-Hans" => "64 MB", "en" => "64 MB" })]
+        Mb64,
+        #[label(tr! { "zh-Hans" => "128 MB", "en" => "128 MB" })]
+        Mb128,
+        #[label(tr! { "zh-Hans" => "256 MB", "en" => "256 MB" })]
+        Mb256,
+    }
+
     /// One row of the local library.
     #[value]
     pub struct TrackRow {
@@ -718,6 +732,8 @@ pub mod lilt {
         pub online_quality: OnlineQuality,
         /// Storage quota for online cache/download staging.
         pub cache_limit: CacheLimit,
+        /// Disk quota for generated cover thumbnails.
+        pub thumb_cache_limit: ThumbCacheLimit,
         /// Human-readable current stream cache usage and quota.
         #[content]
         pub cache_usage: String,
@@ -937,6 +953,8 @@ pub mod lilt {
         fn set_online_quality(&mut self, quality: OnlineQuality) -> Result<(), CommandError>;
         /// Change the online stream cache storage quota.
         fn set_cache_limit(&mut self, limit: CacheLimit) -> Result<(), CommandError>;
+        /// Change the disk quota for generated cover thumbnails.
+        fn set_thumb_cache_limit(&mut self, limit: ThumbCacheLimit) -> Result<(), CommandError>;
         /// Delete unleased entries from the online stream cache.
         fn clear_stream_cache(&mut self) -> Result<(), CommandError>;
         /// Choose the Android SAF folder used for downloads and log exports.

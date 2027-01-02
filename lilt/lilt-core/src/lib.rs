@@ -13,7 +13,7 @@ use bern::now_playing::{Command as NowPlayingCommand, NowPlaying};
 use lilt_backend::{Backend, BackendEvent};
 use lilt_protocol::lilt::{
     self, Appearance, CacheLimit, ConsoleTab, LibraryTab, OnlineQuality, Page, PlaybackMode,
-    SearchTab, SettingsSection, Snapshot, SortKey,
+    SearchTab, SettingsSection, Snapshot, SortKey, ThumbCacheLimit,
 };
 use std::io::Read;
 use std::sync::Arc;
@@ -315,6 +315,7 @@ delegate_commands! {
     fn cancel_exit_prompt();
     fn set_online_quality(quality: OnlineQuality);
     fn set_cache_limit(limit: CacheLimit);
+    fn set_thumb_cache_limit(limit: ThumbCacheLimit);
     fn clear_stream_cache();
     fn set_download_folder(folder: MediaSource);
     fn clear_download_folder();

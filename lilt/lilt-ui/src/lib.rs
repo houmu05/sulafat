@@ -5242,6 +5242,15 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                                 Spacer
                             }
                         }
+                        Column(gap: 8) {
+                            Text(content: tr! { "zh-Hans" => "封面缩略图缓存", "en" => "Cover thumbnail cache" }, style: body, bold: true)
+                            Text(content: tr! { "zh-Hans" => "列表与详情中的封面缩略图保存在本机，超出上限后按最近使用时间自动清理；原图封面不受影响。", "en" => "Cover thumbnails for lists and details are stored on this device. Least-recently-used thumbnails are removed above the limit; original covers are not affected." }, style: caption, emphasis: secondary)
+                            Row(gap: 8, align: center) {
+                                Text(content: tr! { "zh-Hans" => "缩略图缓存上限", "en" => "Thumbnail cache quota" }, style: caption, emphasis: secondary)
+                                Spacer
+                                Picker(id: settings_thumb_cache_limit, label: tr! { "zh-Hans" => "缩略图缓存上限", "en" => "Thumbnail cache quota" }, selected: app.thumb_cache_limit, style: chips, shape: capsule, label_hidden: true) => app.set_thumb_cache_limit(app.thumb_cache_limit)
+                            }
+                        }
                         Text(content: app.feedback, style: caption, emphasis: secondary)
                         Row(gap: 8, align: center) {
                             Button(id: settings_go_library, label: tr! { "zh-Hans" => "查看曲库", "en" => "Open library" }, icon: "music.note.list") => app.go(Page::Library)

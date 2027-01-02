@@ -18,7 +18,7 @@ use lilt_protocol::lilt::{
     ConsoleTab, DuplicateRow, LibraryTab, LyricLine, OnlineQuality, OnlineTrackRow, Page,
     PlaybackMode, PlaylistRow, PluginRow, PluginUpdateRow, QueueRow, RecommendedAlbumRow,
     RemotePlaylistRow, RemotePlaylistSourceRow, SearchTab, SettingsSection, Snapshot, SortKey,
-    SourceRow, StorePluginRow, TrackRow,
+    SourceRow, StorePluginRow, ThumbCacheLimit, TrackRow,
 };
 use recommendation::{
     AlbumCandidate, QueueSignals, RecommendationCategory, RecommendationStore, artist_key,
@@ -46,6 +46,7 @@ mod online_search;
 mod plugin_versions;
 mod recommendation;
 mod stream_cache;
+mod thumb_cache;
 mod trash;
 mod update;
 
@@ -53,7 +54,6 @@ const PAGE_SIZE: usize = 50;
 const QUEUE_PAGE_SIZE: usize = 50;
 const THUMB_GRID_SIDE: u32 = 384;
 const THUMB_DETAIL_SIDE: u32 = 768;
-const THUMB_WORKERS: usize = 2;
 const MAX_ALBUM_CARDS: usize = 12;
 const LIBRARY_CARD_PAGE_SIZE: usize = 30;
 const MAX_SEARCH_CARDS: usize = 12;
@@ -91,6 +91,15 @@ const ARTIST_LINK_HINTS_MAX: usize = 3;
 /// Maximum bytes downloaded for a cached artist avatar.
 const ARTIST_AVATAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 const ARTIST_ALBUM_COVER_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Decode workers stay within a small fixed range: enough parallelism for
+/// grids without flooding memory/CPU on phones.
+fn thumb_decode_workers() -> usize {
+    thread::available_parallelism()
+        .map(|cores| cores.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
 #[cfg(not(test))]
 const ARTIST_ONLINE_PAGE_DELAY_MS: u64 = 200;
 #[cfg(test)]
@@ -884,6 +893,9 @@ struct Persist {
     /// Online stream cache quota in MiB; missing keeps the platform default.
     #[serde(default)]
     cache_limit_mb: Option<u64>,
+    /// Disk quota for generated cover thumbnails in MiB; missing keeps 64.
+    #[serde(default)]
+    thumb_cache_limit_mb: Option<u64>,
     /// Android SAF tree used for downloads and diagnostic exports.
     #[serde(default)]
     download_folder: Option<String>,
@@ -1042,7 +1054,9 @@ impl ThumbPlan {
         };
         let dedupe_key = format!("{key}@{side}");
         self.active.insert(dedupe_key);
-        if !thumb_file_exists(&key, side) {
+        // Serving a cached thumbnail refreshes its LRU timestamp; a missing
+        // one (never generated or already evicted) is queued for regeneration.
+        if served_thumb_path(cover, side).is_none() {
             self.jobs.push((key, cover.to_path_buf(), side, priority));
         }
     }
@@ -1291,10 +1305,10 @@ fn resolve_cache_root(
     data.join("cache")
 }
 
-/// Root for regenerable data (online stream cache, spool, SAF materialization).
-/// On Android this is the app cache directory, which the system backup and
-/// device transfer exclude; `LILT_DATA_DIR` keeps isolated instances inside
-/// their redirected directory.
+/// Root for regenerable data (online stream cache, spool, SAF materialization,
+/// cover artwork and online lyric matches). On Android this is the app cache
+/// directory, which the system backup and device transfer exclude;
+/// `LILT_DATA_DIR` keeps isolated instances inside their redirected directory.
 fn cache_root() -> PathBuf {
     // Unit tests must never touch the platform cache either: they run with
     // the per-process test data directory below, so keep the cache inside it.
@@ -1305,8 +1319,20 @@ fn cache_root() -> PathBuf {
     resolve_cache_root(&data_dir(), data_override, bern::storage::cache_dir())
 }
 
-fn migrate_legacy_stream_dirs(data: &Path, cache: &Path) {
-    for name in ["streams", "spool"] {
+fn covers_root() -> PathBuf {
+    cache_root().join("covers")
+}
+
+fn lyrics_cache_root() -> PathBuf {
+    cache_root().join("lyrics")
+}
+
+fn migrate_legacy_cache_dirs(data: &Path, cache: &Path) {
+    // Every one of these directories is regenerable cache: streams/spool are
+    // refetched, cover copies are re-extracted or downloaded, and online lyric
+    // matches are looked up again. Leaving them in the data directory made
+    // device backups carry them, so drop the old copies once.
+    for name in ["streams", "spool", "covers", "lyrics"] {
         let legacy = data.join(name);
         let target = cache.join(name);
         if legacy != target {
@@ -2253,6 +2279,28 @@ fn default_cache_limit() -> CacheLimit {
     }
 }
 
+fn thumb_cache_limit_mb(limit: &ThumbCacheLimit) -> u64 {
+    match limit {
+        ThumbCacheLimit::Mb32 => 32,
+        ThumbCacheLimit::Mb64 => 64,
+        ThumbCacheLimit::Mb128 => 128,
+        ThumbCacheLimit::Mb256 => 256,
+    }
+}
+
+fn thumb_cache_limit_from_mb(mb: u64) -> ThumbCacheLimit {
+    match mb {
+        0..=32 => ThumbCacheLimit::Mb32,
+        33..=64 => ThumbCacheLimit::Mb64,
+        65..=128 => ThumbCacheLimit::Mb128,
+        _ => ThumbCacheLimit::Mb256,
+    }
+}
+
+fn default_thumb_cache_limit() -> ThumbCacheLimit {
+    ThumbCacheLimit::Mb64
+}
+
 fn appearance_from_key(key: &str) -> Appearance {
     match key {
         "light" => Appearance::Light,
@@ -2611,6 +2659,7 @@ impl Default for Backend {
                 tray_supported: !cfg!(target_os = "android"),
                 online_quality: OnlineQuality::Exhigh,
                 cache_limit: CacheLimit::Mb512,
+                thumb_cache_limit: ThumbCacheLimit::Mb64,
                 cache_usage: String::new(),
                 download_folder_label: String::new(),
                 allow_fake_ip: false,
@@ -2984,7 +3033,7 @@ impl Backend {
         self.persist = load_persist();
         self.recommendation = RecommendationStore::load(&recommendation_path());
         let cache = cache_root();
-        migrate_legacy_stream_dirs(&data_dir(), &cache);
+        migrate_legacy_cache_dirs(&data_dir(), &cache);
         self.stream_cache = Some(StreamCache::new(&cache));
         self.favorites = self.persist.favorites.iter().cloned().collect();
         self.restore_queue_from_persist();
@@ -3043,6 +3092,13 @@ impl Backend {
             cache.set_limit_bytes(cache_limit_mb(&cache_limit) * 1024 * 1024);
         }
         self.state.cache_limit = cache_limit;
+        let thumb_limit = self
+            .persist
+            .thumb_cache_limit_mb
+            .map(thumb_cache_limit_from_mb)
+            .unwrap_or_else(default_thumb_cache_limit);
+        thumb_cache::set_limit_bytes(thumb_cache_limit_mb(&thumb_limit) * 1024 * 1024);
+        self.state.thumb_cache_limit = thumb_limit;
         self.state.download_folder_label = self
             .persist
             .download_folder
@@ -3842,7 +3898,7 @@ impl Backend {
                 let has_cover = cover_index.is_some();
                 let cover = cover_index
                     .and_then(|i| full_or_thumb_cover(&self.library[i], THUMB_GRID_SIDE))
-                    .map(|path| MediaSource::file(&path))
+                    .map(|path| cover_media_source(&path))
                     .unwrap_or_else(|| MediaSource::new(""));
                 let sort_key = format!("{} {}", first.fields.album_sort, first.fields.artist_sort);
                 let id = album_key(&title, &artist);
@@ -3922,7 +3978,7 @@ impl Backend {
             let has_cover = cover_index.is_some();
             let cover = cover_index
                 .and_then(|i| display_cover(&self.library[i], THUMB_GRID_SIDE))
-                .map(|path| MediaSource::file(&path))
+                .map(|path| cover_media_source(&path))
                 .unwrap_or_else(|| MediaSource::new(""));
             let sort_key = search_fields(&name, "", "").artist_sort;
             entries.push((
@@ -4225,7 +4281,7 @@ impl Backend {
             );
             self.state.has_hero_cover = hero_cover.is_some();
             self.state.hero_cover = hero_cover
-                .map(|path| MediaSource::file(&path))
+                .map(|path| cover_media_source(&path))
                 .unwrap_or_else(|| MediaSource::new(""));
         } else {
             self.state.hero_album.clear();
@@ -4567,7 +4623,7 @@ impl Backend {
                 .find_map(|track| full_or_thumb_cover(&self.library[track], THUMB_DETAIL_SIDE));
             self.state.detail_has_cover = detail_cover.is_some();
             self.state.detail_cover = detail_cover
-                .map(|path| MediaSource::file(&path))
+                .map(|path| cover_media_source(&path))
                 .unwrap_or_else(|| MediaSource::new(""));
             let mut plan = ThumbPlan::new();
             self.add_current_to_thumb_plan(&mut plan);
@@ -4620,7 +4676,7 @@ impl Backend {
             self.state.detail_has_cover = cover.is_some();
             self.state.detail_cover = cover
                 .as_ref()
-                .map(MediaSource::file)
+                .map(|path| cover_media_source(path))
                 .unwrap_or_else(|| MediaSource::new(""));
             self.state.detail_meta = format!("在线专辑 · {}", album.source_name);
             self.ensure_online_album_songs(&album);
@@ -4701,7 +4757,7 @@ impl Backend {
                 .find_map(|index| display_cover(&self.library[index], THUMB_GRID_SIDE))
         });
         if let Some(path) = avatar {
-            self.state.artist_cover = MediaSource::file(&path);
+            self.state.artist_cover = cover_media_source(&path);
             self.state.has_artist_cover = true;
         }
         let local_meta = if indices.is_empty() {
@@ -4937,11 +4993,22 @@ impl Backend {
     // -----------------------------------------------------------------------
 
     fn start_thumb_workers(&mut self) {
+        // `Image` views receive generated thumbnails through the in-memory
+        // cache URL scheme; install it before any snapshot can reference one.
+        thumb_cache::install_served(thumb_root());
+        // Reclaim leftovers from previous runs (or from a lowered limit) on a
+        // background thread so startup is not blocked by cache maintenance.
+        let trim_root = thumb_root();
+        let _ = thread::Builder::new()
+            .name("lilt-thumb-trim".into())
+            .spawn(move || {
+                thumb_cache::trim(&trim_root, thumb_cache::limit_bytes());
+            });
         let queue = Arc::new(ThumbQueue::default());
         let (tx, rx) = mpsc::channel::<ThumbDone>();
         self.thumb_rx = rx;
         let wake = self.wake.clone();
-        for worker in 0..THUMB_WORKERS {
+        for worker in 0..thumb_decode_workers() {
             let queue = Arc::clone(&queue);
             let tx = tx.clone();
             let wake = wake.clone();
@@ -4996,7 +5063,7 @@ impl Backend {
         let cover = display_cover(item, THUMB_DETAIL_SIDE).or_else(|| full.clone());
         if let Some(path) = cover {
             self.state.has_cover = true;
-            self.state.cover = MediaSource::file(&path);
+            self.state.cover = cover_media_source(&path);
             self.set_palette_for_cover(Some(&path));
         }
         if let Some(path) = full {
@@ -5222,7 +5289,7 @@ impl Backend {
             let local_cover = display_cover(item, THUMB_DETAIL_SIDE).or_else(|| full_cover.clone());
             if let Some(cover) = local_cover {
                 self.state.has_cover = true;
-                self.state.cover = MediaSource::file(&cover);
+                self.state.cover = cover_media_source(&cover);
                 cover_path = Some(cover);
             }
             if let Some(cover) = full_cover {
@@ -5249,7 +5316,7 @@ impl Backend {
             {
                 let small = small_cover_for_original(cover);
                 self.state.has_cover = true;
-                self.state.cover = MediaSource::file(&small);
+                self.state.cover = cover_media_source(&small);
                 self.state.has_cover_full = true;
                 self.state.cover_full = MediaSource::file(cover);
                 cover_path = Some(small);
@@ -5321,7 +5388,7 @@ impl Backend {
                 {
                     let small = small_cover_for_original(&path);
                     self.state.has_cover = true;
-                    self.state.cover = MediaSource::file(&small);
+                    self.state.cover = cover_media_source(&small);
                     self.state.has_cover_full = true;
                     self.state.cover_full = MediaSource::file(&path);
                     cover_path = Some(path);
@@ -5996,7 +6063,7 @@ impl Backend {
             && (outcome.providers == 0 || !outcome.problems.is_empty());
         self.state.artist_online_status = artist_online_status_text(&outcome);
         if let Some(path) = outcome.avatar.as_ref() {
-            self.state.artist_cover = MediaSource::file(path);
+            self.state.artist_cover = cover_media_source(path);
             self.state.has_artist_cover = true;
         }
         self.artist_online_songs = outcome.songs;
@@ -6246,7 +6313,7 @@ impl Backend {
             info.cover_path = Some(cover_path.clone());
         }
         if self.state.page == Page::Album && self.state.detail_id == album_id {
-            self.state.detail_cover = MediaSource::file(&cover_path);
+            self.state.detail_cover = cover_media_source(&cover_path);
             self.state.detail_has_cover = true;
         }
         if changed {
@@ -6950,7 +7017,7 @@ impl Backend {
                         info.cover_path = Some(path.clone());
                     }
                     if self.state.page == Page::Album && self.state.detail_id == album_id {
-                        self.state.detail_cover = MediaSource::file(&path);
+                        self.state.detail_cover = cover_media_source(&path);
                         self.state.detail_has_cover = true;
                     }
                 }
@@ -7568,7 +7635,7 @@ impl Backend {
         {
             let small = small_cover_for_original(path);
             self.state.has_cover = true;
-            self.state.cover = MediaSource::file(&small);
+            self.state.cover = cover_media_source(&small);
             self.state.has_cover_full = true;
             self.state.cover_full = MediaSource::file(path);
             self.set_palette_for_cover(Some(path));
@@ -9600,7 +9667,7 @@ fn cover_file_extension(data: &[u8]) -> Option<&'static str> {
 }
 
 fn find_cover_file(prefix: &str, key: &str) -> Option<PathBuf> {
-    let dir = data_dir().join("covers");
+    let dir = covers_root();
     for ext in ["jpg", "png", "webp", "gif", "bmp"] {
         let path = dir.join(format!("{prefix}_{key}.{ext}"));
         if path.is_file() {
@@ -9615,7 +9682,7 @@ fn save_cover_file(prefix: &str, key: &str, data: &[u8]) -> Option<PathBuf> {
         return None;
     }
     let ext = cover_file_extension(data)?;
-    let dir = data_dir().join("covers");
+    let dir = covers_root();
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{prefix}_{key}.{ext}"));
     let temp = dir.join(format!(
@@ -9681,9 +9748,7 @@ fn save_artist_album_cover(plugin_id: &str, remote_id: &str, data: &[u8]) -> Opt
 }
 
 fn local_online_lyric_path(key: &str) -> PathBuf {
-    data_dir()
-        .join("lyrics")
-        .join(format!("online_local_{key}.json"))
+    lyrics_cache_root().join(format!("online_local_{key}.json"))
 }
 
 fn load_local_online_lyric(key: &str) -> Option<OnlineLyric> {
@@ -10446,7 +10511,7 @@ fn online_album_card(album: &OnlineArtistAlbum) -> AlbumCard {
         },
         cover: cover
             .as_ref()
-            .map(MediaSource::file)
+            .map(|path| cover_media_source(path))
             .unwrap_or_else(|| MediaSource::new("")),
         has_cover: cover.is_some(),
         online: true,
@@ -14155,7 +14220,7 @@ fn online_fetch_cover(
         if bytes.is_empty() || cancel.is_cancelled() {
             return None;
         }
-        let cover_dir = data_dir().join("covers");
+        let cover_dir = covers_root();
         fs::create_dir_all(&cover_dir).ok()?;
         let safe_id: String = song
             .remote_id
@@ -14439,8 +14504,23 @@ fn effective_cover(item: &IndexedTrack) -> Option<&Path> {
 
 fn display_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
     let cover = effective_cover(item)?;
-    let thumb = thumb_path_for(cover, side)?;
-    thumb.is_file().then_some(thumb)
+    served_thumb_path(cover, side)
+}
+
+/// The generated thumbnail for `cover` when it exists; serving it refreshes
+/// its LRU timestamp so recently visible artwork is evicted last.
+fn served_thumb_path(cover: &Path, side: u32) -> Option<PathBuf> {
+    thumb_cache::serve(&thumb_path_for(cover, side)?)
+}
+
+/// Convert a cover path for the UI. Generated thumbnails are served from the
+/// in-memory thumbnail cache through the `lilt-thumb:` scheme; originals and
+/// online covers stay file URLs.
+fn cover_media_source(path: &Path) -> MediaSource {
+    match thumb_cache::served_url_for_path(&thumb_root(), path) {
+        Some(url) => MediaSource::new(url),
+        None => MediaSource::file(path),
+    }
 }
 
 /// The original artwork file, used by large cover slots (homepage cards,
@@ -14459,9 +14539,7 @@ fn full_or_thumb_cover(item: &IndexedTrack, side: u32) -> Option<PathBuf> {
 /// The thumbnail for a cover that is only known by its file path (online
 /// tracks); fall back to the original until the thumbnail is generated.
 fn small_cover_for_original(path: &Path) -> PathBuf {
-    thumb_path_for(path, THUMB_DETAIL_SIDE)
-        .filter(|thumb| thumb.is_file())
-        .unwrap_or_else(|| path.to_path_buf())
+    served_thumb_path(path, THUMB_DETAIL_SIDE).unwrap_or_else(|| path.to_path_buf())
 }
 
 struct AlbumCluster {
@@ -15863,7 +15941,7 @@ impl lilt::Engine for Backend {
                 if is_current && !self.state.has_cover {
                     let small = small_cover_for_original(&cover);
                     self.state.has_cover = true;
-                    self.state.cover = MediaSource::file(&small);
+                    self.state.cover = cover_media_source(&small);
                     self.state.has_cover_full = true;
                     self.state.cover_full = MediaSource::file(&cover);
                     self.set_palette_for_cover(Some(&cover));
@@ -16133,6 +16211,25 @@ impl lilt::Commands for Backend {
         }
         self.refresh_cache_state();
         self.state.feedback = format!("在线缓存上限已设为 {} MB", mb);
+        Ok(())
+    }
+
+    fn set_thumb_cache_limit(&mut self, limit: ThumbCacheLimit) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let mb = thumb_cache_limit_mb(&limit);
+        self.state.thumb_cache_limit = limit;
+        if self.persist.thumb_cache_limit_mb != Some(mb) {
+            self.persist.thumb_cache_limit_mb = Some(mb);
+            self.save_persist();
+        }
+        thumb_cache::set_limit_bytes(mb * 1024 * 1024);
+        let root = thumb_root();
+        let _ = thread::Builder::new()
+            .name("lilt-thumb-trim".into())
+            .spawn(move || {
+                thumb_cache::trim(&root, thumb_cache::limit_bytes());
+            });
+        self.state.feedback = format!("缩略图缓存上限已设为 {} MB", mb);
         Ok(())
     }
 
@@ -18910,7 +19007,7 @@ fn cache_cover(data: &[u8]) -> Option<PathBuf> {
     } else {
         return None;
     };
-    let dir = data_dir().join("covers");
+    let dir = covers_root();
     if fs::create_dir_all(&dir).is_err() {
         return None;
     }
@@ -18929,21 +19026,21 @@ fn cover_hash(cover: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+fn thumb_root() -> PathBuf {
+    covers_root().join("thumbs")
+}
+
 fn thumb_path_for(cover: &Path, side: u32) -> Option<PathBuf> {
     let key = cover_hash(cover)?;
     Some(
-        data_dir()
-            .join("covers")
-            .join("thumbs")
+        thumb_root()
             .join(side.to_string())
             .join(format!("{key}.png")),
     )
 }
 
 fn thumb_file_exists(key: &str, side: u32) -> bool {
-    data_dir()
-        .join("covers")
-        .join("thumbs")
+    thumb_root()
         .join(side.to_string())
         .join(format!("{key}.png"))
         .is_file()
@@ -18963,9 +19060,7 @@ fn encode_png_rgb(width: usize, height: usize, pixels: &[u8]) -> Option<Vec<u8>>
 /// Background worker entry: decode one original cover and persist one tier
 /// (`384` for grid cards, `768` for detail/now-playing) as a PNG file.
 fn generate_cover_thumb(cover_path: &Path, key: &str, side: u32) -> bool {
-    let path = data_dir()
-        .join("covers")
-        .join("thumbs")
+    let path = thumb_root()
         .join(side.to_string())
         .join(format!("{key}.png"));
     if path.is_file() {
@@ -19000,7 +19095,14 @@ fn generate_cover_thumb(cover_path: &Path, key: &str, side: u32) -> bool {
     let Some(encoded) = encode_png_rgb(out_w, out_h, &resized) else {
         return false;
     };
-    write_file_atomic(&path, &encoded)
+    let written = write_file_atomic(&path, &encoded);
+    if written {
+        // Keep the freshly encoded bytes in memory for the first UI request,
+        // then enforce the disk policy (trigger 3/4, target 5/8 of capacity).
+        thumb_cache::remember(side, key, encoded);
+        thumb_cache::trim(&thumb_root(), thumb_cache::limit_bytes());
+    }
+    written
 }
 
 fn resize_rgb(src: &[u8], sw: usize, sh: usize, max_side: usize) -> (usize, usize, Vec<u8>) {
@@ -21522,6 +21624,72 @@ mod tests {
         item.online_cover = Some(dir.join("missing.jpg"));
         assert_eq!(original_cover_path(&item), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serving_and_planning_a_thumbnail_refreshes_its_lru_timestamp() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let key = format!("lru-thumb-{}-{nanos}", std::process::id());
+        let covers = covers_root();
+        let thumb_dir = thumb_root().join(THUMB_GRID_SIDE.to_string());
+        fs::create_dir_all(&covers).unwrap();
+        fs::create_dir_all(&thumb_dir).unwrap();
+        let cover = covers.join(format!("{key}.jpg"));
+        let thumb = thumb_dir.join(format!("{key}.png"));
+        fs::write(&cover, b"jpeg").unwrap();
+        fs::write(&thumb, b"png").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&thumb)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let mut item = test_indexed(test_track(&key, "Song"));
+        item.cover = Some(cover.clone());
+
+        // The render path serves the cached thumbnail and bumps its timestamp.
+        assert_eq!(display_cover(&item, THUMB_GRID_SIDE), Some(thumb.clone()));
+        let touched = fs::metadata(&thumb).unwrap().modified().unwrap();
+        assert!(touched > old);
+
+        // The scheduler treats a served thumbnail as used: it is part of the
+        // active working set and no regeneration job is queued for it.
+        let mut plan = ThumbPlan::new();
+        plan.add_track(&item, THUMB_GRID_SIDE, 0);
+        assert!(plan.jobs.is_empty());
+        assert!(plan.active.contains(&format!("{key}@{THUMB_GRID_SIDE}")));
+
+        let _ = fs::remove_file(&cover);
+        let _ = fs::remove_file(&thumb);
+    }
+
+    #[test]
+    fn thumbnail_cache_limit_presets_round_trip_and_persist() {
+        for (mb, limit) in [
+            (32, ThumbCacheLimit::Mb32),
+            (64, ThumbCacheLimit::Mb64),
+            (128, ThumbCacheLimit::Mb128),
+            (256, ThumbCacheLimit::Mb256),
+        ] {
+            assert_eq!(thumb_cache_limit_mb(&limit), mb);
+            assert_eq!(thumb_cache_limit_from_mb(mb), limit);
+        }
+        assert_eq!(default_thumb_cache_limit(), ThumbCacheLimit::Mb64);
+        assert_eq!(thumb_cache_limit_from_mb(1), ThumbCacheLimit::Mb32);
+        assert_eq!(thumb_cache_limit_from_mb(4096), ThumbCacheLimit::Mb256);
+
+        let mut persist = Persist::default();
+        persist.thumb_cache_limit_mb = Some(128);
+        let restored: Persist =
+            serde_json::from_str(&serde_json::to_string(&persist).unwrap()).unwrap();
+        assert_eq!(restored.thumb_cache_limit_mb, Some(128));
+
+        assert!((2..=4).contains(&thumb_decode_workers()));
     }
 
     #[test]
@@ -24775,7 +24943,28 @@ return {
     }
 
     #[test]
-    fn legacy_stream_dirs_are_removed_when_cache_moves() {
+    fn cover_and_online_lyric_caches_use_the_cache_root() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let key = format!("cache-root-{}-{unique}", std::process::id());
+        let cover = save_cover_file("online_local", &key, &[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        assert_eq!(cover, covers_root().join(format!("online_local_{key}.jpg")));
+        assert!(cover.starts_with(cache_root()));
+        assert!(!cover.starts_with(data_dir().join("covers")));
+        let lyric = local_online_lyric_path(&key);
+        assert_eq!(
+            lyric,
+            lyrics_cache_root().join(format!("online_local_{key}.json"))
+        );
+        assert!(lyric.starts_with(cache_root()));
+        assert!(!lyric.starts_with(data_dir().join("lyrics")));
+        let _ = fs::remove_file(cover);
+    }
+
+    #[test]
+    fn legacy_cache_dirs_are_removed_when_cache_moves() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -24788,21 +24977,43 @@ return {
         let cache = root.join("cache");
         fs::create_dir_all(data.join("streams").join("saf")).unwrap();
         fs::create_dir_all(data.join("spool").join("netease")).unwrap();
+        fs::create_dir_all(data.join("covers").join("thumbs").join("384")).unwrap();
+        fs::create_dir_all(data.join("lyrics")).unwrap();
         fs::write(data.join("streams").join("saf").join("track.mp3"), b"old").unwrap();
         fs::write(data.join("spool").join("netease").join("part.mp3"), b"old").unwrap();
+        fs::write(data.join("covers").join("abc.jpg"), b"old").unwrap();
+        fs::write(
+            data.join("covers")
+                .join("thumbs")
+                .join("384")
+                .join("abc.png"),
+            b"old",
+        )
+        .unwrap();
+        fs::write(
+            data.join("lyrics").join("online_local_abc.json"),
+            b"{\"lines\":[]}",
+        )
+        .unwrap();
         fs::write(data.join("state.json"), b"{}").unwrap();
-        migrate_legacy_stream_dirs(&data, &cache);
+        migrate_legacy_cache_dirs(&data, &cache);
         assert!(!data.join("streams").exists());
         assert!(!data.join("spool").exists());
+        assert!(!data.join("covers").exists());
+        assert!(!data.join("lyrics").exists());
         assert!(data.join("state.json").is_file());
 
         fs::create_dir_all(cache.join("streams").join("netease")).unwrap();
+        fs::create_dir_all(cache.join("covers")).unwrap();
+        fs::create_dir_all(cache.join("lyrics")).unwrap();
         fs::write(
             cache.join("streams").join("netease").join("keep.mp3"),
             b"new",
         )
         .unwrap();
-        migrate_legacy_stream_dirs(&data, &cache);
+        fs::write(cache.join("covers").join("keep.jpg"), b"new").unwrap();
+        fs::write(cache.join("lyrics").join("keep.json"), b"{}").unwrap();
+        migrate_legacy_cache_dirs(&data, &cache);
         assert!(
             cache
                 .join("streams")
@@ -24810,7 +25021,9 @@ return {
                 .join("keep.mp3")
                 .is_file()
         );
-        migrate_legacy_stream_dirs(&cache, &cache);
+        assert!(cache.join("covers").join("keep.jpg").is_file());
+        assert!(cache.join("lyrics").join("keep.json").is_file());
+        migrate_legacy_cache_dirs(&cache, &cache);
         assert!(
             cache
                 .join("streams")
@@ -24818,6 +25031,8 @@ return {
                 .join("keep.mp3")
                 .is_file()
         );
+        assert!(cache.join("covers").join("keep.jpg").is_file());
+        assert!(cache.join("lyrics").join("keep.json").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

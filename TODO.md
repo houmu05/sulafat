@@ -4,9 +4,29 @@
 > 旧 Node + Edge/Chrome 预览（`legacy-desktop/`）已移除，不再扩展或交付。图例：`[x]` 已实测；`[~]` 部分实现或缺验证；`[ ]` 未做。
 > 当前版本验收见 [`docs/BETA-RELEASE.md`](docs/BETA-RELEASE.md)；工程实现、边界与测试基线在 [`AGENTS.md`](AGENTS.md)；更早的逐轮记录与历史任务清单归档在 [`docs/HISTORY.md`](docs/HISTORY.md)（不默认加载）。`README.md` 只保留给人类看的项目介绍与特点。
 
+## 2027-01-02 封面/在线歌词缓存迁出数据目录（P0，已完成待验证）与后续 P1a/P1b/P2/P3 待做
+
+- [~] **[FIX-112] P0 缓存物理隔离**：`covers/`（原图与缩略图）和 `lyrics/online_local_*.json` 原仍在数据目录，MIUI 备份会打包；新增 `covers_root()`/`lyrics_cache_root()`，全部封面读写、缩略图根、在线歌词匹配缓存改走 `cache_root()`；启动 `migrate_legacy_cache_dirs` 清理旧 `<data>/streams`、`spool`、`covers`、`lyrics`（均为可再生成缓存，不迁移旧文件；内嵌封面由扫描重建、在线封面/歌词联网重新拉取）。验证：`cover_and_online_lyric_caches_use_the_cache_root`、`legacy_cache_dirs_are_removed_when_cache_moves` 单测；离线 workspace **284 passed / 6 ignored**（backend 196 + 2 ignored）、fmt/clippy/deny、`bern check --target windows/android` 通过；**未原生/真机验证 cacheDir 写入、系统清缓存后的重扫重拉与备份体积**。
+- [ ] **P1a 内嵌封面孤儿回收**：`covers/` 无前缀 `<hash>.<ext>` 是本地音频第一张内嵌封面的副本，`cache_cover` 在扫描时写入；删除歌曲/重扫换图/移除外嵌封面都不会清理旧文件（`delete_track_file` 不删封面，`apply_scan` 直接替换 library，生产代码没有删除 covers 的运行路径）。方案：在完整成功的扫描后用新 `self.library`（必须包含 `apply_scan` 合入的 `opened_tracks`）收集 live cover 集合，只回收无前缀的 hex 文件；**先把 scanner 的“完整成功”状态做出来**（当前 `scan_folder` 把 `WalkDir` 错误 `continue` 忽略，`Ok(Vec)` 不能证明完整，空目录/部分不可读会误删），扫描失败/取消/不完整不得执行；异步 UI 读取需 lease 或延迟保护；若要 7 天保留期，必须记录首次发现孤儿的时间（当前 mtime 是创建时间，`write_file_atomic` 已存在时不会更新，不能直接用 mtime 当孤儿年龄）。验收：同图多曲共享只删最后无引用；换图/移除内嵌图后旧 hash 被回收；部分扫描不回收；在线前缀文件绝不被误删；本项完成前不要淘汰仍被引用的内嵌封面（等 P3）。
+- [ ] **P1b 在线原图 LRU**：`online_<id>.jpg`、`online_local_*`、`online_album_*`、`artist_online_*` 目前只增不减、无上限。需要给在线原图单独建立 LRU/预算（与 `covers/thumbs` 的 LRU 独立），并在 miss 时能重新下载。**前置问题**：原图现在通过 `MediaSource::file` 发给 UI，后端看不到引擎何时读图，没有访问时间；要把原图纳入 served URL/访问记录，或在构建快照时记使用；现有 `online_album`/`artist_online`/`online_local` 没有通用的“缺失自动重拉”路径（`online_album_card` 只检查缓存路径），需补重新下载/失效内存 `cover_path`；删除时同步失效内存引用。默认值和是否新增设置项待定（遵守“不要过多设置项”，可先定内部预算）。验收：超限按最后使用淘汰且当前视图/播放封面不被误删；缺失后重新访问触发重新下载；离线时优雅降级。
+- [ ] **P2 缓存元数据索引与哈希迁移**：当前封面相关 `DefaultHasher` 用在 `cache_cover`（内嵌图片内容哈希）、`local_media_cache_key`（`online_local` 键）、`artist_avatar_cache_key`（`artist_online` 键）、`artist_album_cover_key`（`online_album` 键）；Rust 官方不保证 `DefaultHasher` 跨版本稳定，升级工具链会使这些缓存整体改名成孤儿，且 64 位哈希较弱。方案：改用 **SHA-256**（项目已直接依赖 `sha2`，`Cargo.lock` 没有 BLAKE3，不必引入新依赖）；迁移后旧 16 位 hex 文件由孤儿回收/在线 LRU 清理；给 `write_file_atomic`/`cache_cover` 增加已存在路径的内容/大小校验，避免损坏缓存被永久复用。元数据索引按需记录 key、路径、大小、最后访问时间、清理状态，作为 P1b 与缩略图 LRU 的统一基础（不必先做完整引用数据库）。验收：同一输入跨版本键稳定；损坏文件被重建；旧缓存清理不误删新引用。
+- [ ] **P3 内嵌封面按需重新提取**：当前 `IndexedTrack.cover` 是 `PathBuf`，只有扫描时调用 `cache_cover`，缓存缺失时无法从音频标签重新提取，因此不能对仍被引用的内嵌封面做硬容量淘汰。后续将其改为可重新解析的 `CoverKey`/按需从音频提取，才可让内嵌封面进入真正容量管理。**现在不做**；先完成 P1a/P1b/P2，P3 是更深层架构改动，且不影响当前孤儿回收/在线 LRU。
+
 ## 2027-01-02 喜欢同步去重（单测与静态检查通过，未原生/真机实测）
 
 - [~] **[FIX-111] 在线已喜欢时本地补红心只建立关联、不再写在线**：本地没有红心但在线已喜欢/收藏时，点本地红心会重复写在线（网易云重复 `like=true` 刷新“最近喜欢”排序；B 站重复 `add_media_ids` 重新进默认收藏夹），取消喜欢也可能重复写 → 宿主本地已有在线喜欢记录时直接建立 `local_online_links`、沿用原在线收藏时间并跳过写入；状态未知时先调用新增可选插件操作 `favoriteState`（网易云查喜欢 ID 集合，B 站查默认收藏夹 `resource/ids`），已在目标状态则只补关联/清理镜像；查询失败不猜测、不写在线，旧插件未声明能力则回退原行为；`setFavorite` 在两个插件中也改为幂等（状态一致时直接成功、不发写请求）；插件版本网易云 0.2.3、B 站 0.1.3；`docs/LAZER-LUA-REFERENCE.md` 与 `docs/PLUGINS-NETEASE.md` 记录扩展能力。验证：新增 `favorite_state_skips_writes_when_online_already_matches`、`local_favorite_sync_checks_online_state_after_search`、`local_favorite_links_known_online_like_without_syncing` 三个后端单测；在仅含本次改动的干净 worktree 中离线 `cargo test --locked --offline --workspace` **268 passed / 6 ignored**（backend 180 + 2 ignored）、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`（仅上游 duplicate 告警）通过；临时加载两个真实插件验证 `describe` 声明 `favoriteState`、未登录调用返回 401（临时测试已删除）；**未用真实账号联网验证喜欢/取消写入与排序，未构建/启动原生应用，未 Android/Linux 实机验证**。
+
+## 2027-01-02 缩略图缓存参数细化、内存层与容量设置（单测/静态检查通过；UI 预览待确认；未原生/真机实测）
+
+- [~] **[FEAT-068] 缩略图内存缓存**：新增 16 MiB 内存 LRU（编码 PNG 字节，超限淘汰到 8 MiB 低水位；刚插入/使用的条目不淘汰），生成时写入、`bern::files::serve` 注册 `lilt-thumb:` scheme 供 `Image` 内存解码，首次读盘后回填内存；缩略图 `MediaSource` 改走 served URL，原图仍为 file URL；磁盘淘汰时同步移除内存条目。验证：`memory_cache_evicts_lru_entries_down_to_low_water`、`memory_cache_never_evicts_the_entry_just_inserted`、`memory_cache_ignores_empty_and_oversized_entries`、`served_urls_round_trip_only_for_thumbnail_paths`、`served_bytes_use_memory_after_the_first_disk_read` 通过；未原生验证 WinUI/Linux/Android served 显示。
+- [~] **[FEAT-069] 单一可调缩略图缓存容量**：设置→存储新增“封面缩略图缓存 / 缩略图缓存上限”Picker（32/64/128/256 MB，默认 64 MB），只增加这一项设置；`Persist.thumb_cache_limit_mb`、`Snapshot.thumb_cache_limit`、`set_thumb_cache_limit` 贯通 protocol/core/backend/UI，切换后后台清理；`LILT_THUMB_CACHE_LIMIT_MB` 仍可覆盖。验证：`thumbnail_cache_limit_presets_round_trip_and_persist` 通过、`bern check --target windows/android` 通过；静态预览 `vibe_images/sulafat-storage-thumbnail-cache-preview.png` **待用户确认**，未构建原生应用/未实机点击。
+- [~] **[FIX-110] 磁盘 LRU 触发/目标与解码并发**：磁盘容量 64 MB 时改为 48 MB 触发、40 MB 目标（3/4 与 5/8 随容量缩放）；解码 worker 从固定 2 个改为按 `available_parallelism()` 取 2～4 个；单测覆盖触发前后行为与最新文件保护。
+
+本轮整体验证：离线 `cargo test --locked --offline --workspace` **283 passed / 6 ignored**、`cargo fmt --all --check`、`cargo clippy --locked --offline --workspace -- -D warnings`、`cargo deny --offline check`、`bern check --target windows/android`（56 components / 3 windows）通过；未构建原生应用，未在 Android/Linux 真机验证，UI 预览待确认。
+
+## 2027-01-02 缩略图缓存 LRU 清理（单测与静态检查通过，未原生/真机实测）
+
+- [~] **[FIX-109] 缩略图缓存 LRU**：生成的 384/768 缩略图只增不减（真机 MIUI 备份中 `covers/thumbs` 39.1 MB / 78 个，`covers/` 共 156.8 MB） → 新增 `lilt/lilt-backend/src/thumb_cache.rs`：默认总上限 64 MiB（`LILT_THUMB_CACHE_LIMIT_MB` 覆盖），生成新缩略图与启动（后台线程）按 mtime 淘汰最旧文件到上限的 90%；`display_cover`/`small_cover_for_original`/`ThumbPlan::add_track` 经 `serve` 刷新 mtime（60 秒内不重复写），`serve` 读锁、`trim` 写锁，始终保留最新一个；只处理 `covers/thumbs/**/*.png`，原图不动。验证：新增 7 个单测（跨层淘汰到 90%、serve 刷新 mtime、60 秒节流、保留最新、缺失/空目录、服务缺失返回 None、服务与调度刷新时间）；离线 workspace **272 passed / 6 ignored**、fmt/clippy/deny 通过；未构建原生应用、未 Android/Linux 真机验证，原图 `covers/` 与歌词缓存仍无上限。
 
 ## 2027-01-02 发布 v0.4.3-alpha.1（发布准备）
 
@@ -341,7 +361,7 @@
 
 - [ ] 曲库索引缓存（按 mtime/大小增量）——当前每次启动都重新解析标签；扫描取消与进度百分比。
 - [x] 封面两级持久化缩略图（384/768px，2 个后台 Worker 有界调度、当前/相邻页优先、切页取消）与专辑聚类/分页；原图不再进入列表 UI。
-- [~] 缩略图缓存清理策略（LRU）；启动/空闲/连续播放后的 Working Set 与 Private 曲线仍为单点读数，需设内存/包体门禁。
+- [~] 缩略图缓存清理策略（LRU）：已由 FIX-109/110 与 FEAT-068 实现（磁盘默认容量 64 MiB、48 MiB 触发/40 MiB 目标，16 MiB 内存层低水位 8 MiB，容量可在设置→存储调整，2～4 个解码 worker）；未原生/真机实测，UI 预览待确认；启动/空闲/连续播放后的 Working Set 与 Private 曲线仍为单点读数，需设内存/包体门禁。
 - [x] 队列、来源、当前索引与播放模式跨重启持久化（FEAT-031）；`state.json` 已保存收藏/时间/最近播放/歌单/音量/外观偏好/上次扫描文件夹/在线音质/插件开关与授权/账户网关/退出最小化/无边框窗口。
 - [ ] 设置持久化补全：当前页/分页与推荐权重重启后不保留（按需增加）；补充重启持久化回归单测。
 - [ ] 播放格式矩阵（M4A/AAC/OGG/Opus 实听）、音频设备切换/独占/错误恢复；`seek` 边界与循环模式在结尾处的行为。
