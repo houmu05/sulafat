@@ -29,6 +29,7 @@ mod http;
 mod manifest;
 mod md5;
 mod package;
+mod rate_limit;
 mod runtime;
 mod value;
 
@@ -44,7 +45,13 @@ pub use manifest::{
     normalize_capability_name, validate_manifest,
 };
 pub use package::PluginSource;
-pub use runtime::{PluginRuntime, RuntimeLimits, RuntimeOptions, download_media_stream};
+pub use rate_limit::{
+    PluginRateLimitMetrics, plugin_rate_limit_metrics, plugin_rate_limit_snapshot,
+};
+pub use runtime::{
+    PluginRuntime, RuntimeLimits, RuntimeOptions, download_media_stream,
+    download_media_stream_for_plugin,
+};
 
 use thiserror::Error;
 

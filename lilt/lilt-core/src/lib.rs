@@ -345,6 +345,7 @@ delegate_commands! {
     fn create_playlist(name: String);
     fn open_playlist(id: String);
     fn sync_remote_playlists();
+    fn toggle_remote_playlist_source(id: String);
     fn refresh_remote_playlist(id: String);
     fn play_remote_playlist(id: String);
     fn rename_playlist(id: String, name: String);

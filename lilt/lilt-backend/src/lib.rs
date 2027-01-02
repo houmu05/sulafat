@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use stream_cache::{
@@ -42,6 +42,7 @@ use stream_cache::{
 };
 use walkdir::WalkDir;
 
+mod online_search;
 mod plugin_versions;
 mod recommendation;
 mod stream_cache;
@@ -446,6 +447,104 @@ struct OnlineGateway {
     options: RuntimeOptions,
 }
 
+/// One search request handed to the single-flight search worker. A newer
+/// request replaces an unstarted pending one and cancels the running job.
+struct SearchJob {
+    generation: u64,
+    keyword: String,
+    gateways: Vec<OnlineGateway>,
+    cancel: CancelToken,
+}
+
+struct ArtistJob {
+    generation: u64,
+    artist: String,
+    gateways: Vec<OnlineGateway>,
+    link_hints: Vec<ArtistLinkHint>,
+    cancel: CancelToken,
+}
+
+struct LocalMediaJob {
+    generation: u64,
+    track_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    need_cover: bool,
+    need_lyrics: bool,
+    need_translation: bool,
+    cache_key: Option<String>,
+    sidecar_target: Option<LyricSidecarTarget>,
+    gateways: Vec<LocalMediaGateway>,
+    cancel: CancelToken,
+    wants_lyric_error: bool,
+}
+
+/// A one-slot pending queue for a single worker scope. Only one runner thread
+/// is ever spawned for the scope: fresh requests replace the pending job while
+/// the runner drains the newest one after its cancelled current job exits.
+struct FlightQueue<J> {
+    state: Mutex<FlightQueueState<J>>,
+}
+
+struct FlightQueueState<J> {
+    running: bool,
+    pending: Option<J>,
+}
+
+impl<J> FlightQueue<J> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(FlightQueueState {
+                running: false,
+                pending: None,
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FlightQueueState<J>> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Replace any unstarted pending job with `job`. Returns `true` when the
+    /// caller must spawn the runner thread; `false` when the existing runner
+    /// will pick the job up.
+    fn submit(&self, job: J) -> bool {
+        let mut state = self.lock();
+        state.pending = Some(job);
+        if state.running {
+            false
+        } else {
+            state.running = true;
+            true
+        }
+    }
+
+    /// Take the next job, or clear the running flag and stop the runner.
+    fn next(&self) -> Option<J> {
+        let mut state = self.lock();
+        match state.pending.take() {
+            Some(job) => Some(job),
+            None => {
+                state.running = false;
+                None
+            }
+        }
+    }
+
+    fn reset_after_spawn_failure(&self) {
+        let mut state = self.lock();
+        state.running = false;
+        state.pending = None;
+    }
+}
+
+struct OnlineSearchPart {
+    songs: Vec<OnlineSong>,
+    problem: Option<String>,
+}
+
 struct OnlineSearchOutcome {
     keyword: String,
     songs: Vec<OnlineSong>,
@@ -615,9 +714,18 @@ struct OnlineMediaOutcome {
 }
 
 enum OnlineTaskResult {
-    Search {
+    SearchGateway {
         generation: u64,
-        outcome: Result<OnlineSearchOutcome, String>,
+        order: usize,
+        songs: Vec<OnlineSong>,
+        problem: Option<String>,
+    },
+    SearchFinished {
+        generation: u64,
+        providers: usize,
+        problems: Vec<String>,
+        cancelled: bool,
+        error: Option<String>,
     },
     Artist {
         generation: u64,
@@ -636,6 +744,11 @@ enum OnlineTaskResult {
         generation: u64,
         album_id: String,
         outcome: Result<(OnlineArtistAlbum, Vec<OnlineSong>), String>,
+    },
+    AlbumCover {
+        generation: u64,
+        album_id: String,
+        cover_path: PathBuf,
     },
     PlayAudio {
         generation: u64,
@@ -683,6 +796,12 @@ enum OnlineTaskResult {
     },
 }
 
+/// Background workers report a panic as an ordinary failed terminal result so
+/// the UI never stays on a loading state when a worker thread unwinds.
+fn catch_worker_panic<T>(work: impl FnOnce() -> T) -> Result<T, ()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| ())
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Persist {
     #[serde(default)]
@@ -701,6 +820,9 @@ struct Persist {
     /// Per-gateway remote playlist sync metadata.
     #[serde(default)]
     remote_playlist_sources: Vec<RemotePlaylistSourceRecord>,
+    /// Remote playlist source ids the user collapsed on the Playlists page.
+    #[serde(default)]
+    collapsed_remote_playlist_sources: Vec<String>,
     #[serde(default)]
     next_playlist_id: u64,
     #[serde(default)]
@@ -990,14 +1112,32 @@ pub struct Backend {
     online_task_tx: Sender<OnlineTaskResult>,
     online_task_rx: Receiver<OnlineTaskResult>,
     online_search_generation: u64,
+    /// Keyword of the current search, used while progressive gateway events
+    /// arrive before the final result summary.
+    online_search_keyword: String,
+    /// Completed per-gateway search parts keyed by gateway order, so results
+    /// are always displayed in gateway order even if events interleave.
+    online_search_parts: BTreeMap<usize, OnlineSearchPart>,
+    online_search_cancel: Option<CancelToken>,
+    search_flight: Arc<FlightQueue<SearchJob>>,
     artist_online_generation: u64,
+    artist_online_cancel: Option<CancelToken>,
+    artist_flight: Arc<FlightQueue<ArtistJob>>,
     /// Artist key of the current (or last) online artist lookup.
     artist_online_requested: String,
+    /// True when the last artist lookup produced no works because it failed.
+    /// Re-entering the artist page explicitly clears the requested key so the
+    /// failed lookup can be retried without retrying on every rebuild.
+    artist_online_failed: bool,
     artist_online_songs: Vec<OnlineSong>,
     artist_online_albums: Vec<OnlineArtistAlbum>,
     online_album_generation: u64,
+    online_album_cancel: Option<CancelToken>,
     /// Composite id of the online album currently loaded in album detail.
     online_album_requested: String,
+    /// True when the last online album lookup failed. Re-opening the album
+    /// clears the requested key once, while plain rebuilds do not retry.
+    online_album_failed: bool,
     /// Metadata of the online album selected in album detail.
     online_album_info: Option<OnlineArtistAlbum>,
     online_album_songs: Vec<OnlineSong>,
@@ -1007,6 +1147,8 @@ pub struct Backend {
     stream_gates: HashMap<String, StreamGate>,
     stream_cache: Option<StreamCache>,
     online_play_cancel: Option<CancelToken>,
+    local_media_cancel: Option<CancelToken>,
+    local_media_flight: Arc<FlightQueue<LocalMediaJob>>,
     cache_leases: HashMap<PathBuf, CacheLease>,
     current_audio_path: Option<PathBuf>,
     last_published: Option<Snapshot>,
@@ -2305,7 +2447,16 @@ fn expand_home_prefix(value: &str, home: Option<&Path>) -> PathBuf {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        if let Some(token) = self.online_play_cancel.take() {
+        for token in [
+            self.online_play_cancel.take(),
+            self.online_search_cancel.take(),
+            self.artist_online_cancel.take(),
+            self.online_album_cancel.take(),
+            self.local_media_cancel.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             token.cancel();
         }
     }
@@ -2506,7 +2657,8 @@ impl Default for Backend {
                 has_online_tracks: false,
                 account_gateways: Vec::new(),
                 show_account_gateway_picker: false,
-                online_status: "尚未搜索在线来源。".into(),
+                online_search_status: "尚未搜索在线来源。".into(),
+                online_play_status: String::new(),
                 online_provider: String::new(),
                 online_qr_supported: false,
                 online_cookie_supported: false,
@@ -2580,12 +2732,21 @@ impl Default for Backend {
             online_task_tx,
             online_task_rx,
             online_search_generation: 0,
+            online_search_keyword: String::new(),
+            online_search_parts: BTreeMap::new(),
+            online_search_cancel: None,
+            search_flight: FlightQueue::new(),
             artist_online_generation: 0,
+            artist_online_cancel: None,
+            artist_flight: FlightQueue::new(),
             artist_online_requested: String::new(),
+            artist_online_failed: false,
             artist_online_songs: Vec::new(),
             artist_online_albums: Vec::new(),
             online_album_generation: 0,
+            online_album_cancel: None,
             online_album_requested: String::new(),
+            online_album_failed: false,
             online_album_info: None,
             online_album_songs: Vec::new(),
             online_play_generation: 0,
@@ -2594,6 +2755,8 @@ impl Default for Backend {
             stream_gates: HashMap::new(),
             stream_cache: None,
             online_play_cancel: None,
+            local_media_cancel: None,
+            local_media_flight: FlightQueue::new(),
             cache_leases: HashMap::new(),
             current_audio_path: None,
             last_published: None,
@@ -4712,6 +4875,7 @@ impl Backend {
                 album: track.album.clone(),
                 duration: format_duration(track.duration_ms),
                 source: source_name.clone(),
+                group_label: String::new(),
             })
             .collect();
         self.state.has_remote_playlist_tracks = !rows.is_empty();
@@ -4944,7 +5108,7 @@ impl Backend {
             self.cancel_active_online_stream();
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
         }
-        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+        self.bump_lyric_lookup_generation();
         let Some(audio) = &self.audio else {
             return Err(CommandError::new(
                 "no_audio",
@@ -5175,13 +5339,18 @@ impl Backend {
             && !self.state.has_lyrics_translation
             && has_online_link;
         if need_cover || need_lyrics || need_translation {
-            if self.try_start_local_media_lookup(&track, need_cover, need_lyrics, need_translation)
-            {
-                if need_lyrics || need_translation {
-                    self.state.lyrics_lookup_busy = true;
+            match self.try_start_local_media_lookup(
+                &track,
+                need_cover,
+                need_lyrics,
+                need_translation,
+            ) {
+                Ok(true) | Err(()) => {}
+                Ok(false) => {
+                    if need_lyrics {
+                        self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
+                    }
                 }
-            } else if need_lyrics {
-                self.state.lyric_note = "本地文件中没有找到逐行歌词。".into();
             }
         } else if !self.state.has_lyrics && !self.state.lyrics_instrumental {
             if is_online_track {
@@ -5228,7 +5397,6 @@ impl Backend {
             .collect();
         let order =
             local_media_gateway_order(linked.map(|link| link.plugin_id.as_str()), &plugin_ids);
-        let needs_lyrics = need_lyrics || need_translation;
         let mut gateways = Vec::new();
         for index in order {
             let runtime = &self.plugin_runtimes[index];
@@ -5249,14 +5417,18 @@ impl Backend {
             let remote_id = linked
                 .filter(|link| link.plugin_id == manifest.id && !link.remote_id.trim().is_empty())
                 .map(|link| link.remote_id.clone());
-            let search_needed = need_cover || (needs_lyrics && remote_id.is_none());
-            if search_needed && !has_capability("search") {
-                continue;
-            }
-            if needs_lyrics && !has_capability("lyrics") {
-                continue;
-            }
-            if !search_needed && !needs_lyrics {
+            let search = has_capability("search");
+            let lyrics = has_capability("lyrics");
+            if local_media_gateway_fit(
+                need_cover,
+                need_lyrics,
+                need_translation,
+                search,
+                lyrics,
+                remote_id.is_some(),
+            )
+            .is_none()
+            {
                 continue;
             }
             let plugin_id = manifest.id.clone();
@@ -5272,27 +5444,31 @@ impl Backend {
                 provider,
                 plugin_name,
                 linked_remote_id: remote_id,
+                search,
+                lyrics,
             });
         }
         gateways
     }
 
     /// Start a background lookup for a local track missing a cover or lyrics.
-    /// Returns true when a worker was started; false when no enabled gateway
-    /// can provide the missing media.
+    /// Returns `Ok(true)` when a worker was started, `Ok(false)` when no
+    /// enabled gateway can provide the missing media, and `Err(())` when the
+    /// worker thread could not be spawned (the error note is already set and
+    /// the busy flag stays false).
     fn try_start_local_media_lookup(
         &mut self,
         track: &Track,
         need_cover: bool,
         need_lyrics: bool,
         need_translation: bool,
-    ) -> bool {
+    ) -> Result<bool, ()> {
         if !need_cover && !need_lyrics && !need_translation {
-            return false;
+            return Ok(false);
         }
         let gateways = self.local_media_gateways(track, need_cover, need_lyrics, need_translation);
         if gateways.is_empty() {
-            return false;
+            return Ok(false);
         }
         let title = track.title.clone();
         let artist = track.display_artist().to_string();
@@ -5314,35 +5490,44 @@ impl Backend {
             None
         };
         let generation = self.lyric_lookup_generation;
+        if let Some(token) = self.local_media_cancel.take() {
+            token.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.local_media_cancel = Some(cancel.clone());
         let tx = self.lyric_tx.clone();
         let wake = self.wake.clone();
-        let spawned = thread::Builder::new()
-            .name("lilt-local-media".into())
-            .spawn(move || {
-                let outcome = lookup_local_media_worker(
-                    &gateways,
-                    &title,
-                    &artist,
-                    &album,
-                    duration_ms,
-                    need_cover,
-                    need_lyrics,
-                    need_translation,
-                    Some(&cache_key),
-                    sidecar_target.as_ref(),
-                );
-                let _ = tx.send(LyricLookupResult {
-                    track_id,
-                    generation,
-                    cover: outcome.cover,
-                    lyric: outcome.lyric,
-                });
-                if let Some(wake) = wake {
-                    wake();
-                }
-            });
+        let wants_lyric_error = need_lyrics || need_translation;
+        let job = LocalMediaJob {
+            generation,
+            track_id,
+            title,
+            artist,
+            album,
+            duration_ms,
+            need_cover,
+            need_lyrics,
+            need_translation,
+            cache_key: Some(cache_key),
+            sidecar_target,
+            gateways,
+            cancel,
+            wants_lyric_error,
+        };
+        let spawned = if self.local_media_flight.submit(job) {
+            let flight = Arc::clone(&self.local_media_flight);
+            thread::Builder::new()
+                .name("lilt-local-media".into())
+                .spawn(move || run_local_media_flight(flight, tx, wake))
+                .map(|_| ())
+        } else {
+            // The single runner picks the newest pending job after cancelling
+            // the old one at its next checkpoint.
+            Ok(())
+        };
         match spawned {
             Ok(_) => {
+                self.state.lyrics_lookup_busy = need_lyrics || need_translation;
                 if need_translation {
                     self.state.lyric_note = "本地歌词缺少翻译，正在查找在线翻译…".into();
                 } else if need_lyrics {
@@ -5357,9 +5542,11 @@ impl Backend {
                     self.state.lyric_note =
                         format!("本地文件中没有逐行歌词，在线歌词查找未能启动：{error}");
                 }
+                self.state.lyrics_lookup_busy = false;
+                return Err(());
             }
         }
-        true
+        Ok(true)
     }
 
     fn publish_progress(&mut self) -> u64 {
@@ -5645,15 +5832,19 @@ impl Backend {
     // -----------------------------------------------------------------------
 
     fn clear_online_results(&mut self) {
+        self.cancel_online_lookups();
         self.online_search_generation = self.online_search_generation.wrapping_add(1);
+        self.online_search_keyword.clear();
+        self.online_search_parts.clear();
         self.online_songs.clear();
         self.state.online_tracks.clear();
         self.state.has_online_tracks = false;
-        self.state.online_status = "尚未搜索在线来源。".into();
+        self.state.online_search_status = "尚未搜索在线来源。".into();
         // Artist and online-album results share the enabled gateway set, so
         // they become stale together with the search results.
         self.artist_online_generation = self.artist_online_generation.wrapping_add(1);
         self.artist_online_requested.clear();
+        self.artist_online_failed = false;
         self.artist_online_songs.clear();
         self.artist_online_albums.clear();
         self.state.artist_online_tracks.clear();
@@ -5665,11 +5856,47 @@ impl Backend {
         self.state.has_artist_cover = false;
         self.online_album_generation = self.online_album_generation.wrapping_add(1);
         self.online_album_requested.clear();
+        self.online_album_failed = false;
         self.online_album_songs.clear();
         self.state.detail_online_tracks.clear();
         self.state.has_detail_online_tracks = false;
         self.state.detail_is_online = false;
         self.state.detail_online_status.clear();
+    }
+
+    /// Cancel every in-flight online lookup (search, artist catalog, album
+    /// tracks). Old workers stop at their next cancellation point instead of
+    /// paging, retrying and downloading covers only to have results dropped.
+    fn cancel_online_lookups(&mut self) {
+        for token in [
+            self.online_search_cancel.take(),
+            self.artist_online_cancel.take(),
+            self.online_album_cancel.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            token.cancel();
+        }
+    }
+
+    /// Advance the local lyric/cover lookup generation and cancel the
+    /// previous worker so it stops paging and downloading for an old track.
+    fn bump_lyric_lookup_generation(&mut self) {
+        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+        if let Some(token) = self.local_media_cancel.take() {
+            token.cancel();
+        }
+    }
+
+    /// End an in-flight lyric lookup after its worker was invalidated (Lua was
+    /// disabled or plugins were reloaded). Only the current busy flag is
+    /// touched, so a newer lookup is never cleared by an older invalidation.
+    fn invalidate_lyrics_lookup_state(&mut self, note: &str) {
+        if self.state.lyrics_lookup_busy {
+            self.state.lyrics_lookup_busy = false;
+            self.state.lyric_note = note.to_string();
+        }
     }
 
     /// Start (once per artist) the background online lookup for the artist
@@ -5680,7 +5907,11 @@ impl Backend {
             return;
         }
         self.artist_online_generation = self.artist_online_generation.wrapping_add(1);
+        if let Some(token) = self.artist_online_cancel.take() {
+            token.cancel();
+        }
         self.artist_online_requested = artist.to_string();
+        self.artist_online_failed = false;
         self.artist_online_songs.clear();
         self.artist_online_albums.clear();
         self.state.artist_online_tracks.clear();
@@ -5726,52 +5957,35 @@ impl Backend {
         self.state.artist_online_status = "正在加载在线来源…".into();
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
-        let cover_gateways = gateways.clone();
-        let spawned = thread::Builder::new()
-            .name("lilt-artist-online".into())
-            .spawn(move || {
-                let outcome = run_artist_online_worker(gateways, artist, link_hints);
-                let cover_jobs: Vec<ArtistAlbumCoverJob> = outcome
-                    .albums
-                    .iter()
-                    .filter_map(|album| {
-                        let url = album.cover_url.as_ref()?;
-                        if album.cover_path.is_some()
-                            || artist_album_cover_path(&album.plugin_id, &album.remote_id).is_some()
-                        {
-                            return None;
-                        }
-                        Some(ArtistAlbumCoverJob {
-                            album_id: album.id.clone(),
-                            plugin_id: album.plugin_id.clone(),
-                            remote_id: album.remote_id.clone(),
-                            url: url.clone(),
-                        })
-                    })
-                    .collect();
-                let _ = tx.send(OnlineTaskResult::Artist {
-                    generation,
-                    outcome,
-                });
-                if let Some(wake) = &wake {
-                    wake();
-                }
-                if !cover_jobs.is_empty() {
-                    run_artist_album_cover_worker(
-                        cover_gateways,
-                        generation,
-                        cover_jobs,
-                        tx.clone(),
-                        wake.clone(),
-                    );
-                }
-            });
+        let cancel = CancelToken::new();
+        self.artist_online_cancel = Some(cancel.clone());
+        let job = ArtistJob {
+            generation,
+            artist,
+            gateways,
+            link_hints,
+            cancel,
+        };
+        let spawned = if self.artist_flight.submit(job) {
+            let flight = Arc::clone(&self.artist_flight);
+            thread::Builder::new()
+                .name("lilt-artist-online".into())
+                .spawn(move || run_artist_flight(flight, tx, wake))
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
         if let Err(error) = spawned {
+            self.artist_flight.reset_after_spawn_failure();
             self.state.artist_online_status = format!("在线来源加载未能启动：{error}");
+            self.artist_online_failed = true;
         }
     }
 
     fn apply_artist_online(&mut self, outcome: ArtistOnlineOutcome) {
+        self.artist_online_failed = outcome.songs.is_empty()
+            && outcome.albums.is_empty()
+            && (outcome.providers == 0 || !outcome.problems.is_empty());
         self.state.artist_online_status = artist_online_status_text(&outcome);
         if let Some(path) = outcome.avatar.as_ref() {
             self.state.artist_cover = MediaSource::file(path);
@@ -5798,7 +6012,11 @@ impl Backend {
             return;
         }
         self.online_album_generation = self.online_album_generation.wrapping_add(1);
+        if let Some(token) = self.online_album_cancel.take() {
+            token.cancel();
+        }
         self.online_album_requested = album.id.clone();
+        self.online_album_failed = false;
         self.online_album_songs.clear();
         self.state.detail_online_tracks.clear();
         self.state.has_detail_online_tracks = false;
@@ -5830,21 +6048,76 @@ impl Backend {
             let placeholder = album.clone();
             let tx = self.online_task_tx.clone();
             let wake = self.wake.clone();
+            let cancel = CancelToken::new();
+            self.online_album_cancel = Some(cancel.clone());
+            let cover_gateway = gateway.clone();
             let spawned = thread::Builder::new()
                 .name("lilt-online-album-lookup".into())
                 .spawn(move || {
-                    let outcome = run_online_album_lookup_worker(gateway, placeholder);
-                    let _ = tx.send(OnlineTaskResult::AlbumLookup {
-                        generation,
-                        album_id,
-                        outcome,
+                    let lookup = catch_worker_panic(|| {
+                        run_online_album_lookup_worker(gateway, placeholder, &cancel)
                     });
-                    if let Some(wake) = wake {
-                        wake();
+                    match lookup {
+                        Ok(Ok((album, songs))) => {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let _ = tx.send(OnlineTaskResult::AlbumLookup {
+                                generation,
+                                album_id: album_id.clone(),
+                                outcome: Ok((album.clone(), songs)),
+                            });
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                            // The tracks are already shown; the cover is a
+                            // separate phase so a slow cover never delays them.
+                            if !cancel.is_cancelled()
+                                && let Some(path) =
+                                    download_online_album_cover(&cover_gateway, &album, &cancel)
+                            {
+                                let _ = tx.send(OnlineTaskResult::AlbumCover {
+                                    generation,
+                                    album_id,
+                                    cover_path: path,
+                                });
+                                if let Some(wake) = &wake {
+                                    wake();
+                                }
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let _ = tx.send(OnlineTaskResult::AlbumLookup {
+                                generation,
+                                album_id,
+                                outcome: Err(error),
+                            });
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                        }
+                        Err(()) => {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let _ = tx.send(OnlineTaskResult::AlbumLookup {
+                                generation,
+                                album_id,
+                                outcome: Err("在线专辑解析后台任务异常终止".into()),
+                            });
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                        }
                     }
                 });
             if let Err(error) = spawned {
+                self.online_album_cancel = None;
                 self.state.detail_online_status = format!("在线专辑加载未能启动：{error}");
+                self.online_album_failed = true;
             }
             return;
         }
@@ -5852,10 +6125,17 @@ impl Backend {
         self.state.detail_online_status = "正在加载在线专辑…".into();
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
+        let cancel = CancelToken::new();
+        self.online_album_cancel = Some(cancel.clone());
         let spawned = thread::Builder::new()
             .name("lilt-online-album".into())
             .spawn(move || {
-                let outcome = run_album_songs_worker(gateway, remote_id);
+                let outcome =
+                    catch_worker_panic(|| run_album_songs_worker(gateway, remote_id, &cancel))
+                        .unwrap_or_else(|()| Err("在线专辑曲目后台任务异常终止".into()));
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let _ = tx.send(OnlineTaskResult::AlbumSongs {
                     generation,
                     album_id,
@@ -5866,7 +6146,9 @@ impl Backend {
                 }
             });
         if let Err(error) = spawned {
+            self.online_album_cancel = None;
             self.state.detail_online_status = format!("在线专辑加载未能启动：{error}");
+            self.online_album_failed = true;
         }
     }
 
@@ -5880,6 +6162,7 @@ impl Backend {
         }
         match outcome {
             Ok(songs) => {
+                self.online_album_failed = false;
                 let count = songs.len();
                 self.online_album_songs = songs;
                 self.state.detail_online_tracks = online_track_rows(&self.online_album_songs);
@@ -5891,6 +6174,7 @@ impl Backend {
                 };
             }
             Err(error) => {
+                self.online_album_failed = true;
                 self.online_album_songs.clear();
                 self.state.detail_online_tracks.clear();
                 self.state.has_detail_online_tracks = false;
@@ -5917,11 +6201,13 @@ impl Backend {
         }
         match outcome {
             Ok((mut album, songs)) => {
+                self.online_album_failed = false;
                 album.id = album_id.to_string();
                 self.online_album_info = Some(album);
                 self.apply_online_album_songs(album_id, Ok(songs));
             }
             Err(error) => {
+                self.online_album_failed = true;
                 self.online_album_songs.clear();
                 self.state.detail_online_tracks.clear();
                 self.state.has_detail_online_tracks = false;
@@ -5929,6 +6215,41 @@ impl Backend {
                 if self.state.page == Page::Album {
                     self.rebuild_view();
                 }
+            }
+        }
+    }
+
+    /// Backfill the cover of an online album after its tracks were already
+    /// shown. The cover phase runs separately so a slow or failed cover
+    /// request never blocks the track list.
+    fn apply_online_album_cover(&mut self, album_id: &str, cover_path: PathBuf) {
+        let mut changed = false;
+        for album in &mut self.artist_online_albums {
+            if album.id == album_id && album.cover_path.is_none() {
+                album.cover_path = Some(cover_path.clone());
+                changed = true;
+            }
+        }
+        if let Some(info) = self
+            .online_album_info
+            .as_mut()
+            .filter(|info| info.id == album_id)
+        {
+            info.cover_path = Some(cover_path.clone());
+        }
+        if self.state.page == Page::Album && self.state.detail_id == album_id {
+            self.state.detail_cover = MediaSource::file(&cover_path);
+            self.state.detail_has_cover = true;
+        }
+        if changed {
+            self.state.artist_online_albums = self
+                .artist_online_albums
+                .iter()
+                .map(online_album_card)
+                .collect();
+            self.state.has_artist_online_albums = !self.state.artist_online_albums.is_empty();
+            if self.state.page == Page::Artist {
+                self.rebuild_view();
             }
         }
     }
@@ -6430,39 +6751,48 @@ impl Backend {
         self.clear_online_results();
         let gateways = self.search_gateways();
         if gateways.is_empty() {
-            self.state.online_status = "未找到可用的在线搜索插件。".into();
+            self.state.online_search_status = "未找到可用的在线搜索插件。".into();
             return;
         }
         let generation = self.online_search_generation;
         let keyword = keyword.to_string();
+        self.online_search_keyword = keyword.clone();
         let tx = self.online_task_tx.clone();
         let wake = self.wake.clone();
-        self.state.online_status = "正在搜索在线来源…".into();
-        let spawned = thread::Builder::new()
-            .name("lilt-online-search".into())
-            .spawn(move || {
-                let outcome = Ok(run_online_search_worker(gateways, keyword));
-                let _ = tx.send(OnlineTaskResult::Search {
-                    generation,
-                    outcome,
-                });
-                if let Some(wake) = wake {
-                    wake();
-                }
-            });
+        self.state.online_search_status = "正在搜索在线来源…".into();
+        let cancel = CancelToken::new();
+        self.online_search_cancel = Some(cancel.clone());
+        let job = SearchJob {
+            generation,
+            keyword,
+            gateways,
+            cancel,
+        };
+        let spawned = if self.search_flight.submit(job) {
+            let flight = Arc::clone(&self.search_flight);
+            thread::Builder::new()
+                .name("lilt-online-search".into())
+                .spawn(move || run_search_flight(flight, tx, wake))
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
         if let Err(error) = spawned {
-            self.state.online_status = format!("在线搜索未能启动：{error}");
+            self.search_flight.reset_after_spawn_failure();
+            self.online_search_cancel = None;
+            self.state.online_search_status = format!("在线搜索未能启动：{error}");
         }
     }
 
-    fn apply_online_search(&mut self, outcome: OnlineSearchOutcome) {
+    fn apply_online_search(&mut self, mut outcome: OnlineSearchOutcome) {
+        outcome.songs = online_search::dedupe_online_songs(outcome.songs);
         let count = outcome.songs.len();
-        let rows = online_track_rows(&outcome.songs);
+        let rows = online_search::search_track_rows(&outcome.songs);
         self.state.has_online_tracks = count > 0;
         self.state.online_tracks = rows;
         self.online_songs = outcome.songs;
         self.online_query = outcome.keyword;
-        self.state.online_status = if outcome.providers == 0 {
+        self.state.online_search_status = if outcome.providers == 0 {
             "未找到可用的在线搜索插件。".into()
         } else if count == 0 && !outcome.problems.is_empty() {
             format!("在线搜索失败：{}", outcome.problems.join("；"))
@@ -6481,21 +6811,92 @@ impl Backend {
         };
     }
 
+    /// Merge one gateway's finished search results into the progressive
+    /// display. Parts are kept by gateway order so the UI never reorders
+    /// results when a slower gateway reports later.
+    fn apply_online_search_gateway(
+        &mut self,
+        order: usize,
+        songs: Vec<OnlineSong>,
+        problem: Option<String>,
+    ) {
+        self.online_search_parts
+            .insert(order, OnlineSearchPart { songs, problem });
+        let merged = self
+            .online_search_parts
+            .values()
+            .flat_map(|part| part.songs.iter().cloned());
+        let songs = online_search::dedupe_online_songs(merged);
+        let count = songs.len();
+        self.state.online_tracks = online_search::search_track_rows(&songs);
+        self.state.has_online_tracks = count > 0;
+        self.online_songs = songs;
+        self.online_query = self.online_search_keyword.clone();
+        self.state.online_search_status = format!("正在搜索在线来源… 已返回 {count} 首");
+    }
+
+    /// Final search summary after every gateway reported. Partial results
+    /// already on screen are preserved for failing sources.
+    fn finish_online_search(
+        &mut self,
+        providers: usize,
+        problems: Vec<String>,
+        cancelled: bool,
+        error: Option<String>,
+    ) {
+        if let Some(message) = error {
+            self.state.online_search_status = format!("在线搜索失败：{message}");
+            return;
+        }
+        if cancelled {
+            return;
+        }
+        let mut all_problems: Vec<String> = Vec::new();
+        for part in self.online_search_parts.values() {
+            if let Some(problem) = &part.problem
+                && !all_problems.contains(problem)
+            {
+                all_problems.push(problem.clone());
+            }
+        }
+        for problem in problems {
+            if !all_problems.contains(&problem) {
+                all_problems.push(problem);
+            }
+        }
+        let songs = std::mem::take(&mut self.online_songs);
+        self.apply_online_search(OnlineSearchOutcome {
+            keyword: self.online_search_keyword.clone(),
+            songs,
+            providers,
+            problems: all_problems,
+        });
+    }
+
     fn handle_online_task(&mut self, result: OnlineTaskResult) {
         match result {
-            OnlineTaskResult::Search {
+            OnlineTaskResult::SearchGateway {
                 generation,
-                outcome,
+                order,
+                songs,
+                problem,
             } => {
                 if generation != self.online_search_generation || !self.lua_enabled {
                     return;
                 }
-                match outcome {
-                    Ok(outcome) => self.apply_online_search(outcome),
-                    Err(message) => {
-                        self.state.online_status = format!("在线搜索失败：{message}");
-                    }
+                self.apply_online_search_gateway(order, songs, problem);
+            }
+            OnlineTaskResult::SearchFinished {
+                generation,
+                providers,
+                problems,
+                cancelled,
+                error,
+            } => {
+                if generation != self.online_search_generation || !self.lua_enabled {
+                    return;
                 }
+                self.finish_online_search(providers, problems, cancelled, error);
             }
             OnlineTaskResult::Artist {
                 generation,
@@ -6578,6 +6979,16 @@ impl Backend {
                 }
                 self.apply_online_album_lookup(&album_id, outcome);
             }
+            OnlineTaskResult::AlbumCover {
+                generation,
+                album_id,
+                cover_path,
+            } => {
+                if generation != self.online_album_generation || !self.lua_enabled {
+                    return;
+                }
+                self.apply_online_album_cover(&album_id, cover_path);
+            }
             OnlineTaskResult::PlayAudio {
                 generation,
                 outcome,
@@ -6590,7 +7001,7 @@ impl Backend {
                     Err(failure) => {
                         let message =
                             format!("{} · 播放失败：{}", failure.source_name, failure.message);
-                        self.state.online_status = message.clone();
+                        self.state.online_play_status = message.clone();
                         self.state.feedback = message;
                     }
                 }
@@ -7097,7 +7508,7 @@ impl Backend {
                         self.sync_lyrics_forced(target);
                     }
                 }
-                self.state.online_status = format!(
+                self.state.online_play_status = format!(
                     "正在播放{source_name} · {} — {} · {quality_label} 缓存",
                     audio.song.title, audio.song.artist
                 );
@@ -7105,7 +7516,7 @@ impl Backend {
             }
             Err(error) => {
                 let message = format!("{source_name} · 播放失败：{}", error.message);
-                self.state.online_status = message.clone();
+                self.state.online_play_status = message.clone();
                 self.state.feedback = message;
             }
         }
@@ -7249,7 +7660,7 @@ impl Backend {
         self.online_play_cancel = Some(cancel.clone());
         self.online_play_generation = self.online_play_generation.wrapping_add(1);
         let generation = self.online_play_generation;
-        self.state.online_status = format!(
+        self.state.online_play_status = format!(
             "{source_name} · 正在加载 {} — {} · {quality_label} …",
             song.title, song.artist
         );
@@ -7279,7 +7690,7 @@ impl Backend {
             });
         if let Err(error) = spawned {
             self.cancel_active_online_stream();
-            self.state.online_status = format!("在线播放未能启动：{error}");
+            self.state.online_play_status = format!("在线播放未能启动：{error}");
             return Err(CommandError::new(
                 "online_stream_failed",
                 format!("无法启动后台任务：{error}"),
@@ -7531,6 +7942,11 @@ impl Backend {
                 }
                 let plugin_id = manifest.id.clone();
                 let source_id = remote_playlist_source_id(&plugin_id, &provider);
+                let collapsed = self
+                    .persist
+                    .collapsed_remote_playlist_sources
+                    .iter()
+                    .any(|id| id == &source_id);
                 let name = self.gateway_display_name(index);
                 let source_state = self
                     .persist
@@ -7611,6 +8027,7 @@ impl Backend {
                     status,
                     empty_note,
                     has_playlists: !playlists.is_empty(),
+                    collapsed,
                     playlists,
                 });
             }
@@ -8312,7 +8729,7 @@ impl Backend {
 
     fn scan_plugins(&mut self) {
         self.state.plugin_note.clear();
-        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+        self.bump_lyric_lookup_generation();
         self.stop_streaming_current_before_cancel();
         self.cancel_active_online_stream();
         self.online_play_generation = self.online_play_generation.wrapping_add(1);
@@ -8322,6 +8739,7 @@ impl Backend {
         self.plugin_runtimes.clear();
         self.plugin_provider_info.clear();
         self.clear_online_results();
+        self.invalidate_lyrics_lookup_state("在线插件环境已更新，请重新播放以继续查找歌词。");
         self.clear_online_account();
         let mut pending_consent: Option<(String, String, String, String, bool)> = None;
         let mut network_info: HashMap<String, PluginNetworkInfo> = HashMap::new();
@@ -8775,7 +9193,11 @@ impl Backend {
         for (label, value) in [
             ("status", self.state.status.as_str()),
             ("feedback", self.state.feedback.as_str()),
-            ("online_status", self.state.online_status.as_str()),
+            (
+                "online_search_status",
+                self.state.online_search_status.as_str(),
+            ),
+            ("online_play_status", self.state.online_play_status.as_str()),
             ("online_provider", self.state.online_provider.as_str()),
             ("lyric_note", self.state.lyric_note.as_str()),
             ("update_note", self.state.update_note.as_str()),
@@ -8811,6 +9233,21 @@ impl Backend {
                 row.network,
                 row.network_allowed,
                 clean(&row.status)
+            ));
+        }
+        out.push_str("\n[host_rate_limit]\n");
+        let rate_metrics = lilt_lua::plugin_rate_limit_snapshot();
+        if rate_metrics.is_empty() {
+            out.push_str("(none)\n");
+        }
+        for (plugin_id, metrics) in rate_metrics {
+            out.push_str(&format!(
+                "- {} requests={} waits={} rejections={} upstream_429={}\n",
+                clean(&plugin_id),
+                metrics.total_requests,
+                metrics.rate_limit_waits,
+                metrics.rate_limit_rejections,
+                metrics.upstream_429_responses
             ));
         }
         out.push_str("\n[lua_console_output]\n");
@@ -9297,6 +9734,8 @@ const LOCAL_MEDIA_RETRY_DELAYS_MS: [u64; 2] = [700, 1_800];
 enum GatewayCallFailure {
     Plugin(PluginError),
     Gateway(serde_json::Value),
+    /// The surrounding worker scope was cancelled; callers stop silently.
+    Cancelled,
 }
 
 impl GatewayCallFailure {
@@ -9306,6 +9745,7 @@ impl GatewayCallFailure {
                 matches!(error, PluginError::Network(_) | PluginError::Timeout(_))
             }
             Self::Gateway(value) => gateway_error_is_transient(value),
+            Self::Cancelled => false,
         }
     }
 }
@@ -9328,9 +9768,21 @@ fn gateway_error_is_transient(value: &serde_json::Value) -> bool {
         && error.get("reason").and_then(serde_json::Value::as_str) == Some("Request failed")
 }
 
-fn retry_gateway_call<F, S>(
+fn retry_gateway_call<F, S>(call: F, sleep: S) -> Result<serde_json::Value, GatewayCallFailure>
+where
+    F: FnMut() -> Result<serde_json::Value, PluginError>,
+    S: FnMut(Duration),
+{
+    retry_gateway_call_cancellable(call, sleep, None)
+}
+
+/// Retry transient gateway failures while a worker scope is active. Checks
+/// cancellation before every attempt and during the backoff wait, returning
+/// `GatewayCallFailure::Cancelled` instead of starting another attempt.
+fn retry_gateway_call_cancellable<F, S>(
     mut call: F,
     mut sleep: S,
+    cancel: Option<&CancelToken>,
 ) -> Result<serde_json::Value, GatewayCallFailure>
 where
     F: FnMut() -> Result<serde_json::Value, PluginError>,
@@ -9338,19 +9790,46 @@ where
 {
     let mut attempt = 0usize;
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GatewayCallFailure::Cancelled);
+        }
         let failure = match call() {
             Ok(value) if value.get("error").is_some() => GatewayCallFailure::Gateway(value),
             Ok(value) => return Ok(value),
             Err(error) => GatewayCallFailure::Plugin(error),
         };
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GatewayCallFailure::Cancelled);
+        }
         if attempt + 1 >= LOCAL_MEDIA_RETRY_ATTEMPTS || !failure.is_transient() {
             return Err(failure);
         }
         if let Some(delay) = LOCAL_MEDIA_RETRY_DELAYS_MS.get(attempt) {
             sleep(Duration::from_millis(*delay));
         }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GatewayCallFailure::Cancelled);
+        }
         attempt += 1;
     }
+}
+
+/// Cancellable retry helper for workers: the backoff wait wakes early when
+/// the scope is cancelled.
+fn retry_gateway_call_for<F>(
+    call: F,
+    cancel: &CancelToken,
+) -> Result<serde_json::Value, GatewayCallFailure>
+where
+    F: FnMut() -> Result<serde_json::Value, PluginError>,
+{
+    retry_gateway_call_cancellable(
+        call,
+        |delay| {
+            cancel.sleep(delay);
+        },
+        Some(cancel),
+    )
 }
 
 fn local_media_search_failure_message(failure: GatewayCallFailure) -> String {
@@ -9361,6 +9840,7 @@ fn local_media_search_failure_message(failure: GatewayCallFailure) -> String {
         GatewayCallFailure::Gateway(value) => {
             format!("在线搜索失败：{}", gateway_error_text(&value))
         }
+        GatewayCallFailure::Cancelled => "已取消".into(),
     }
 }
 
@@ -9381,12 +9861,14 @@ fn local_media_lyrics_failure_message(failure: GatewayCallFailure) -> String {
                 format!("在线歌词请求失败：{}", gateway_error_text(&value))
             }
         }
+        GatewayCallFailure::Cancelled => "已取消".into(),
     }
 }
 
 /// Search one phrase and page through enough results for strict local-tag
 /// matching. Some providers rank covers, piano versions or live recordings
 /// above the original release, so the first ten hits are not enough.
+#[allow(clippy::too_many_arguments)]
 fn search_lyric_song_entry(
     runtime: &mut PluginRuntime,
     provider: &str,
@@ -9395,18 +9877,22 @@ fn search_lyric_song_entry(
     artist: &str,
     album: &str,
     duration_ms: u64,
+    cancel: &CancelToken,
 ) -> Result<Option<serde_json::Value>, String> {
     let mut candidates = Vec::new();
     let mut offset = 0usize;
     // Providers may clamp the requested limit below our page size, so keep
     // advancing until a page is empty (bounded by the total result cap).
     while offset < LOCAL_MEDIA_SEARCH_MAX_RESULTS {
-        if offset > 0 {
-            thread::sleep(Duration::from_millis(LOCAL_MEDIA_SEARCH_PAGE_DELAY_MS));
+        if cancel.is_cancelled() {
+            return Err("已取消".into());
         }
-        let value = retry_gateway_call(
+        if offset > 0 && cancel.sleep(Duration::from_millis(LOCAL_MEDIA_SEARCH_PAGE_DELAY_MS)) {
+            return Err("已取消".into());
+        }
+        let value = retry_gateway_call_for(
             || runtime.search_songs(provider, query, LOCAL_MEDIA_SEARCH_PAGE_SIZE, offset),
-            thread::sleep,
+            cancel,
         )
         .map_err(local_media_search_failure_message)?;
         let Some(songs) = value.get("songs").and_then(serde_json::Value::as_array) else {
@@ -9435,6 +9921,24 @@ struct LocalMediaGateway {
     provider: String,
     plugin_name: String,
     linked_remote_id: Option<String>,
+    search: bool,
+    lyrics: bool,
+}
+
+/// Whether a gateway is a candidate for the outstanding needs, and which
+/// capabilities it brings. Cover and lyrics are independent: a search-only
+/// gateway still supplies a missing cover while another source supplies lyrics.
+fn local_media_gateway_fit(
+    need_cover: bool,
+    need_lyrics: bool,
+    need_translation: bool,
+    search: bool,
+    lyrics: bool,
+    has_remote_id: bool,
+) -> Option<(bool, bool)> {
+    let can_cover = need_cover && search;
+    let can_lyrics = (need_lyrics || need_translation) && lyrics && (has_remote_id || search);
+    (can_cover || can_lyrics).then_some((can_cover, can_lyrics))
 }
 
 fn lyric_has_translation(lyric: &OnlineLyric) -> bool {
@@ -9451,8 +9955,57 @@ struct LocalMediaOutcome {
 }
 
 /// Worker-side local media completion: tries the linked gateway first and
-/// falls back to the remaining enabled gateways until the requested cover or
-/// lyrics (with translation when only translation is missing) are found.
+/// falls back to the remaining enabled gateways until every outstanding cover,
+/// lyrics or translation need is satisfied. Each gateway is only asked for
+/// the needs that remain and that it can actually serve.
+#[allow(clippy::too_many_arguments)]
+/// Single runner for local cover/lyric lookups. A newer track replaces the
+/// pending job and cancels the running one at its next checkpoint.
+fn run_local_media_flight(
+    flight: Arc<FlightQueue<LocalMediaJob>>,
+    tx: Sender<LyricLookupResult>,
+    wake: Option<Waker>,
+) {
+    while let Some(job) = flight.next() {
+        if job.cancel.is_cancelled() {
+            continue;
+        }
+        let outcome = catch_worker_panic(|| {
+            lookup_local_media_worker(
+                &job.gateways,
+                &job.title,
+                &job.artist,
+                &job.album,
+                job.duration_ms,
+                job.need_cover,
+                job.need_lyrics,
+                job.need_translation,
+                job.cache_key.as_deref(),
+                job.sidecar_target.as_ref(),
+                &job.cancel,
+            )
+        })
+        .unwrap_or(LocalMediaOutcome {
+            cover: None,
+            lyric: job
+                .wants_lyric_error
+                .then(|| Err("在线歌词/封面后台任务异常终止".into())),
+        });
+        if job.cancel.is_cancelled() {
+            continue;
+        }
+        let _ = tx.send(LyricLookupResult {
+            track_id: job.track_id,
+            generation: job.generation,
+            cover: outcome.cover,
+            lyric: outcome.lyric,
+        });
+        if let Some(wake) = &wake {
+            wake();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lookup_local_media_worker(
     gateways: &[LocalMediaGateway],
@@ -9465,13 +10018,27 @@ fn lookup_local_media_worker(
     need_translation: bool,
     cache_key: Option<&str>,
     sidecar_target: Option<&LyricSidecarTarget>,
+    cancel: &CancelToken,
 ) -> LocalMediaOutcome {
     let mut outcome = LocalMediaOutcome {
         cover: None,
         lyric: None,
     };
     let mut last_error: Option<String> = None;
+    let mut want_cover = need_cover;
+    let mut want_lyrics = need_lyrics;
+    let mut want_translation = need_translation;
     for gateway in gateways {
+        if cancel.is_cancelled() {
+            return outcome;
+        }
+        let can_cover = want_cover && gateway.search;
+        let can_lyrics = (want_lyrics || want_translation)
+            && gateway.lyrics
+            && (gateway.linked_remote_id.is_some() || gateway.search);
+        if !can_cover && !can_lyrics {
+            continue;
+        }
         let part = lookup_local_media_gateway(
             &gateway.source,
             gateway.options.clone(),
@@ -9482,33 +10049,49 @@ fn lookup_local_media_worker(
             artist,
             album,
             duration_ms,
-            need_cover,
-            need_lyrics,
-            need_translation,
+            can_cover,
+            want_lyrics && can_lyrics,
+            want_translation && can_lyrics,
             cache_key,
             sidecar_target,
+            cancel,
         );
-        if outcome.cover.is_none() {
+        if cancel.is_cancelled() {
+            return outcome;
+        }
+        if can_cover && outcome.cover.is_none() {
             outcome.cover = part.cover;
         }
-        if need_lyrics || need_translation {
-            match part.lyric {
-                Some(Ok(lyric)) => {
-                    let acceptable = need_lyrics || lyric_has_translation(&lyric);
-                    if acceptable {
+        if want_cover && outcome.cover.is_some() {
+            want_cover = false;
+        }
+        if can_lyrics {
+            if want_lyrics {
+                match part.lyric {
+                    Some(Ok(lyric)) => {
                         outcome.lyric = Some(Ok(lyric));
-                        break;
+                        want_lyrics = false;
                     }
-                    last_error = Some("在线来源没有提供翻译。".into());
+                    Some(Err(error)) => last_error = Some(error),
+                    None => last_error = Some("没有找到匹配的在线歌词。".into()),
                 }
-                Some(Err(error)) => last_error = Some(error),
-                None => last_error = Some("没有找到匹配的在线歌词。".into()),
+            } else if want_translation {
+                match part.lyric {
+                    Some(Ok(lyric)) if lyric_has_translation(&lyric) => {
+                        outcome.lyric = Some(Ok(lyric));
+                        want_translation = false;
+                    }
+                    Some(Ok(_)) => last_error = Some("在线来源没有提供翻译。".into()),
+                    Some(Err(error)) => last_error = Some(error),
+                    None => last_error = Some("没有找到匹配的在线歌词。".into()),
+                }
             }
-        } else {
+        }
+        if !want_cover && !want_lyrics && !want_translation {
             break;
         }
     }
-    if (need_lyrics || need_translation) && outcome.lyric.is_none() {
+    if (want_lyrics || want_translation) && outcome.lyric.is_none() {
         outcome.lyric = Some(Err(
             last_error.unwrap_or_else(|| "没有找到匹配的在线歌词。".into())
         ));
@@ -9532,6 +10115,7 @@ fn lookup_local_media_gateway(
     need_translation: bool,
     cache_key: Option<&str>,
     sidecar_target: Option<&LyricSidecarTarget>,
+    cancel: &CancelToken,
 ) -> LocalMediaOutcome {
     let mut outcome = LocalMediaOutcome {
         cover: None,
@@ -9547,6 +10131,9 @@ fn lookup_local_media_gateway(
             return outcome;
         }
     };
+    if cancel.is_cancelled() {
+        return outcome;
+    }
     let title = title.trim();
     let linked_remote_id = linked_remote_id.map(str::trim).filter(|id| !id.is_empty());
     let mut entry = None;
@@ -9569,15 +10156,21 @@ fn lookup_local_media_gateway(
                 artist,
                 album,
                 duration_ms,
+                cancel,
             ) {
                 Ok(found) => entry = found,
-                Err(error) => search_error = Some(error),
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return outcome;
+                    }
+                    search_error = Some(error);
+                }
             }
             for query in queries.iter().skip(1) {
-                if entry.is_some() {
+                if entry.is_some() || cancel.is_cancelled() {
                     break;
                 }
-                entry = search_lyric_song_entry(
+                match search_lyric_song_entry(
                     &mut runtime,
                     provider,
                     query,
@@ -9585,14 +10178,24 @@ fn lookup_local_media_gateway(
                     artist,
                     album,
                     duration_ms,
-                )
-                .unwrap_or(None);
+                    cancel,
+                ) {
+                    Ok(found) => entry = found,
+                    Err(error) => {
+                        if cancel.is_cancelled() {
+                            return outcome;
+                        }
+                        search_error = Some(error);
+                    }
+                }
             }
             if let Some(found) = &entry
                 && need_cover
                 && let Some(url) = entry_cover_url(found)
+                && !cancel.is_cancelled()
                 && let Ok(bytes) = runtime.download_media(&url, BTreeMap::new(), 4 * 1024 * 1024)
                 && let Some(cache_key) = cache_key
+                && !cancel.is_cancelled()
             {
                 outcome.cover = save_local_online_cover(cache_key, &bytes);
             }
@@ -9614,7 +10217,7 @@ fn lookup_local_media_gateway(
             return outcome;
         };
         let result = (|| -> Result<OnlineLyric, String> {
-            let lyrics = retry_gateway_call(|| runtime.lyrics(provider, &remote_id), thread::sleep)
+            let lyrics = retry_gateway_call_for(|| runtime.lyrics(provider, &remote_id), cancel)
                 .map_err(local_media_lyrics_failure_message)?;
             let (lines, instrumental) = interpret_online_lyrics(&lyrics)?;
             Ok(OnlineLyric {
@@ -9630,6 +10233,7 @@ fn lookup_local_media_gateway(
         })();
         if let Ok(lyric) = &result
             && (need_lyrics || lyric_has_translation(lyric))
+            && !cancel.is_cancelled()
         {
             if let Some(cache_key) = cache_key {
                 save_local_online_lyric(cache_key, lyric);
@@ -9722,6 +10326,7 @@ fn online_track_rows(songs: &[OnlineSong]) -> Vec<OnlineTrackRow> {
             album: song.album.clone(),
             duration: format_duration(song.duration_ms),
             source: song.source_name.clone(),
+            group_label: String::new(),
         })
         .collect()
 }
@@ -10107,6 +10712,7 @@ fn gateway_call_failure_text(failure: GatewayCallFailure) -> String {
     match failure {
         GatewayCallFailure::Plugin(error) => network_error_text(&error.to_string()),
         GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+        GatewayCallFailure::Cancelled => "已取消".into(),
     }
 }
 
@@ -10129,18 +10735,22 @@ fn fetch_artist_songs(
     artist_id: &str,
     out: &mut Vec<OnlineSong>,
     truncated: &mut bool,
+    cancel: &CancelToken,
 ) -> Result<(), String> {
     let mut offset = 0usize;
     let mut pages = 0usize;
     loop {
+        if cancel.is_cancelled() {
+            return Err("已取消".into());
+        }
         if pages >= ARTIST_ONLINE_MAX_PAGES {
             *truncated = true;
             return Ok(());
         }
-        if pages > 0 {
-            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        if pages > 0 && cancel.sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS)) {
+            return Err("已取消".into());
         }
-        let value = retry_gateway_call(
+        let value = retry_gateway_call_for(
             || {
                 runtime.artist_songs(
                     &gateway.provider,
@@ -10149,7 +10759,7 @@ fn fetch_artist_songs(
                     offset,
                 )
             },
-            thread::sleep,
+            cancel,
         )
         .map_err(gateway_call_failure_text)?;
         let items = gateway_items(&value, "songs");
@@ -10178,18 +10788,22 @@ fn fetch_artist_albums(
     artist_id: &str,
     out: &mut Vec<OnlineArtistAlbum>,
     truncated: &mut bool,
+    cancel: &CancelToken,
 ) -> Result<(), String> {
     let mut offset = 0usize;
     let mut pages = 0usize;
     loop {
+        if cancel.is_cancelled() {
+            return Err("已取消".into());
+        }
         if pages >= ARTIST_ONLINE_MAX_PAGES {
             *truncated = true;
             return Ok(());
         }
-        if pages > 0 {
-            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        if pages > 0 && cancel.sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS)) {
+            return Err("已取消".into());
         }
-        let value = retry_gateway_call(
+        let value = retry_gateway_call_for(
             || {
                 runtime.artist_albums(
                     &gateway.provider,
@@ -10198,7 +10812,7 @@ fn fetch_artist_albums(
                     offset,
                 )
             },
-            thread::sleep,
+            cancel,
         )
         .map_err(gateway_call_failure_text)?;
         let items = gateway_items(&value, "albums");
@@ -10223,17 +10837,21 @@ fn fetch_album_songs(
     gateway: &OnlineGateway,
     album_remote_id: &str,
     out: &mut Vec<OnlineSong>,
+    cancel: &CancelToken,
 ) -> Result<(), String> {
     let mut offset = 0usize;
     let mut pages = 0usize;
     loop {
+        if cancel.is_cancelled() {
+            return Err("已取消".into());
+        }
         if pages >= ARTIST_ONLINE_MAX_PAGES {
             return Ok(());
         }
-        if pages > 0 {
-            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        if pages > 0 && cancel.sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS)) {
+            return Err("已取消".into());
         }
-        let value = retry_gateway_call(
+        let value = retry_gateway_call_for(
             || {
                 runtime.album_songs(
                     &gateway.provider,
@@ -10242,7 +10860,7 @@ fn fetch_album_songs(
                     offset,
                 )
             },
-            thread::sleep,
+            cancel,
         )
         .map_err(gateway_call_failure_text)?;
         let items = gateway_items(&value, "songs");
@@ -10268,35 +10886,64 @@ fn fetch_album_songs(
 fn run_album_songs_worker(
     gateway: OnlineGateway,
     album_remote_id: String,
+    cancel: &CancelToken,
 ) -> Result<Vec<OnlineSong>, String> {
+    if cancel.is_cancelled() {
+        return Err("已取消".into());
+    }
     let mut runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
         .map_err(|error| format!("无法加载在线插件：{error}"))?;
     let mut songs = Vec::new();
-    fetch_album_songs(&mut runtime, &gateway, &album_remote_id, &mut songs)?;
+    fetch_album_songs(&mut runtime, &gateway, &album_remote_id, &mut songs, cancel)?;
     Ok(songs)
 }
 
 /// Resolve an online album from the title and artist carried by the current
-/// online song, then fetch its tracks with the same gateway.
+/// online song, then fetch its tracks with the same gateway. The cover is a
+/// separate phase (`download_online_album_cover`) so a slow cover request can
+/// never delay the track list.
+///
+/// Real-plugin sampling (2027-01-02) showed `title artist` ranks the exact
+/// album first more reliably than a title-only query (9/10 vs 8/10 on
+/// NetEase), so the specific query is tried first and the title alone is the
+/// fallback.
+fn online_album_search_queries(title: &str, artist: &str) -> Vec<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Vec::new();
+    }
+    let artist = artist.trim();
+    let mut queries = Vec::new();
+    if !artist.is_empty() {
+        queries.push(format!("{title} {artist}"));
+    }
+    queries.push(title.to_string());
+    queries
+}
+
 fn run_online_album_lookup_worker(
     gateway: OnlineGateway,
     placeholder: OnlineArtistAlbum,
+    cancel: &CancelToken,
 ) -> Result<(OnlineArtistAlbum, Vec<OnlineSong>), String> {
+    if cancel.is_cancelled() {
+        return Err("已取消".into());
+    }
     let mut runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone())
         .map_err(|error| format!("无法加载在线插件：{error}"))?;
-    let mut queries = vec![placeholder.title.clone()];
-    if !placeholder.artist.trim().is_empty() {
-        queries.push(format!("{} {}", placeholder.title, placeholder.artist));
-    }
+    let queries = online_album_search_queries(&placeholder.title, &placeholder.artist);
     let mut resolved = None;
     let mut problem = String::new();
     for (index, query) in queries.iter().enumerate() {
-        if index > 0 {
-            thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+        if cancel.is_cancelled() {
+            return Err("已取消".into());
         }
-        match retry_gateway_call(
+        if index > 0 && cancel.sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS)) {
+            return Err("已取消".into());
+        }
+        match retry_gateway_call_for(
             || runtime.search_albums(&gateway.provider, query, 20, 0),
-            thread::sleep,
+            cancel,
         ) {
             Ok(value) if value.get("error").is_none() => {
                 if let Some(album) = pick_online_album(
@@ -10311,6 +10958,7 @@ fn run_online_album_lookup_worker(
                 }
             }
             Ok(value) => problem = gateway_error_text(&value),
+            Err(GatewayCallFailure::Cancelled) => return Err("已取消".into()),
             Err(failure) => problem = gateway_call_failure_text(failure),
         }
     }
@@ -10324,16 +10972,41 @@ fn run_online_album_lookup_worker(
     // Keep the id that the album page was opened with; the remote id is what
     // the gateway's albumSongs operation needs.
     album.id = placeholder.id;
-    if album.cover_path.is_none()
-        && let Some(url) = album.cover_url.clone()
-        && let Ok(bytes) =
-            runtime.download_media(&url, BTreeMap::new(), ARTIST_ALBUM_COVER_MAX_BYTES)
-    {
-        album.cover_path = save_artist_album_cover(&album.plugin_id, &album.remote_id, &bytes);
-    }
     let mut songs = Vec::new();
-    fetch_album_songs(&mut runtime, &gateway, &album.remote_id, &mut songs)?;
+    fetch_album_songs(&mut runtime, &gateway, &album.remote_id, &mut songs, cancel)?;
     Ok((album, songs))
+}
+
+/// Download and cache one online album cover. Runs after the album's tracks
+/// were already handed to the backend; a failed or cancelled download simply
+/// returns `None` and never blocks or removes the tracks.
+fn download_online_album_cover(
+    gateway: &OnlineGateway,
+    album: &OnlineArtistAlbum,
+    cancel: &CancelToken,
+) -> Option<PathBuf> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    if let Some(cached) = album
+        .cover_path
+        .clone()
+        .or_else(|| artist_album_cover_path(&album.plugin_id, &album.remote_id))
+    {
+        return Some(cached);
+    }
+    let url = album.cover_url.as_deref()?;
+    let runtime = PluginRuntime::with_options(&gateway.source, gateway.options.clone()).ok()?;
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let bytes = runtime
+        .download_media(url, BTreeMap::new(), ARTIST_ALBUM_COVER_MAX_BYTES)
+        .ok()?;
+    if cancel.is_cancelled() {
+        return None;
+    }
+    save_artist_album_cover(&album.plugin_id, &album.remote_id, &bytes)
 }
 
 /// Recover the remote artist names carried by a linked online song. The
@@ -10345,6 +11018,7 @@ fn linked_artist_queries(
     gateway: &OnlineGateway,
     hints: &[ArtistLinkHint],
     artist: &str,
+    cancel: &CancelToken,
 ) -> Vec<String> {
     let credits = artist_search_queries(artist);
     let mut queries: Vec<String> = Vec::new();
@@ -10353,9 +11027,12 @@ fn linked_artist_queries(
         .filter(|hint| hint.plugin_id == gateway.plugin_id)
         .take(ARTIST_LINK_HINTS_MAX)
     {
-        let Ok(value) = retry_gateway_call(
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Ok(value) = retry_gateway_call_for(
             || runtime.call("song", serde_json::json!({ "id": hint.remote_id })),
-            thread::sleep,
+            cancel,
         ) else {
             continue;
         };
@@ -10405,6 +11082,7 @@ fn run_artist_online_worker(
     gateways: Vec<OnlineGateway>,
     artist: String,
     link_hints: Vec<ArtistLinkHint>,
+    cancel: &CancelToken,
 ) -> ArtistOnlineOutcome {
     let mut songs = Vec::new();
     let mut albums = Vec::new();
@@ -10414,6 +11092,9 @@ fn run_artist_online_worker(
     let avatar_key = artist_avatar_cache_key(&artist);
     let mut avatar: Option<PathBuf> = None;
     for gateway in gateways {
+        if cancel.is_cancelled() {
+            break;
+        }
         providers += 1;
         let mut runtime =
             match PluginRuntime::with_options(&gateway.source, gateway.options.clone()) {
@@ -10423,7 +11104,13 @@ fn run_artist_online_worker(
                     continue;
                 }
             };
-        let linked = linked_artist_queries(&mut runtime, &gateway, &link_hints, &artist);
+        if cancel.is_cancelled() {
+            break;
+        }
+        let linked = linked_artist_queries(&mut runtime, &gateway, &link_hints, &artist, cancel);
+        if cancel.is_cancelled() {
+            break;
+        }
         let queries = if linked.is_empty() {
             artist_search_queries(&artist)
         } else {
@@ -10433,12 +11120,15 @@ fn run_artist_online_worker(
         let mut lookup_failed: Option<String> = None;
         let mut avatar_url: Option<String> = None;
         for (index, query) in queries.iter().enumerate() {
-            if index > 0 {
-                thread::sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS));
+            if cancel.is_cancelled() {
+                break;
             }
-            match retry_gateway_call(
+            if index > 0 && cancel.sleep(Duration::from_millis(ARTIST_ONLINE_PAGE_DELAY_MS)) {
+                break;
+            }
+            match retry_gateway_call_for(
                 || runtime.search_artists(&gateway.provider, query, 20, 0),
-                thread::sleep,
+                cancel,
             ) {
                 Ok(value) => {
                     if let Some(pick) = pick_online_artist(&value, query) {
@@ -10450,8 +11140,12 @@ fn run_artist_online_worker(
                         }
                     }
                 }
+                Err(GatewayCallFailure::Cancelled) => break,
                 Err(failure) => lookup_failed = Some(gateway_call_failure_text(failure)),
             }
+        }
+        if cancel.is_cancelled() {
+            break;
         }
         if artist_ids.is_empty() {
             problems.push(format!(
@@ -10463,28 +11157,51 @@ fn run_artist_online_worker(
         }
         if avatar.is_none()
             && let Some(url) = avatar_url.as_deref()
+            && !cancel.is_cancelled()
             && let Ok(bytes) = runtime.download_media(url, BTreeMap::new(), ARTIST_AVATAR_MAX_BYTES)
+            && !cancel.is_cancelled()
         {
             avatar = save_artist_cover(&avatar_key, &bytes);
         }
-        let mut failed = false;
         for id in &artist_ids {
-            if let Err(error) =
-                fetch_artist_songs(&mut runtime, &gateway, id, &mut songs, &mut truncated)
-            {
-                problems.push(format!("{}：{error}", gateway.plugin_name));
-                failed = true;
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Err(error) = fetch_artist_songs(
+                &mut runtime,
+                &gateway,
+                id,
+                &mut songs,
+                &mut truncated,
+                cancel,
+            ) {
+                if !cancel.is_cancelled() {
+                    problems.push(format!("{}：{error}", gateway.plugin_name));
+                }
                 break;
             }
         }
-        if failed {
-            continue;
+        if cancel.is_cancelled() {
+            break;
         }
+        // Songs and albums are independent APIs: failing to page songs must
+        // not skip this gateway's albums. Songs already collected before the
+        // failing page stay in `songs`.
         for id in &artist_ids {
-            if let Err(error) =
-                fetch_artist_albums(&mut runtime, &gateway, id, &mut albums, &mut truncated)
-            {
-                problems.push(format!("{}：{error}", gateway.plugin_name));
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Err(error) = fetch_artist_albums(
+                &mut runtime,
+                &gateway,
+                id,
+                &mut albums,
+                &mut truncated,
+                cancel,
+            ) {
+                if !cancel.is_cancelled() {
+                    problems.push(format!("{}：{error}", gateway.plugin_name));
+                }
                 break;
             }
         }
@@ -10500,16 +11217,92 @@ fn run_artist_online_worker(
     }
 }
 
-/// Download covers for the online albums of an artist page in the background.
-/// Each batch wakes the backend so covers appear as they arrive.
-fn run_artist_album_cover_worker(
-    gateways: Vec<OnlineGateway>,
-    generation: u64,
-    jobs: Vec<ArtistAlbumCoverJob>,
-    tx: mpsc::Sender<OnlineTaskResult>,
+/// Single runner for artist catalog lookups. A newer artist request replaces
+/// the pending job and cancels the running one at its next checkpoint.
+fn run_artist_flight(
+    flight: Arc<FlightQueue<ArtistJob>>,
+    tx: Sender<OnlineTaskResult>,
     wake: Option<Waker>,
 ) {
+    while let Some(job) = flight.next() {
+        if job.cancel.is_cancelled() {
+            continue;
+        }
+        let worker_artist = job.artist.clone();
+        let outcome = catch_worker_panic(|| {
+            run_artist_online_worker(
+                job.gateways.clone(),
+                worker_artist,
+                job.link_hints.clone(),
+                &job.cancel,
+            )
+        })
+        .unwrap_or_else(|()| ArtistOnlineOutcome {
+            artist: job.artist.clone(),
+            songs: Vec::new(),
+            albums: Vec::new(),
+            avatar: None,
+            providers: 1,
+            problems: vec!["在线来源查找后台任务异常终止".into()],
+            truncated: false,
+        });
+        if job.cancel.is_cancelled() {
+            continue;
+        }
+        let cover_jobs: Vec<ArtistAlbumCoverJob> = outcome
+            .albums
+            .iter()
+            .filter_map(|album| {
+                let url = album.cover_url.as_ref()?;
+                if album.cover_path.is_some()
+                    || artist_album_cover_path(&album.plugin_id, &album.remote_id).is_some()
+                {
+                    return None;
+                }
+                Some(ArtistAlbumCoverJob {
+                    album_id: album.id.clone(),
+                    plugin_id: album.plugin_id.clone(),
+                    remote_id: album.remote_id.clone(),
+                    url: url.clone(),
+                })
+            })
+            .collect();
+        let generation = job.generation;
+        let _ = tx.send(OnlineTaskResult::Artist {
+            generation,
+            outcome,
+        });
+        if let Some(wake) = &wake {
+            wake();
+        }
+        if !cover_jobs.is_empty() {
+            run_artist_album_cover_worker(
+                &job.gateways,
+                generation,
+                cover_jobs,
+                &tx,
+                &wake,
+                &job.cancel,
+            );
+        }
+    }
+}
+
+/// Download covers for the online albums of an artist page in the background.
+/// Each batch wakes the backend so covers appear as they arrive. Cancellation
+/// is checked before every download and before saving the result.
+fn run_artist_album_cover_worker(
+    gateways: &[OnlineGateway],
+    generation: u64,
+    jobs: Vec<ArtistAlbumCoverJob>,
+    tx: &mpsc::Sender<OnlineTaskResult>,
+    wake: &Option<Waker>,
+    cancel: &CancelToken,
+) {
     for gateway in gateways {
+        if cancel.is_cancelled() {
+            return;
+        }
         let mine: Vec<&ArtistAlbumCoverJob> = jobs
             .iter()
             .filter(|job| job.plugin_id == gateway.plugin_id)
@@ -10523,36 +11316,40 @@ fn run_artist_album_cover_worker(
         };
         let mut batch: Vec<String> = Vec::new();
         for job in mine {
+            if cancel.is_cancelled() {
+                return;
+            }
             let cached = artist_album_cover_path(&job.plugin_id, &job.remote_id);
-            if cached.is_some()
-                || runtime
-                    .download_media(&job.url, BTreeMap::new(), ARTIST_ALBUM_COVER_MAX_BYTES)
-                    .ok()
-                    .and_then(|bytes| {
-                        save_artist_album_cover(&job.plugin_id, &job.remote_id, &bytes)
-                    })
-                    .is_some()
+            if cached.is_some() {
+                batch.push(job.album_id.clone());
+            } else if !cancel.is_cancelled()
+                && let Ok(bytes) =
+                    runtime.download_media(&job.url, BTreeMap::new(), ARTIST_ALBUM_COVER_MAX_BYTES)
+                && !cancel.is_cancelled()
+                && save_artist_album_cover(&job.plugin_id, &job.remote_id, &bytes).is_some()
             {
                 batch.push(job.album_id.clone());
             }
-            if batch.len() >= 4 {
+            if batch.len() >= 4 && !cancel.is_cancelled() {
                 let _ = tx.send(OnlineTaskResult::ArtistAlbumCovers {
                     generation,
                     album_ids: std::mem::take(&mut batch),
                 });
-                if let Some(wake) = &wake {
+                if let Some(wake) = wake {
                     wake();
                 }
             }
             #[cfg(not(test))]
-            thread::sleep(Duration::from_millis(80));
+            if cancel.sleep(Duration::from_millis(80)) {
+                return;
+            }
         }
-        if !batch.is_empty() {
+        if !batch.is_empty() && !cancel.is_cancelled() {
             let _ = tx.send(OnlineTaskResult::ArtistAlbumCovers {
                 generation,
                 album_ids: batch,
             });
-            if let Some(wake) = &wake {
+            if let Some(wake) = wake {
                 wake();
             }
         }
@@ -10590,45 +11387,138 @@ fn artist_online_status_text(outcome: &ArtistOnlineOutcome) -> String {
     parts.join(" · ")
 }
 
-fn run_online_search_worker(gateways: Vec<OnlineGateway>, keyword: String) -> OnlineSearchOutcome {
-    let mut songs = Vec::new();
+/// Single runner for online searches. Only one search thread exists per
+/// backend; a new query replaces the pending job and cancels the running one,
+/// which then exits at its next checkpoint and the runner picks the latest.
+fn run_search_flight(
+    flight: Arc<FlightQueue<SearchJob>>,
+    tx: Sender<OnlineTaskResult>,
+    wake: Option<Waker>,
+) {
+    while let Some(job) = flight.next() {
+        if job.cancel.is_cancelled() {
+            continue;
+        }
+        let result = catch_worker_panic(|| {
+            run_online_search_worker(
+                &job.gateways,
+                &job.keyword,
+                job.generation,
+                &job.cancel,
+                &tx,
+                wake.as_ref(),
+            )
+        });
+        if result.is_err() {
+            let _ = tx.send(OnlineTaskResult::SearchFinished {
+                generation: job.generation,
+                providers: 0,
+                problems: Vec::new(),
+                cancelled: false,
+                error: Some("在线搜索后台任务异常终止".into()),
+            });
+            if let Some(wake) = &wake {
+                wake();
+            }
+        }
+    }
+}
+
+/// Query every enabled gateway serially, emitting each gateway's normalized
+/// results as soon as it finishes. Transient transport/rate-limit failures are
+/// retried with the shared backoff; business errors are not retried. Every
+/// attempt and backoff wait is cancellable.
+fn run_online_search_worker(
+    gateways: &[OnlineGateway],
+    keyword: &str,
+    generation: u64,
+    cancel: &CancelToken,
+    tx: &Sender<OnlineTaskResult>,
+    wake: Option<&Waker>,
+) -> OnlineSearchOutcome {
+    let mut songs_all = Vec::new();
     let mut problems = Vec::new();
     let mut providers = 0usize;
-    for gateway in gateways {
+    let mut cancelled = false;
+    for (order, gateway) in gateways.iter().enumerate() {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         providers += 1;
-        let mut runtime = match PluginRuntime::with_options(&gateway.source, gateway.options) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                problems.push(format!("{}：{error}", gateway.plugin_name));
-                continue;
-            }
-        };
-        match runtime.search(&gateway.provider, &keyword, 20, 0) {
-            Ok(value) if value.get("error").is_none() => {
-                if let Some(items) = value.get("songs").and_then(serde_json::Value::as_array) {
-                    for item in items {
-                        if let Some(song) = online_song_from_item(
-                            item,
-                            &gateway.plugin_id,
-                            &gateway.provider,
-                            &gateway.plugin_name,
-                        ) {
-                            songs.push(song);
+        let mut gateway_songs = Vec::new();
+        let mut problem: Option<String> = None;
+        match PluginRuntime::with_options(&gateway.source, gateway.options.clone()) {
+            Ok(mut runtime) => {
+                match retry_gateway_call_for(
+                    || runtime.search(&gateway.provider, keyword, 20, 0),
+                    cancel,
+                ) {
+                    Ok(value) => {
+                        if let Some(items) =
+                            value.get("songs").and_then(serde_json::Value::as_array)
+                        {
+                            for item in items {
+                                if let Some(song) = online_song_from_item(
+                                    item,
+                                    &gateway.plugin_id,
+                                    &gateway.provider,
+                                    &gateway.plugin_name,
+                                ) {
+                                    gateway_songs.push(song);
+                                }
+                            }
                         }
+                    }
+                    Err(GatewayCallFailure::Cancelled) => cancelled = true,
+                    Err(failure) => {
+                        problem = Some(format!(
+                            "{}：{}",
+                            gateway.plugin_name,
+                            gateway_call_failure_text(failure)
+                        ));
                     }
                 }
             }
-            Ok(value) => problems.push(format!(
-                "{}：{}",
-                gateway.plugin_name,
-                gateway_error_text(&value)
-            )),
-            Err(error) => problems.push(format!("{}：{error}", gateway.plugin_name)),
+            Err(error) => {
+                problem = Some(format!("{}：{error}", gateway.plugin_name));
+            }
+        }
+        if cancelled || cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let gateway_songs = online_search::dedupe_online_songs(gateway_songs);
+        if let Some(problem) = &problem {
+            problems.push(problem.clone());
+        }
+        songs_all.extend(gateway_songs.iter().cloned());
+        let _ = tx.send(OnlineTaskResult::SearchGateway {
+            generation,
+            order,
+            songs: gateway_songs,
+            problem,
+        });
+        if let Some(wake) = wake {
+            wake();
         }
     }
+    if cancel.is_cancelled() {
+        cancelled = true;
+    }
+    let _ = tx.send(OnlineTaskResult::SearchFinished {
+        generation,
+        providers,
+        problems: problems.clone(),
+        cancelled,
+        error: None,
+    });
+    if let Some(wake) = wake {
+        wake();
+    }
     OnlineSearchOutcome {
-        keyword,
-        songs,
+        keyword: keyword.to_string(),
+        songs: songs_all,
         providers,
         problems,
     }
@@ -10865,6 +11755,7 @@ impl StreamResumeState {
 /// Stream a resolved media URL directly to `destination` instead of buffering
 /// the whole track in memory; only a small chunk buffer is held at once.
 fn stream_online_to_file(
+    plugin_id: &str,
     permissions: &lilt_lua::Permissions,
     source: &ResolvedOnlineStream,
     destination: &Path,
@@ -10876,7 +11767,8 @@ fn stream_online_to_file(
         let result = (|| -> Result<(), String> {
             let mut file = fs::File::create(destination)
                 .map_err(|error| format!("无法写入下载文件：{error}"))?;
-            let outcome = lilt_lua::download_media_stream(
+            let outcome = lilt_lua::download_media_stream_for_plugin(
+                plugin_id,
                 permissions,
                 &source.url,
                 source.headers.clone(),
@@ -10934,6 +11826,7 @@ fn online_start_buffer_bytes(song: &OnlineSong, source: &ResolvedOnlineStream) -
 }
 
 fn stream_online_media(
+    plugin_id: &str,
     permissions: &lilt_lua::Permissions,
     url: &str,
     headers: BTreeMap<String, String>,
@@ -10961,7 +11854,8 @@ fn stream_online_media(
             attempt_headers.insert("Range".into(), format!("bytes={written}-"));
             attempt_headers.insert("If-Range".into(), validator);
         }
-        let outcome = lilt_lua::download_media_stream(
+        let outcome = lilt_lua::download_media_stream_for_plugin(
+            plugin_id,
             permissions,
             url,
             attempt_headers,
@@ -11046,6 +11940,7 @@ fn stream_online_media(
 }
 
 fn spawn_online_stream_download(
+    plugin_id: String,
     permissions: lilt_lua::Permissions,
     url: String,
     headers: BTreeMap<String, String>,
@@ -11056,7 +11951,14 @@ fn spawn_online_stream_download(
     let spawned = thread::Builder::new()
         .name("lilt-online-stream".into())
         .spawn(move || {
-            match stream_online_media(&permissions, &url, headers, &mut writer, &thread_gate) {
+            match stream_online_media(
+                &plugin_id,
+                &permissions,
+                &url,
+                headers,
+                &mut writer,
+                &thread_gate,
+            ) {
                 Ok(()) => {
                     thread_gate.finish();
                     // Cache commit failures must not turn into playback
@@ -11156,6 +12058,7 @@ fn online_play_audio_worker(
     let gate = StreamGate::new();
     gate.set_total_bytes(total_bytes);
     spawn_online_stream_download(
+        song.plugin_id.clone(),
         runtime.manifest().permissions.clone(),
         source.url,
         source.headers,
@@ -11987,7 +12890,7 @@ fn run_online_download_worker(
             let path = unique_download_path(dir, stem, &suffix);
             let nonce = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
             let temp = dir.join(format!(".{stem}.tmp-{nonce}"));
-            stream_online_to_file(&permissions, &resolved, &temp)?;
+            stream_online_to_file(&song.plugin_id, &permissions, &resolved, &temp)?;
             let enrichment = enrich_download_file(&mut runtime, &temp, song);
             if stream_cache::atomic_replace(&temp, &path).is_err() {
                 let _ = fs::remove_file(&temp);
@@ -12025,7 +12928,7 @@ fn run_online_download_worker(
                 fs::create_dir_all(&export_dir)
                     .map_err(|error| format!("无法创建下载暂存目录：{error}"))?;
                 let temp = staging.join(format!(".{stem}.part"));
-                stream_online_to_file(&permissions, &resolved, &temp)?;
+                stream_online_to_file(&song.plugin_id, &permissions, &resolved, &temp)?;
                 let enrichment = enrich_download_file(&mut runtime, &temp, song);
                 let file_name = format!("{stem}.{suffix}");
                 let staged = export_dir.join(&file_name);
@@ -12182,6 +13085,7 @@ fn run_remote_playlists_worker(
         .map_err(|failure| match failure {
             GatewayCallFailure::Plugin(error) => error.to_string(),
             GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+            GatewayCallFailure::Cancelled => "已取消".into(),
         })?;
         let items =
             remote_playlist_page_items(&value).ok_or_else(|| "远程歌单列表格式无效".to_string())?;
@@ -12231,6 +13135,7 @@ fn run_remote_playlist_songs_worker(
         .map_err(|failure| match failure {
             GatewayCallFailure::Plugin(error) => error.to_string(),
             GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+            GatewayCallFailure::Cancelled => "已取消".into(),
         })?;
         let items =
             remote_playlist_song_items(&value).ok_or_else(|| "远程歌单曲目格式无效".to_string())?;
@@ -12309,6 +13214,7 @@ fn run_online_favorites_worker(
         .map_err(|failure| match failure {
             GatewayCallFailure::Plugin(error) => error.to_string(),
             GatewayCallFailure::Gateway(value) => gateway_error_text(&value),
+            GatewayCallFailure::Cancelled => "已取消".into(),
         })?;
         let items = value
             .as_array()
@@ -13167,16 +14073,23 @@ fn qr_png_bytes(text: &str) -> Option<Vec<u8>> {
     encode_png_rgb(dimension, dimension, &pixels)
 }
 
-fn online_fetch_media_worker(
+/// Fetch and cache the cover of the current online song. Returns the cached
+/// path when the download finished; checks cancellation before the request
+/// and before writing the file.
+fn online_fetch_cover(
     runtime: &mut PluginRuntime,
     song: &OnlineSong,
-    lyric_name: &str,
-) -> OnlineMediaOutcome {
-    let cover_path = song.cover_url.as_deref().and_then(|url| {
+    cancel: &CancelToken,
+) -> Option<String> {
+    song.cover_url.as_deref().and_then(|url| {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let bytes = runtime
             .download_media(url, BTreeMap::new(), 4 * 1024 * 1024)
             .ok()?;
-        if bytes.is_empty() {
+        // A cancelled track switch must not write a stale cover file.
+        if bytes.is_empty() || cancel.is_cancelled() {
             return None;
         }
         let cover_dir = data_dir().join("covers");
@@ -13192,30 +14105,57 @@ fn online_fetch_media_worker(
             let _ = generate_cover_thumb(&path, &key, THUMB_DETAIL_SIDE);
         }
         Some(path.display().to_string())
-    });
-    let lyric = (|| -> Result<OnlineLyric, String> {
-        let value = retry_gateway_call(
-            || runtime.lyrics(&song.provider, &song.remote_id),
-            thread::sleep,
-        )
+    })
+}
+
+/// Fetch the lyrics of the current online song. A cancelled scope returns an
+/// error without starting the request.
+fn online_fetch_lyrics(
+    runtime: &mut PluginRuntime,
+    song: &OnlineSong,
+    lyric_name: &str,
+    cancel: &CancelToken,
+) -> Result<OnlineLyric, String> {
+    if cancel.is_cancelled() {
+        return Err("已取消".into());
+    }
+    let value = retry_gateway_call_for(|| runtime.lyrics(&song.provider, &song.remote_id), cancel)
         .map_err(local_media_lyrics_failure_message)?;
-        let (lines, instrumental) = interpret_online_lyrics(&value)?;
-        Ok(OnlineLyric {
-            lines,
-            source: format!("在线来源 · {lyric_name}"),
-            note: if instrumental {
-                format!("{lyric_name} 标记这首歌为纯音乐，没有歌词。")
-            } else {
-                format!("歌词由已启用的插件 {lyric_name} 提供。")
-            },
-            instrumental,
-        })
-    })();
-    OnlineMediaOutcome {
+    let (lines, instrumental) = interpret_online_lyrics(&value)?;
+    Ok(OnlineLyric {
+        lines,
+        source: format!("在线来源 · {lyric_name}"),
+        note: if instrumental {
+            format!("{lyric_name} 标记这首歌为纯音乐，没有歌词。")
+        } else {
+            format!("歌词由已启用的插件 {lyric_name} 提供。")
+        },
+        instrumental,
+    })
+}
+
+fn online_fetch_media_worker(
+    runtime: &mut PluginRuntime,
+    song: &OnlineSong,
+    lyric_name: &str,
+    cancel: &CancelToken,
+) -> Option<OnlineMediaOutcome> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let cover_path = online_fetch_cover(runtime, song, cancel);
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let lyric = online_fetch_lyrics(runtime, song, lyric_name, cancel);
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(OnlineMediaOutcome {
         track_id: song.id.clone(),
         cover_path,
         lyric,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13234,9 +14174,9 @@ fn run_online_play_worker(
     tx: Sender<OnlineTaskResult>,
     wake: Option<Waker>,
 ) {
-    let mut runtime = match PluginRuntime::with_options(&source, options) {
-        Ok(runtime) => runtime,
-        Err(error) => {
+    let mut runtime = match catch_worker_panic(|| PluginRuntime::with_options(&source, options)) {
+        Ok(Ok(runtime)) => runtime,
+        Ok(Err(error)) => {
             let _ = tx.send(OnlineTaskResult::PlayAudio {
                 generation,
                 outcome: Err(OnlinePlayFailure {
@@ -13249,18 +14189,34 @@ fn run_online_play_worker(
             }
             return;
         }
+        Err(()) => {
+            let _ = tx.send(OnlineTaskResult::PlayAudio {
+                generation,
+                outcome: Err(OnlinePlayFailure {
+                    source_name,
+                    message: "在线播放后台任务异常终止".into(),
+                }),
+            });
+            if let Some(wake) = wake {
+                wake();
+            }
+            return;
+        }
     };
-    match online_play_audio_worker(
-        &mut runtime,
-        &cache,
-        &cancel,
-        &song,
-        &quality_key,
-        &source_name,
-        playing,
-        resume_ms,
-    ) {
-        Ok(audio) => {
+    let audio_outcome = catch_worker_panic(|| {
+        online_play_audio_worker(
+            &mut runtime,
+            &cache,
+            &cancel,
+            &song,
+            &quality_key,
+            &source_name,
+            playing,
+            resume_ms,
+        )
+    });
+    match audio_outcome {
+        Ok(Ok(audio)) => {
             let _ = tx.send(OnlineTaskResult::PlayAudio {
                 generation,
                 outcome: Ok(audio),
@@ -13268,22 +14224,61 @@ fn run_online_play_worker(
             if let Some(wake) = &wake {
                 wake();
             }
-            let outcome = online_fetch_media_worker(&mut runtime, &song, &lyric_name);
-            let _ = tx.send(OnlineTaskResult::PlayMedia {
-                generation,
-                outcome,
-            });
-            if let Some(wake) = wake {
-                wake();
+            // Cover/lyrics are auxiliary: a cancelled or switched-away track
+            // must not start further media requests or write stale covers.
+            if cancel.is_cancelled() {
+                return;
+            }
+            match catch_worker_panic(|| {
+                online_fetch_media_worker(&mut runtime, &song, &lyric_name, &cancel)
+            }) {
+                Ok(Some(outcome)) if !cancel.is_cancelled() => {
+                    let _ = tx.send(OnlineTaskResult::PlayMedia {
+                        generation,
+                        outcome,
+                    });
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+                Err(()) if !cancel.is_cancelled() => {
+                    let outcome = OnlineMediaOutcome {
+                        track_id: song.id.clone(),
+                        cover_path: None,
+                        lyric: Err("在线封面/歌词后台任务异常终止".into()),
+                    };
+                    let _ = tx.send(OnlineTaskResult::PlayMedia {
+                        generation,
+                        outcome,
+                    });
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+                _ => {}
             }
         }
-        Err(message) => {
+        Ok(Err(message)) => {
             if !cancel.is_cancelled() {
                 let _ = tx.send(OnlineTaskResult::PlayAudio {
                     generation,
                     outcome: Err(OnlinePlayFailure {
                         source_name,
                         message,
+                    }),
+                });
+            }
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+        Err(()) => {
+            if !cancel.is_cancelled() {
+                let _ = tx.send(OnlineTaskResult::PlayAudio {
+                    generation,
+                    outcome: Err(OnlinePlayFailure {
+                        source_name,
+                        message: "在线播放后台任务异常终止".into(),
                     }),
                 });
             }
@@ -14773,7 +15768,7 @@ impl lilt::Engine for Backend {
                     self.release_current_audio_lease();
                     self.cancel_active_online_stream();
                     if self.state.current_online {
-                        self.state.online_status =
+                        self.state.online_play_status =
                             format!("{} · 播放失败：{error}", self.state.current_source);
                     }
                     self.state.feedback = format!("播放失败：{error}");
@@ -15570,17 +16565,17 @@ impl lilt::Commands for Backend {
         self.page = 0;
         // One search entry point: local matches first, then every enabled Lua
         // gateway that declares the search capability. Online failures stay
-        // in online_status and never hide local results.
+        // in online_search_status and never hide local results.
         self.rebuild_view();
         let keyword = self.query.clone();
         if keyword.trim().is_empty() {
             self.clear_online_results();
-            self.state.online_status = "输入关键词后同时搜索本地曲库与在线来源。".into();
+            self.state.online_search_status = "输入关键词后同时搜索本地曲库与在线来源。".into();
         } else if self.lua_enabled {
             self.start_online_search(&keyword);
         } else {
             self.clear_online_results();
-            self.state.online_status = "Lua 插件已关闭，只显示本地搜索结果。".into();
+            self.state.online_search_status = "Lua 插件已关闭，只显示本地搜索结果。".into();
         }
         Ok(())
     }
@@ -15921,6 +16916,9 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         match self.resolve_album(&album) {
             Ok((album_id, _)) => {
+                if self.online_album_failed && self.online_album_requested == album_id {
+                    self.online_album_requested.clear();
+                }
                 self.selected_album = album_id;
                 self.online_album_info = None;
                 self.navigate(Page::Album);
@@ -15941,6 +16939,9 @@ impl lilt::Commands for Backend {
                     .find(|candidate| candidate.id == album)
                     .cloned()
                 {
+                    if self.online_album_failed && self.online_album_requested == online.id {
+                        self.online_album_requested.clear();
+                    }
                     self.selected_album = online.id.clone();
                     self.online_album_info = Some(online);
                     self.navigate(Page::Album);
@@ -15958,6 +16959,9 @@ impl lilt::Commands for Backend {
                 {
                     let placeholder_id =
                         format!("{}:album-search:{}", info.song.plugin_id, info.song.album);
+                    if self.online_album_failed && self.online_album_requested == placeholder_id {
+                        self.online_album_requested.clear();
+                    }
                     self.selected_album = placeholder_id.clone();
                     self.online_album_info = Some(OnlineArtistAlbum {
                         id: placeholder_id,
@@ -15985,6 +16989,9 @@ impl lilt::Commands for Backend {
         let artist = artist.trim().to_string();
         if artist.is_empty() {
             return Err(CommandError::new("unknown_artist", "没有找到这位艺术家"));
+        }
+        if self.artist_online_failed && self.artist_online_requested == artist {
+            self.artist_online_requested.clear();
         }
         self.selected_artist = artist;
         self.navigate(Page::Artist);
@@ -16053,6 +17060,38 @@ impl lilt::Commands for Backend {
             self.remote_playlists_sync_last = None;
             self.start_remote_playlists_sync();
         }
+        self.rebuild_view();
+        Ok(())
+    }
+
+    fn toggle_remote_playlist_source(&mut self, id: String) -> Result<(), CommandError> {
+        self.ensure_initialized();
+        let Some(has_playlists) = self
+            .state
+            .remote_playlist_sources
+            .iter()
+            .find(|source| source.id == id)
+            .map(|source| source.has_playlists)
+        else {
+            return Err(CommandError::new(
+                "unknown_remote_playlist_source",
+                "没有找到这个远程歌单来源",
+            ));
+        };
+        if !has_playlists {
+            return Ok(());
+        }
+        if let Some(index) = self
+            .persist
+            .collapsed_remote_playlist_sources
+            .iter()
+            .position(|source_id| source_id == &id)
+        {
+            self.persist.collapsed_remote_playlist_sources.remove(index);
+        } else {
+            self.persist.collapsed_remote_playlist_sources.push(id);
+        }
+        self.save_persist();
         self.rebuild_view();
         Ok(())
     }
@@ -16342,7 +17381,7 @@ impl lilt::Commands for Backend {
             if let Some(audio) = &self.audio {
                 let _ = audio.stop();
             }
-            self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+            self.bump_lyric_lookup_generation();
             self.cancel_active_online_stream();
             self.current_audio_path = None;
             self.online_play_generation = self.online_play_generation.wrapping_add(1);
@@ -16368,7 +17407,7 @@ impl lilt::Commands for Backend {
                     if let Some(audio) = &self.audio {
                         let _ = audio.stop();
                     }
-                    self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+                    self.bump_lyric_lookup_generation();
                     self.cancel_active_online_stream();
                     self.current_audio_path = None;
                     self.online_play_generation = self.online_play_generation.wrapping_add(1);
@@ -16699,7 +17738,7 @@ impl lilt::Commands for Backend {
         self.ensure_initialized();
         self.lua_enabled = enabled;
         self.state.lua_enabled = enabled;
-        self.lyric_lookup_generation = self.lyric_lookup_generation.wrapping_add(1);
+        self.bump_lyric_lookup_generation();
         let _ = fs::create_dir_all(data_dir());
         let _ = fs::write(lua_setting_path(), if enabled { b"1" } else { b"0" });
         if enabled {
@@ -16718,6 +17757,7 @@ impl lilt::Commands for Backend {
             self.refresh_online_provider_name();
             self.state.plugin_consent_pending = false;
             self.state.lua_status = "Lua 插件已关闭；打开开关后列出本地插件。".into();
+            self.invalidate_lyrics_lookup_state("Lua 插件已关闭，无法继续查找歌词。");
             self.hide_online_local_media();
         }
         self.rebuild_view();
@@ -18694,6 +19734,7 @@ mod tests {
             now_secs()
         ));
         fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("plugin-data")).unwrap();
         fs::write(
             dir.join("manifest.json"),
             format!(
@@ -18709,7 +19750,7 @@ mod tests {
                     "permissions": {{
                         "network": [],
                         "media": [],
-                        "storage": false,
+                        "storage": true,
                         "filesystem": false,
                         "data": []
                     }}
@@ -18719,16 +19760,92 @@ mod tests {
         .unwrap();
         fs::write(dir.join("entry.lua"), entry).unwrap();
         let source = PluginSource::load_dir(&dir).unwrap();
+        let capabilities: Vec<String> = serde_json::from_str(capabilities).unwrap();
+        let has = |name: &str| capabilities.iter().any(|capability| capability == name);
         (
             LocalMediaGateway {
                 source,
-                options: RuntimeOptions::default(),
+                options: RuntimeOptions {
+                    data_dir: Some(dir.join("plugin-data")),
+                    ..RuntimeOptions::default()
+                },
                 provider: provider.to_string(),
                 plugin_name: name.to_string(),
                 linked_remote_id: linked_remote_id.map(str::to_string),
+                search: has("search"),
+                lyrics: has("lyrics"),
             },
             dir,
         )
+    }
+
+    fn test_online_gateway(name: &str, entry: &str) -> (OnlineGateway, PathBuf, PluginSource) {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-online-gateway-{name}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("plugin-data")).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{
+                    "id": "test.{name}",
+                    "name": "Gateway {name}",
+                    "version": "0.1.0",
+                    "apiVersion": 1,
+                    "type": "gateway",
+                    "provider": "{name}",
+                    "entry": "entry.lua",
+                    "capabilities": ["search"],
+                    "permissions": {{
+                        "network": [],
+                        "media": [],
+                        "storage": true,
+                        "filesystem": false,
+                        "data": []
+                    }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("entry.lua"), entry).unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let gateway = OnlineGateway {
+            plugin_id: format!("test.{name}"),
+            provider: name.to_string(),
+            plugin_name: format!("Gateway {name}"),
+            source: source.clone(),
+            options: RuntimeOptions {
+                data_dir: Some(dir.join("plugin-data")),
+                ..RuntimeOptions::default()
+            },
+        };
+        (gateway, dir, source)
+    }
+
+    fn test_gateway_storage(dir: &Path) -> serde_json::Value {
+        fs::read(dir.join("plugin-data").join("storage.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    fn wait_for_gateway_counter(dir: &Path, key: &str, at_least: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let calls = test_gateway_storage(dir)
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if calls >= at_least {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -19501,6 +20618,7 @@ mod tests {
             "周杰伦",
             "叶惠美",
             269_000,
+            &CancelToken::new(),
         )
         .unwrap()
         .expect("the original result on a later page should win");
@@ -19524,6 +20642,152 @@ mod tests {
             local_media_gateway_order(Some("missing"), &ids),
             vec![0, 1, 2]
         );
+    }
+
+    fn local_media_test_storage_flag(gateway: &LocalMediaGateway, key: &str) -> bool {
+        let path = gateway
+            .options
+            .data_dir
+            .as_ref()
+            .expect("test gateway data dir")
+            .join("storage.json");
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).expect("test gateway wrote storage")).unwrap();
+        value.get(key).and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    #[test]
+    fn local_media_gateway_fit_keeps_cover_only_sources_when_lyrics_are_also_missing() {
+        // A search-only gateway can still supply a missing cover while lyrics
+        // are missing at the same time.
+        assert_eq!(
+            local_media_gateway_fit(true, true, false, true, false, false),
+            Some((true, false))
+        );
+        // Direct lyrics from a linked remote id do not require search.
+        assert_eq!(
+            local_media_gateway_fit(true, true, false, false, true, true),
+            Some((false, true))
+        );
+        // Without a linked id, a lyrics-only gateway cannot find the song.
+        assert_eq!(
+            local_media_gateway_fit(false, true, false, false, true, false),
+            None
+        );
+        // Translation-only lookups also require lyrics capability.
+        assert_eq!(
+            local_media_gateway_fit(false, false, true, true, false, false),
+            None
+        );
+        assert_eq!(
+            local_media_gateway_fit(true, true, false, true, true, false),
+            Some((true, true))
+        );
+    }
+
+    #[test]
+    fn local_media_cover_only_lookup_tries_later_gateways() {
+        let (first, first_dir) = local_media_test_gateway(
+            "cover-first",
+            "cover_first",
+            r#"["search"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "search" then
+                        host.storage_set("first_searched", true)
+                        return { songs = {} }
+                    end
+                    return { error = { reason = "unexpected operation" } }
+                end,
+            }"#,
+            None,
+        );
+        let (second, second_dir) = local_media_test_gateway(
+            "cover-second",
+            "cover_second",
+            r#"["search"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "search" then
+                        host.storage_set("second_searched", true)
+                        return { songs = {} }
+                    end
+                    return { error = { reason = "unexpected operation" } }
+                end,
+            }"#,
+            None,
+        );
+        let outcome = lookup_local_media_worker(
+            &[first.clone(), second.clone()],
+            "Song",
+            "Artist",
+            "Album",
+            200_000,
+            true,
+            false,
+            false,
+            None,
+            None,
+            &CancelToken::new(),
+        );
+        assert!(outcome.cover.is_none());
+        assert!(outcome.lyric.is_none());
+        assert!(local_media_test_storage_flag(&first, "first_searched"));
+        assert!(local_media_test_storage_flag(&second, "second_searched"));
+        let _ = fs::remove_dir_all(&first_dir);
+        let _ = fs::remove_dir_all(&second_dir);
+    }
+
+    #[test]
+    fn local_media_cover_lookup_continues_after_lyrics_are_found() {
+        let (first, first_dir) = local_media_test_gateway(
+            "mixed-lyrics",
+            "mixed_lyrics",
+            r#"["lyrics"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "lyrics" then
+                        return { { synced = true, lrc = "[00:01.00]First line" } }
+                    end
+                    return { error = { reason = "unexpected operation" } }
+                end,
+            }"#,
+            Some("42"),
+        );
+        let (second, second_dir) = local_media_test_gateway(
+            "mixed-cover",
+            "mixed_cover",
+            r#"["search"]"#,
+            r#"return {
+                call = function(operation, args)
+                    if operation == "search" then
+                        host.storage_set("cover_search_ran", true)
+                        return { songs = {} }
+                    end
+                    return { error = { reason = "unexpected operation" } }
+                end,
+            }"#,
+            None,
+        );
+        let outcome = lookup_local_media_worker(
+            &[first, second.clone()],
+            "Song",
+            "Artist",
+            "Album",
+            200_000,
+            true,
+            true,
+            false,
+            None,
+            None,
+            &CancelToken::new(),
+        );
+        let lyric = outcome.lyric.unwrap().unwrap();
+        assert_eq!(lyric.source, "在线来源 · mixed-lyrics");
+        assert!(outcome.cover.is_none());
+        assert!(local_media_test_storage_flag(&second, "cover_search_ran"));
+        let _ = fs::remove_dir_all(&first_dir);
+        let _ = fs::remove_dir_all(&second_dir);
     }
 
     #[test]
@@ -19647,6 +20911,7 @@ mod tests {
             false,
             None,
             None,
+            &CancelToken::new(),
         );
         let lyric = outcome.lyric.unwrap().unwrap();
         assert_eq!(lyric.lines[0].text, "Original line");
@@ -19703,6 +20968,7 @@ mod tests {
             false,
             None,
             None,
+            &CancelToken::new(),
         );
         let lyric = outcome.lyric.unwrap().unwrap();
         assert!(lyric.instrumental);
@@ -19799,6 +21065,7 @@ mod tests {
             true,
             None,
             None,
+            &CancelToken::new(),
         );
         let lyric = outcome.lyric.unwrap().unwrap();
         assert_eq!(lyric.source, "在线来源 · second");
@@ -20813,7 +22080,12 @@ return {
             },
         };
 
-        let outcome = run_artist_online_worker(vec![gateway.clone()], "林俊杰".into(), Vec::new());
+        let outcome = run_artist_online_worker(
+            vec![gateway.clone()],
+            "林俊杰".into(),
+            Vec::new(),
+            &CancelToken::new(),
+        );
         assert_eq!(outcome.artist, "林俊杰");
         assert_eq!(outcome.songs.len(), 105);
         assert_eq!(outcome.albums.len(), 3);
@@ -20834,23 +22106,106 @@ return {
         assert!(artist_online_status_text(&outcome).contains("105 首歌曲 · 3 张专辑"));
 
         // A collaboration credit resolves each side and de-duplicates rows.
-        let both =
-            run_artist_online_worker(vec![gateway.clone()], "林俊杰 / JJ Lin".into(), Vec::new());
+        let both = run_artist_online_worker(
+            vec![gateway.clone()],
+            "林俊杰 / JJ Lin".into(),
+            Vec::new(),
+            &CancelToken::new(),
+        );
         assert_eq!(both.songs.len(), 105);
         assert_eq!(both.albums.len(), 3);
         assert!(both.problems.is_empty());
 
         // Unknown names become a source problem instead of failing the page.
-        let none =
-            run_artist_online_worker(vec![gateway.clone()], "Nobody Here".into(), Vec::new());
+        let none = run_artist_online_worker(
+            vec![gateway.clone()],
+            "Nobody Here".into(),
+            Vec::new(),
+            &CancelToken::new(),
+        );
         assert!(none.songs.is_empty() && none.albums.is_empty());
         assert_eq!(none.problems.len(), 1);
         assert!(none.problems[0].contains("未找到匹配的艺术家"));
 
-        let tracks = run_album_songs_worker(gateway, "a1".into()).unwrap();
+        let tracks = run_album_songs_worker(gateway, "a1".into(), &CancelToken::new()).unwrap();
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, "test.artist:song:as1");
         assert_eq!(tracks[1].title, "Album Song 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artist_online_worker_keeps_albums_when_song_pages_fail() {
+        let dir = std::env::temp_dir().join(format!(
+            "lilt-artist-songs-fail-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(dir.join("plugin-data")).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "id": "test.artist-songs-fail",
+                "name": "Artist failing songs gateway",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "type": "gateway",
+                "provider": "test_artist_songs_fail",
+                "entry": "entry.lua",
+                "capabilities": ["search"],
+                "permissions": {
+                    "network": [],
+                    "media": [],
+                    "storage": false,
+                    "filesystem": false,
+                    "data": []
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.lua"),
+            r#"return {
+    call = function(operation, args)
+        args = args or {}
+        if operation == "search" then
+            return { artists = { { id = "7", name = "Failing Songs" } } }
+        elseif operation == "artistSongs" then
+            error("songs unavailable")
+        elseif operation == "artistAlbums" then
+            return { { id = "a1", title = "Still Visible", artists = { { name = "Failing Songs" } }, songCount = 3 } }
+        end
+        error("unsupported operation: " .. tostring(operation))
+    end,
+}"#,
+        )
+        .unwrap();
+        let source = PluginSource::load_dir(&dir).unwrap();
+        let gateway = OnlineGateway {
+            plugin_id: "test.artist-songs-fail".into(),
+            provider: "test_artist_songs_fail".into(),
+            plugin_name: "Artist failing songs gateway".into(),
+            source,
+            options: RuntimeOptions {
+                data_dir: Some(dir.join("plugin-data")),
+                ..RuntimeOptions::default()
+            },
+        };
+        let outcome = run_artist_online_worker(
+            vec![gateway],
+            "Failing Songs".into(),
+            Vec::new(),
+            &CancelToken::new(),
+        );
+        assert!(outcome.songs.is_empty());
+        assert_eq!(outcome.albums.len(), 1);
+        assert_eq!(outcome.albums[0].title, "Still Visible");
+        assert!(
+            outcome
+                .problems
+                .iter()
+                .any(|problem| problem.contains("songs unavailable"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -20941,8 +22296,12 @@ return {
         }];
 
         // The linked song's remote credit wins over the ambiguous local split.
-        let outcome =
-            run_artist_online_worker(vec![gateway.clone()], "雨良 雨衣".into(), hints.clone());
+        let outcome = run_artist_online_worker(
+            vec![gateway.clone()],
+            "雨良 雨衣".into(),
+            hints.clone(),
+            &CancelToken::new(),
+        );
         assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
         let ids: Vec<&str> = outcome.songs.iter().map(|song| song.id.as_str()).collect();
         assert_eq!(
@@ -20951,7 +22310,12 @@ return {
         );
 
         // Without a linked song the same credit falls back to its split parts.
-        let fallback = run_artist_online_worker(vec![gateway], "雨良 雨衣".into(), Vec::new());
+        let fallback = run_artist_online_worker(
+            vec![gateway],
+            "雨良 雨衣".into(),
+            Vec::new(),
+            &CancelToken::new(),
+        );
         let ids: Vec<&str> = fallback.songs.iter().map(|song| song.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -21144,7 +22508,7 @@ return {
             if args.query == "Vessels 2.0" or args.query == "Vessels 2.0 STARSET" then
                 return { albums = {
                     { id = "wrong", title = "Vessels 2.0", artists = {{ name = "Someone Else" }}, songCount = 2 },
-                    { id = "a2", title = "Vessels 2.0", artists = {{ name = "STARSET" }}, songCount = 2 },
+                    { id = "a2", title = "Vessels 2.0", artists = {{ name = "STARSET" }}, songCount = 2, coverUrl = "https://127.0.0.1:9/cover.jpg" },
                     { id = "a3", title = "Vessels", artists = {{ name = "STARSET" }}, songCount = 10 },
                 } }
             end
@@ -21186,12 +22550,21 @@ return {
             cover_path: None,
         };
 
-        let (album, songs) = run_online_album_lookup_worker(gateway, placeholder.clone()).unwrap();
+        let (album, songs) =
+            run_online_album_lookup_worker(gateway, placeholder.clone(), &CancelToken::new())
+                .unwrap();
         assert_eq!(album.id, placeholder.id);
         assert_eq!(album.remote_id, "a2");
         assert_eq!(album.title, "Vessels 2.0");
         assert_eq!(album.artist, "STARSET");
         assert_eq!(album.song_count, 2);
+        // Resolving the album returns its tracks without downloading the
+        // cover first; the cover is a separate background phase.
+        assert_eq!(
+            album.cover_url.as_deref(),
+            Some("https://127.0.0.1:9/cover.jpg")
+        );
+        assert!(album.cover_path.is_none());
         assert_eq!(songs.len(), 2);
         assert_eq!(songs[0].id, "test.album:song:as1");
         assert_eq!(songs[0].title, "Last To Fall");
@@ -21425,6 +22798,167 @@ return {
         assert_eq!(backend.state.detail_online_tracks[1].title, "第二首");
         assert_eq!(backend.state.page_label, "共 2 首");
         assert!(backend.state.detail_online_status.contains("2 首"));
+    }
+
+    #[test]
+    fn failed_artist_and_album_lookups_retry_when_explicitly_reopened() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = false;
+        backend.selected_artist = "Retry Artist".into();
+        backend.artist_online_requested = "Retry Artist".into();
+        backend.apply_artist_online(ArtistOnlineOutcome {
+            artist: "Retry Artist".into(),
+            songs: Vec::new(),
+            albums: Vec::new(),
+            avatar: None,
+            providers: 1,
+            problems: vec!["timeout".into()],
+            truncated: false,
+        });
+        assert!(backend.artist_online_failed);
+        let failed_artist_generation = backend.artist_online_generation;
+
+        // A plain rebuild must not retry a failed lookup.
+        backend.build_artist_detail();
+        assert_eq!(backend.artist_online_generation, failed_artist_generation);
+        assert!(backend.artist_online_failed);
+
+        // Explicitly re-entering the artist page clears the failed marker once
+        // and starts a new attempt (Lua is disabled here, so no thread runs).
+        <Backend as lilt::Commands>::open_artist(&mut backend, "Retry Artist".into()).unwrap();
+        assert_eq!(
+            backend.artist_online_generation,
+            failed_artist_generation + 1
+        );
+        assert!(backend.state.artist_online_status.contains("Lua"));
+        assert!(!backend.artist_online_failed);
+        backend.build_artist_detail();
+        assert_eq!(
+            backend.artist_online_generation,
+            failed_artist_generation + 1
+        );
+
+        let album = OnlineArtistAlbum {
+            id: "test.plugin:album:a1".into(),
+            remote_id: "a1".into(),
+            plugin_id: "test.plugin".into(),
+            source_name: "测试网关".into(),
+            title: "Retry Album".into(),
+            artist: "Retry Artist".into(),
+            song_count: 2,
+            cover_url: None,
+            cover_path: None,
+        };
+        backend.artist_online_albums = vec![album.clone()];
+        backend.selected_album = album.id.clone();
+        backend.online_album_info = Some(album.clone());
+        backend.online_album_requested = album.id.clone();
+        backend.online_album_generation = 9;
+        backend.state.page = Page::Artist;
+        backend.apply_online_album_songs(&album.id, Err("timeout".into()));
+        assert!(backend.online_album_failed);
+        assert!(backend.state.detail_online_status.contains("加载失败"));
+        backend.state.page = Page::Album;
+
+        backend.build_album_detail();
+        assert_eq!(backend.online_album_generation, 9);
+        assert!(backend.online_album_failed);
+
+        <Backend as lilt::Commands>::open_album(&mut backend, album.id.clone()).unwrap();
+        assert_eq!(backend.online_album_generation, 10);
+        assert_eq!(backend.online_album_requested, album.id);
+        assert!(backend.state.detail_online_status.contains("Lua"));
+        assert!(!backend.online_album_failed);
+        backend.build_album_detail();
+        assert_eq!(backend.online_album_generation, 10);
+
+        // A successful result clears the failure marker.
+        backend.apply_online_album_songs(&album.id, Ok(Vec::new()));
+        assert!(!backend.online_album_failed);
+        assert!(
+            backend
+                .state
+                .detail_online_status
+                .contains("没有可显示的曲目")
+        );
+
+        backend.artist_online_requested = "Retry Artist".into();
+        backend.apply_artist_online(ArtistOnlineOutcome {
+            artist: "Retry Artist".into(),
+            songs: vec![test_online_song(
+                "test.plugin",
+                "测试网关",
+                "s1",
+                "Recovered Song",
+                "Retry Artist",
+                "Retry Album",
+            )],
+            albums: Vec::new(),
+            avatar: None,
+            providers: 1,
+            problems: Vec::new(),
+            truncated: false,
+        });
+        assert!(!backend.artist_online_failed);
+    }
+
+    #[test]
+    fn online_search_and_play_status_stay_independent() {
+        let mut backend = Backend::default();
+        backend.lua_enabled = true;
+        backend.state.online_play_status = "正在播放测试歌曲".into();
+        backend.apply_online_search(OnlineSearchOutcome {
+            keyword: "test".into(),
+            songs: Vec::new(),
+            providers: 1,
+            problems: Vec::new(),
+        });
+        assert_eq!(
+            backend.state.online_search_status,
+            "1 个在线来源没有返回结果。"
+        );
+        assert_eq!(backend.state.online_play_status, "正在播放测试歌曲");
+
+        backend.state.online_search_status = "搜索摘要保持不变".into();
+        backend.online_play_generation = 7;
+        backend.handle_online_task(OnlineTaskResult::PlayAudio {
+            generation: 7,
+            outcome: Err(OnlinePlayFailure {
+                source_name: "测试网关".into(),
+                message: "timeout".into(),
+            }),
+        });
+        assert_eq!(backend.state.online_search_status, "搜索摘要保持不变");
+        assert!(backend.state.online_play_status.contains("播放失败"));
+    }
+
+    #[test]
+    fn lyrics_lookup_invalidation_clears_busy_once() {
+        let mut backend = Backend::default();
+        backend.state.lyrics_lookup_busy = true;
+        backend.state.lyric_note = "正在查找在线歌词…".into();
+        backend.invalidate_lyrics_lookup_state("在线插件已更新，请重新播放以继续查找歌词。");
+        assert!(!backend.state.lyrics_lookup_busy);
+        assert_eq!(
+            backend.state.lyric_note,
+            "在线插件已更新，请重新播放以继续查找歌词。"
+        );
+
+        // A later invalidation must not overwrite the note of an idle lookup.
+        backend.invalidate_lyrics_lookup_state("不应写入");
+        assert_eq!(
+            backend.state.lyric_note,
+            "在线插件已更新，请重新播放以继续查找歌词。"
+        );
+    }
+
+    #[test]
+    fn worker_panics_become_failed_results() {
+        assert!(
+            catch_worker_panic(|| -> Result<(), String> { panic!("test worker panic") }).is_err()
+        );
+        assert_eq!(catch_worker_panic(|| 7), Ok(7));
     }
 
     #[test]
@@ -23482,6 +25016,142 @@ return {
     }
 
     #[test]
+    fn remote_playlist_source_collapse_is_per_source_and_persisted() {
+        let root = std::env::temp_dir().join(format!(
+            "lilt-remote-playlist-collapse-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let descriptors = [
+            ("alpha", "test.remote.collapse.alpha", "Alpha Music"),
+            ("beta", "test.remote.collapse.beta", "Beta Audio"),
+        ];
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        for (provider, id, name) in descriptors {
+            let dir = root.join(provider);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("manifest.json"),
+                format!(
+                    r#"{{"id":"{id}","name":"{name}","version":"0.1.0","apiVersion":1,"type":"gateway","provider":"{provider}","entry":"entry.lua","capabilities":["playlists"],"permissions":{{"network":[],"storage":false}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("entry.lua"),
+                format!(
+                    r#"return {{
+  call = function(operation)
+    if operation == "describe" then
+      return {{ providers = {{ {{ id = "{provider}", name = "{name}", capabilities = {{ "playlists" }} }} }} }}
+    end
+    error("unsupported operation: " .. tostring(operation))
+  end,
+}}"#
+                ),
+            )
+            .unwrap();
+            let source = PluginSource::load_dir(&dir).unwrap();
+            let mut runtime = PluginRuntime::new(&source).unwrap();
+            let described = runtime.describe().unwrap();
+            if let Some(info) = parse_provider_describe(&described, Some(provider)) {
+                backend.plugin_provider_info.insert(id.to_string(), info);
+            }
+            backend.plugin_runtimes.push(runtime);
+        }
+        let alpha_source = remote_playlist_source_id("test.remote.collapse.alpha", "alpha");
+        let beta_source = remote_playlist_source_id("test.remote.collapse.beta", "beta");
+        let now = now_secs();
+        for (provider, id, source_name, source_id) in [
+            (
+                "alpha",
+                "test.remote.collapse.alpha",
+                "Alpha Music",
+                &alpha_source,
+            ),
+            (
+                "beta",
+                "test.remote.collapse.beta",
+                "Beta Audio",
+                &beta_source,
+            ),
+        ] {
+            backend.persist.remote_playlists.push(RemotePlaylistRecord {
+                id: remote_playlist_id(id, provider, "favorites"),
+                remote_id: "favorites".into(),
+                plugin_id: id.into(),
+                provider: provider.into(),
+                source_name: source_name.into(),
+                name: format!("{source_name} favorites"),
+                synced_at: now,
+                ..RemotePlaylistRecord::default()
+            });
+            backend
+                .persist
+                .remote_playlist_sources
+                .push(RemotePlaylistSourceRecord {
+                    id: source_id.clone(),
+                    plugin_id: id.into(),
+                    provider: provider.into(),
+                    name: source_name.into(),
+                    last_synced_at: now,
+                    last_error: String::new(),
+                });
+        }
+
+        backend.refresh_remote_playlist_rows();
+        assert_eq!(backend.state.remote_playlist_sources.len(), 2);
+        assert!(
+            backend
+                .state
+                .remote_playlist_sources
+                .iter()
+                .all(|source| !source.collapsed)
+        );
+
+        <Backend as lilt::Commands>::toggle_remote_playlist_source(
+            &mut backend,
+            alpha_source.clone(),
+        )
+        .unwrap();
+        assert!(backend.state.remote_playlist_sources[0].collapsed);
+        assert!(!backend.state.remote_playlist_sources[1].collapsed);
+        assert_eq!(
+            backend.persist.collapsed_remote_playlist_sources,
+            vec![alpha_source.clone()]
+        );
+
+        // A list refresh (including sync) must not reset the user's choice.
+        backend.refresh_remote_playlist_rows();
+        assert!(backend.state.remote_playlist_sources[0].collapsed);
+        assert!(!backend.state.remote_playlist_sources[1].collapsed);
+
+        // State written by the toggle survives a save/load round-trip.
+        let state_path = root.join("state.json");
+        save_persist_to(&state_path, &backend.persist);
+        backend.persist = load_persist_from(&state_path);
+        backend.refresh_remote_playlist_rows();
+        assert!(backend.state.remote_playlist_sources[0].collapsed);
+        assert!(!backend.state.remote_playlist_sources[1].collapsed);
+
+        <Backend as lilt::Commands>::toggle_remote_playlist_source(&mut backend, alpha_source)
+            .unwrap();
+        assert!(!backend.state.remote_playlist_sources[0].collapsed);
+        assert!(backend.persist.collapsed_remote_playlist_sources.is_empty());
+
+        let error = <Backend as lilt::Commands>::toggle_remote_playlist_source(
+            &mut backend,
+            "missing-source".into(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "unknown_remote_playlist_source");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn remote_playlist_detail_pages_cached_tracks_without_network() {
         let mut backend = Backend::default();
         backend.initialized = true;
@@ -23836,5 +25506,520 @@ return {
         assert_eq!(error.code, "lua_disabled");
         assert_eq!(backend.queue.len(), 1);
         assert_eq!(backend.queue.current().unwrap().id, "local-a");
+    }
+
+    #[test]
+    fn search_worker_streams_gateways_in_order_and_retries_transient_failures() {
+        let fast = r#"return { call = function(operation, args)
+            if operation == "search" then
+                return { songs = {
+                    { id = "a1", title = "Same Song", artists = {{ name = "Artist" }}, albumName = "Album A", durationMs = 1000 },
+                    { id = "a1", title = "Same Song", artists = {{ name = "Artist" }}, albumName = "Album A", durationMs = 1000 },
+                    { id = "a2", title = "Same Song", artists = {{ name = "Artist" }}, albumName = "Album A Live", durationMs = 1200 },
+                } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let slow = r#"return { call = function(operation, args)
+            if operation == "search" then
+                local calls = (host.storage_get("calls") or 0) + 1
+                host.storage_set("calls", calls)
+                if calls == 1 then
+                    return { error = { code = 405, reason = "retry me" } }
+                end
+                return { songs = {
+                    { id = "b1", title = "Same Song", artists = {{ name = "Artist" }}, albumName = "Album B", durationMs = 1000 },
+                } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let business = r#"return { call = function(operation, args)
+            if operation == "search" then
+                local calls = (host.storage_get("calls") or 0) + 1
+                host.storage_set("calls", calls)
+                return { error = { code = 70, reason = "not available" } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let (fast_gateway, fast_dir, _) = test_online_gateway("search-fast", fast);
+        let (slow_gateway, slow_dir, _) = test_online_gateway("search-slow", slow);
+        let (business_gateway, business_dir, _) = test_online_gateway("search-business", business);
+        let gateways = vec![fast_gateway, slow_gateway, business_gateway];
+        let (tx, rx) = mpsc::channel();
+        let cancel = CancelToken::new();
+        let generation = 5u64;
+        let handle = {
+            let gateways = gateways.clone();
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                run_online_search_worker(&gateways, "kw", generation, &cancel, &tx, None)
+            })
+        };
+        let mut backend = Backend::default();
+        backend.lua_enabled = true;
+        backend.online_search_keyword = "kw".into();
+        backend.online_search_generation = generation;
+
+        // The first gateway result is displayed before the slow gateway's
+        // retry/backoff finishes.
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let OnlineTaskResult::SearchGateway {
+            order,
+            songs,
+            problem,
+            ..
+        } = &first
+        else {
+            panic!("expected a per-gateway search result");
+        };
+        assert_eq!(*order, 0);
+        assert_eq!(songs.len(), 2);
+        assert!(problem.is_none());
+        backend.handle_online_task(first);
+        assert_eq!(backend.state.online_tracks.len(), 2);
+        assert!(backend.state.online_search_status.contains("正在搜索"));
+        assert!(backend.state.has_online_tracks);
+        assert!(
+            backend
+                .state
+                .online_tracks
+                .iter()
+                .all(|row| row.group_label == "同曲 · 2 个版本")
+        );
+
+        let mut finished = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) else {
+                break;
+            };
+            if let OnlineTaskResult::SearchFinished {
+                providers,
+                problems,
+                cancelled,
+                error,
+                ..
+            } = &event
+            {
+                assert_eq!(*providers, 3);
+                assert!(!*cancelled);
+                assert!(error.is_none());
+                assert!(
+                    problems
+                        .iter()
+                        .any(|problem| problem.contains("search-business"))
+                );
+                backend.handle_online_task(event);
+                finished = true;
+                break;
+            }
+            backend.handle_online_task(event);
+        }
+        assert!(finished);
+        handle.join().unwrap();
+        assert_eq!(backend.state.online_tracks.len(), 3);
+        assert_eq!(backend.state.online_tracks[0].source, "Gateway search-fast");
+        assert_eq!(backend.state.online_tracks[2].source, "Gateway search-slow");
+        assert!(
+            backend
+                .state
+                .online_tracks
+                .iter()
+                .all(|row| row.group_label == "同曲 · 3 个版本")
+        );
+        assert!(
+            backend
+                .state
+                .online_search_status
+                .starts_with("在线返回 3 首")
+        );
+        assert!(
+            backend
+                .state
+                .online_search_status
+                .contains("部分来源不可用")
+        );
+        assert_eq!(backend.online_query, "kw");
+        assert_eq!(test_gateway_storage(&slow_dir)["calls"], 2);
+        assert_eq!(test_gateway_storage(&business_dir)["calls"], 1);
+        for dir in [fast_dir, slow_dir, business_dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn rapid_searches_keep_only_the_latest_and_stop_old_retries() {
+        let entry = r#"return { call = function(operation, args)
+            if operation == "search" then
+                local calls = (host.storage_get("calls") or 0) + 1
+                host.storage_set("calls", calls)
+                host.storage_set("last_query", args.query)
+                if args.query == "q19" then
+                    return { songs = {
+                        { id = "latest", title = "Latest Song", artists = {{ name = "Artist" }}, albumName = "Album", durationMs = 1000 },
+                    } }
+                end
+                return { error = { code = 405, reason = "retry me" } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let (gateway, dir, source) = test_online_gateway("search-flight", entry);
+        let backend_data = data_dir().join("plugin_data").join(&gateway.plugin_id);
+        let _ = fs::remove_dir_all(&backend_data);
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        backend
+            .plugin_runtimes
+            .push(PluginRuntime::new(&source).unwrap());
+        for index in 0..20 {
+            backend.start_online_search(&format!("q{index}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            while let Ok(result) = backend.online_task_rx.try_recv() {
+                backend.handle_online_task(result);
+            }
+            if backend.state.online_search_status.contains("返回 1 首") {
+                finished = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            finished,
+            "search did not finish: {}",
+            backend.state.online_search_status
+        );
+        assert_eq!(backend.state.online_tracks.len(), 1);
+        assert_eq!(backend.state.online_tracks[0].title, "Latest Song");
+        assert_eq!(backend.online_query, "q19");
+        let storage = fs::read(backend_data.join("storage.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let calls = storage["calls"].as_u64().unwrap_or(0);
+        assert!(
+            (1..=2).contains(&calls),
+            "old searches kept retrying instead of being cancelled: {calls}"
+        );
+        assert_eq!(storage["last_query"], "q19");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(backend_data);
+    }
+
+    #[test]
+    fn gateway_retry_handles_transient_failures_and_never_retries_business_errors() {
+        for code in [405_i64, 429, 500, 503] {
+            let mut calls = 0;
+            let value = retry_gateway_call_cancellable(
+                || {
+                    calls += 1;
+                    if calls < 3 {
+                        Ok(serde_json::json!({"error": {"code": code, "reason": "transient"}}))
+                    } else {
+                        Ok(serde_json::json!({"songs": []}))
+                    }
+                },
+                |_| {},
+                None,
+            )
+            .unwrap();
+            assert!(value.get("songs").is_some());
+            assert_eq!(calls, 3, "transient code {code} should be retried");
+        }
+        // A plugin timeout is transient too.
+        let mut calls = 0;
+        retry_gateway_call_cancellable(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(PluginError::Timeout("slow".into()))
+                } else {
+                    Ok(serde_json::json!({"ok": true}))
+                }
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        // Business errors are final and never retried.
+        let mut calls = 0;
+        let error = retry_gateway_call_cancellable(
+            || {
+                calls += 1;
+                Ok(serde_json::json!({"error": {"code": 70, "reason": "unavailable"}}))
+            },
+            |_| {},
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, GatewayCallFailure::Gateway(_)));
+        assert_eq!(calls, 1);
+        // A cancelled backoff wait stops before the next attempt.
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let mut calls = 0;
+        let error = retry_gateway_call_cancellable(
+            || {
+                calls += 1;
+                Ok(serde_json::json!({"error": {"code": 500}}))
+            },
+            move |_| token.cancel(),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(matches!(error, GatewayCallFailure::Cancelled));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn artist_lookup_cancellation_interrupts_retry_backoff() {
+        let entry = r#"return { call = function(operation, args)
+            if operation == "search" then
+                local calls = (host.storage_get("calls") or 0) + 1
+                host.storage_set("calls", calls)
+                return { error = { code = 405, reason = "retry me" } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let (gateway, dir, _) = test_online_gateway("artist-cancel", entry);
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let handle = thread::spawn(move || {
+            run_artist_online_worker(vec![gateway], "Artist".into(), Vec::new(), &worker_cancel)
+        });
+        assert!(wait_for_gateway_counter(&dir, "calls", 1));
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let outcome = handle.join().unwrap();
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "artist retry backoff was not interrupted"
+        );
+        assert_eq!(test_gateway_storage(&dir)["calls"], 1);
+        assert!(outcome.songs.is_empty() && outcome.albums.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_media_lookup_cancellation_interrupts_retry_and_pre_cancel_skips_requests() {
+        let entry = r#"return { call = function(operation, args)
+            if operation == "search" then
+                local calls = (host.storage_get("calls") or 0) + 1
+                host.storage_set("calls", calls)
+                return { error = { code = 429, reason = "retry me" } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let (gateway, dir) =
+            local_media_test_gateway("local-cancel", "local_cancel", r#"["search"]"#, entry, None);
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_gateway = gateway.clone();
+        let handle = thread::spawn(move || {
+            lookup_local_media_worker(
+                &[worker_gateway],
+                "Song",
+                "Artist",
+                "Album",
+                200_000,
+                true,
+                false,
+                false,
+                None,
+                None,
+                &worker_cancel,
+            )
+        });
+        assert!(wait_for_gateway_counter(&dir, "calls", 1));
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let outcome = handle.join().unwrap();
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "local media retry backoff was not interrupted"
+        );
+        assert_eq!(test_gateway_storage(&dir)["calls"], 1);
+        assert!(outcome.cover.is_none() && outcome.lyric.is_none());
+
+        // A token cancelled before the lookup starts makes no request at all.
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+        let outcome = lookup_local_media_worker(
+            &[gateway],
+            "Song",
+            "Artist",
+            "Album",
+            200_000,
+            true,
+            false,
+            false,
+            None,
+            None,
+            &pre_cancelled,
+        );
+        assert!(outcome.cover.is_none());
+        assert_eq!(test_gateway_storage(&dir)["calls"], 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_media_cancellation_skips_remaining_cover_and_lyrics_requests() {
+        let entry = r#"return { call = function(operation, args)
+            if operation == "lyrics" then
+                local calls = (host.storage_get("lyrics_calls") or 0) + 1
+                host.storage_set("lyrics_calls", calls)
+                return { { synced = true, lrc = "[00:01.00]Line" } }
+            end
+            return { error = { reason = "unexpected operation" } }
+        end }"#;
+        let (gateway, dir) =
+            local_media_test_gateway("media-cancel", "media_cancel", r#"["lyrics"]"#, entry, None);
+        let mut runtime =
+            PluginRuntime::with_options(&gateway.source, gateway.options.clone()).unwrap();
+        let mut song = test_online_song(
+            "test.media-cancel",
+            "Gateway media-cancel",
+            "42",
+            "Song",
+            "Artist",
+            "Album",
+        );
+        song.cover_url = None;
+
+        // Cancelled before the media phase starts: no cover or lyrics request.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(
+            online_fetch_media_worker(&mut runtime, &song, "Gateway media-cancel", &cancelled)
+                .is_none()
+        );
+        assert!(test_gateway_storage(&dir).get("lyrics_calls").is_none());
+
+        // The cover phase finishes, then the track is switched: the lyrics
+        // request must not be started for the stale track.
+        let cancel = CancelToken::new();
+        assert!(online_fetch_cover(&mut runtime, &song, &cancel).is_none());
+        cancel.cancel();
+        assert!(online_fetch_lyrics(&mut runtime, &song, "Gateway media-cancel", &cancel).is_err());
+        assert!(test_gateway_storage(&dir).get("lyrics_calls").is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn online_album_tracks_show_before_cover_backfill() {
+        let mut backend = Backend::default();
+        backend.initialized = true;
+        backend.lua_enabled = true;
+        let album = OnlineArtistAlbum {
+            id: "test.album:album:a2".into(),
+            remote_id: "a2".into(),
+            plugin_id: "test.album".into(),
+            source_name: "Gateway test.album".into(),
+            title: "Vessels".into(),
+            artist: "STARSET".into(),
+            song_count: 2,
+            cover_url: Some("https://127.0.0.1:9/cover.jpg".into()),
+            cover_path: None,
+        };
+        backend.selected_album = album.id.clone();
+        backend.online_album_info = Some(album.clone());
+        backend.online_album_requested = album.id.clone();
+        backend.online_album_generation = 4;
+        backend.state.page = Page::Album;
+        backend.state.detail_id = album.id.clone();
+        let song = test_online_song(
+            "test.album",
+            "Gateway test.album",
+            "as1",
+            "Last To Fall",
+            "STARSET",
+            "Vessels",
+        );
+        backend.handle_online_task(OnlineTaskResult::AlbumLookup {
+            generation: 4,
+            album_id: album.id.clone(),
+            outcome: Ok((album.clone(), vec![song])),
+        });
+        assert_eq!(backend.state.detail_online_tracks.len(), 1);
+        assert!(backend.state.has_detail_online_tracks);
+        assert!(!backend.state.detail_has_cover);
+        assert!(backend.state.detail_online_status.contains("1 首"));
+
+        let cover = std::env::temp_dir().join(format!(
+            "lilt-album-cover-{}-{}.jpg",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::write(&cover, b"cover").unwrap();
+        backend.handle_online_task(OnlineTaskResult::AlbumCover {
+            generation: 4,
+            album_id: album.id.clone(),
+            cover_path: cover.clone(),
+        });
+        assert!(backend.state.detail_has_cover);
+        assert_eq!(
+            backend
+                .online_album_info
+                .as_ref()
+                .unwrap()
+                .cover_path
+                .as_deref(),
+            Some(cover.as_path())
+        );
+        let _ = fs::remove_file(cover);
+    }
+
+    #[test]
+    fn search_results_dedupe_within_a_plugin_and_group_similar_songs_without_dropping_versions() {
+        let first = test_online_song("test.a", "Source A", "1", "Same Song", "Artist", "Album");
+        let duplicate = first.clone();
+        let second = test_online_song("test.a", "Source A", "2", "Same Song", "Artist", "Live");
+        let third = test_online_song("test.b", "Source B", "1", "Same Song", "Artist", "Album");
+        let other = test_online_song("test.c", "Source C", "9", "Other Song", "Artist", "Album");
+        let deduped =
+            online_search::dedupe_online_songs(vec![first, duplicate, second, third, other]);
+        assert_eq!(deduped.len(), 4);
+        assert!(
+            deduped
+                .iter()
+                .any(|song| song.plugin_id == "test.b" && song.remote_id == "1")
+        );
+        let rows = online_search::search_track_rows(&deduped);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.group_label == "同曲 · 3 个版本")
+                .count(),
+            3
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.group_label.is_empty()).count(),
+            1
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.source == "Source B" && row.id == "test.b:song:1")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.source == "Source A" && row.album == "Live")
+        );
+    }
+
+    #[test]
+    fn online_album_lookup_tries_title_and_artist_before_title_only() {
+        assert_eq!(
+            online_album_search_queries("Vessels 2.0", "STARSET"),
+            vec!["Vessels 2.0 STARSET", "Vessels 2.0"]
+        );
+        assert_eq!(
+            online_album_search_queries("Vessels 2.0", "  "),
+            vec!["Vessels 2.0"]
+        );
+        assert!(online_album_search_queries("  ", "STARSET").is_empty());
     }
 }

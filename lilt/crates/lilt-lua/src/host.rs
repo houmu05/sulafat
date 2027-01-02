@@ -10,14 +10,16 @@ use crate::budget::Budget;
 use crate::crypto;
 use crate::http::{self, HttpRequest};
 use crate::manifest::Manifest;
+use crate::rate_limit;
 use crate::value::{DataLimits, json_to_lua, lua_to_json};
 use mlua::{Function, Lua, Table, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_ENTRIES: usize = 256;
@@ -39,76 +41,237 @@ pub struct LogEntry {
     pub data: Json,
 }
 
+struct SharedStorage {
+    dir: PathBuf,
+    storage: BTreeMap<String, Json>,
+}
+
+impl SharedStorage {
+    fn load(dir: &Path) -> Result<Self, String> {
+        let storage = read_storage_file(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            storage,
+        })
+    }
+
+    /// Re-read the file while the shared lock is held so writes merge into the
+    /// latest on-disk state and reads observe external modifications.
+    fn refresh(&mut self) -> Result<(), String> {
+        self.storage = read_storage_file(&self.dir)?;
+        Ok(())
+    }
+}
+
+enum StorageHandle {
+    /// No `data_dir` (or no declared storage permission): per-runtime memory
+    /// only, exactly as before shared storage existed.
+    Memory(BTreeMap<String, Json>),
+    /// One process-wide cell per normalized plugin data directory. Every
+    /// runtime pointed at the same directory shares this state and its lock.
+    Shared(Arc<Mutex<SharedStorage>>),
+}
+
+static SHARED_STORAGE: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<SharedStorage>>>>> =
+    OnceLock::new();
+
+fn shared_storage_registry() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<SharedStorage>>>> {
+    SHARED_STORAGE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_storage_file(dir: &Path) -> Result<BTreeMap<String, Json>, String> {
+    let path = dir.join(STORAGE_FILE_NAME);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("cannot parse persisted storage {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(format!(
+            "cannot read persisted storage {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Resolve a plugin data directory to one stable registry key per directory.
+///
+/// The longest existing prefix is canonicalized (removing `.`/`..`, symlinks
+/// and Windows verbatim prefixes) and not-yet-created tail components are
+/// appended, so creating the second runtime after the first one created the
+/// directory still resolves to the same key. Windows comparisons are folded to
+/// lowercase because its filesystem is case-insensitive.
+fn normalize_storage_dir(dir: &Path) -> PathBuf {
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(dir)
+    };
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut existing = cleaned.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|name| name.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            resolved = PathBuf::from(stripped);
+        }
+        resolved = PathBuf::from(resolved.to_string_lossy().to_lowercase());
+    }
+    resolved
+}
+
+fn lock_shared_storage(shared: &Arc<Mutex<SharedStorage>>) -> MutexGuard<'_, SharedStorage> {
+    shared.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn open_shared_storage(dir: &Path) -> Result<Arc<Mutex<SharedStorage>>, String> {
+    let key = normalize_storage_dir(dir);
+    let mut registry = shared_storage_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+        lock_shared_storage(&existing).refresh()?;
+        return Ok(existing);
+    }
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    let shared = Arc::new(Mutex::new(SharedStorage::load(&key)?));
+    registry.insert(key, Arc::downgrade(&shared));
+    Ok(shared)
+}
+
+fn prepare_storage_update(
+    storage: &BTreeMap<String, Json>,
+    key: String,
+    value: Option<Json>,
+) -> Result<(BTreeMap<String, Json>, Vec<u8>), String> {
+    let mut next = storage.clone();
+    match value {
+        Some(value) => {
+            next.insert(key, value);
+        }
+        None => {
+            next.remove(&key);
+        }
+    }
+    let serialized =
+        serde_json::to_vec(&next).map_err(|error| format!("cannot serialize storage: {error}"))?;
+    if serialized.len() > STORAGE_LIMIT_BYTES {
+        return Err("Storage full".into());
+    }
+    Ok((next, serialized))
+}
+
 pub(crate) struct HostState {
     pub(crate) manifest: Manifest,
     pub(crate) logs: VecDeque<LogEntry>,
-    pub(crate) storage: BTreeMap<String, Json>,
-    pub(crate) data_dir: Option<PathBuf>,
+    storage: StorageHandle,
 }
 
 impl HostState {
     pub(crate) fn new(manifest: Manifest, data_dir: Option<PathBuf>) -> Result<Self, PluginError> {
-        let mut storage = BTreeMap::new();
-        if manifest.permissions.storage
+        let storage = if manifest.permissions.storage
             && let Some(dir) = &data_dir
         {
-            let path = dir.join(STORAGE_FILE_NAME);
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    storage = serde_json::from_slice(&bytes).map_err(|error| {
-                        PluginError::Storage(format!(
-                            "cannot parse persisted storage {}: {error}",
-                            path.display()
-                        ))
-                    })?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(PluginError::Storage(format!(
-                        "cannot read persisted storage {}: {error}",
-                        path.display()
-                    )));
-                }
-            }
-        }
+            StorageHandle::Shared(open_shared_storage(dir).map_err(PluginError::Storage)?)
+        } else {
+            StorageHandle::Memory(BTreeMap::new())
+        };
         Ok(Self {
             manifest,
             logs: VecDeque::new(),
             storage,
-            data_dir,
         })
     }
 
-    /// Transactional storage write: size-check, persist, then commit memory.
+    fn storage_get(&self, key: &str) -> Result<Option<Json>, String> {
+        if !self.manifest.permissions.storage {
+            return Ok(None);
+        }
+        match &self.storage {
+            StorageHandle::Memory(storage) => Ok(storage.get(key).cloned()),
+            StorageHandle::Shared(shared) => {
+                let mut shared = lock_shared_storage(shared);
+                shared.refresh()?;
+                Ok(shared.storage.get(key).cloned())
+            }
+        }
+    }
+
+    fn storage_keys(&self) -> Result<Vec<String>, String> {
+        if !self.manifest.permissions.storage {
+            return Ok(Vec::new());
+        }
+        match &self.storage {
+            StorageHandle::Memory(storage) => Ok(storage.keys().cloned().collect()),
+            StorageHandle::Shared(shared) => {
+                let mut shared = lock_shared_storage(shared);
+                shared.refresh()?;
+                Ok(shared.storage.keys().cloned().collect())
+            }
+        }
+    }
+
+    /// Transactional storage write: while holding the plugin's in-process
+    /// lock, re-read the shared file, merge this one key, enforce the 1 MiB
+    /// limit, persist atomically under a unique temporary name, then commit.
     fn update_storage(&mut self, key: String, value: Option<Json>) -> Result<(), String> {
-        let mut next = self.storage.clone();
-        match value {
-            Some(value) => {
-                next.insert(key, value);
+        match &mut self.storage {
+            StorageHandle::Memory(storage) => {
+                let (next, _bytes) = prepare_storage_update(storage, key, value)?;
+                *storage = next;
+                Ok(())
             }
-            None => {
-                next.remove(&key);
+            StorageHandle::Shared(shared) => {
+                let mut shared = lock_shared_storage(shared);
+                shared.refresh()?;
+                let (next, bytes) = prepare_storage_update(&shared.storage, key, value)?;
+                persist_storage_bytes(&shared.dir, &bytes)?;
+                shared.storage = next;
+                Ok(())
             }
         }
-        let serialized = serde_json::to_vec(&next)
-            .map_err(|error| format!("cannot serialize storage: {error}"))?;
-        if serialized.len() > STORAGE_LIMIT_BYTES {
-            return Err("Storage full".into());
-        }
-        if let Some(dir) = &self.data_dir {
-            persist_storage(dir, &next)?;
-        }
-        self.storage = next;
-        Ok(())
     }
 
     fn clear_storage(&mut self) -> Result<(), String> {
-        let next = BTreeMap::new();
-        if let Some(dir) = &self.data_dir {
-            persist_storage(dir, &next)?;
+        match &mut self.storage {
+            StorageHandle::Memory(storage) => {
+                storage.clear();
+                Ok(())
+            }
+            StorageHandle::Shared(shared) => {
+                let mut shared = lock_shared_storage(shared);
+                shared.refresh()?;
+                let next = BTreeMap::new();
+                let bytes = serde_json::to_vec(&next)
+                    .map_err(|error| format!("cannot serialize storage: {error}"))?;
+                persist_storage_bytes(&shared.dir, &bytes)?;
+                shared.storage = next;
+                Ok(())
+            }
         }
-        self.storage = next;
-        Ok(())
     }
 
     fn manifest_info(&self) -> Json {
@@ -141,20 +304,51 @@ impl HostState {
     }
 }
 
-fn persist_storage(dir: &Path, storage: &BTreeMap<String, Json>) -> Result<(), String> {
+static STORAGE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A per-attempt temporary name so two writers (or a writer and its own retry)
+/// never share a temporary file. The pid and atomic counter are unique within
+/// the process; random bytes distinguish leftovers from earlier processes.
+fn unique_temp_storage_path(dir: &Path) -> PathBuf {
+    let counter = STORAGE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut random = [0u8; 4];
+    let suffix = if getrandom::getrandom(&mut random).is_ok() {
+        hex::encode(random)
+    } else {
+        format!(
+            "{:x}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() as u64)
+                .unwrap_or(0)
+        )
+    };
+    dir.join(format!(
+        "{STORAGE_FILE_NAME}.tmp-{}-{counter}-{suffix}",
+        std::process::id()
+    ))
+}
+
+fn persist_storage_bytes(dir: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
-    let bytes = serde_json::to_vec(storage)
-        .map_err(|error| format!("cannot serialize storage: {error}"))?;
     fs::create_dir_all(dir).map_err(|error| format!("cannot create storage directory: {error}"))?;
     let final_path = dir.join(STORAGE_FILE_NAME);
-    let temp_path = dir.join("storage.json.tmp");
-    {
-        let mut file = fs::File::create(&temp_path)
+    let temp_path = unique_temp_storage_path(dir);
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
             .map_err(|error| format!("cannot write storage temp file: {error}"))?;
-        file.write_all(&bytes)
+        file.write_all(bytes)
             .map_err(|error| format!("cannot write storage temp file: {error}"))?;
         file.sync_all()
             .map_err(|error| format!("cannot sync storage temp file: {error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
     if let Err(error) = fs::rename(&temp_path, &final_path) {
         let _ = fs::remove_file(&temp_path);
@@ -164,6 +358,20 @@ fn persist_storage(dir: &Path, storage: &BTreeMap<String, Json>) -> Result<(), S
     }
     Ok(())
 }
+
+/// Carries a host-side rate-limit rejection out of a Lua callback without
+/// losing its meaning. `runtime.rs` unwraps it back into
+/// `PluginError::Network("plugin request rate limited: ...")`.
+#[derive(Debug)]
+pub(crate) struct HostRateLimitError(pub(crate) String);
+
+impl std::fmt::Display for HostRateLimitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HostRateLimitError {}
 
 /// Implemented host capabilities. This is a build capability list, not the
 /// plugin's granted-permission list: `storage` is implemented even when a
@@ -544,11 +752,7 @@ pub(crate) fn install_host(
             lua.create_function(move |lua, key: String| {
                 let value = {
                     let state = lock_state(&state)?;
-                    if !state.manifest.permissions.storage {
-                        None
-                    } else {
-                        state.storage.get(&key).cloned()
-                    }
+                    state.storage_get(&key).map_err(runtime_error)?
                 };
                 match value {
                     Some(value) => manifest_json(lua, &value, limits),
@@ -581,11 +785,7 @@ pub(crate) fn install_host(
             lua.create_function(move |lua, ()| {
                 let keys: Vec<String> = {
                     let state = lock_state(&state)?;
-                    if !state.manifest.permissions.storage {
-                        Vec::new()
-                    } else {
-                        state.storage.keys().cloned().collect()
-                    }
+                    state.storage_keys().map_err(runtime_error)?
                 };
                 lua.create_sequence_from(keys)
             })?,
@@ -671,11 +871,28 @@ pub(crate) fn install_host(
                     ));
                 }
                 let request = parse_http_request(&spec)?;
-                let permissions = {
+                let (permissions, plugin_id) = {
                     let state = lock_state(&state)?;
-                    state.manifest.permissions.clone()
+                    (
+                        state.manifest.permissions.clone(),
+                        state.manifest.id.clone(),
+                    )
+                };
+                let limiter = rate_limit::limiter_for(&plugin_id);
+                let permit = match limiter.acquire_until(Some(budget.deadline())) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        if budget.check_deadline() {
+                            return Err(runtime_error(
+                                "plugin timed out: exceeded the wall-clock budget",
+                            ));
+                        }
+                        return Err(mlua::Error::external(HostRateLimitError(error)));
+                    }
                 };
                 let response = http::request(&permissions, request).map_err(runtime_error)?;
+                rate_limit::record_upstream_status(&plugin_id, response.status);
+                drop(permit);
                 if budget.check_deadline() {
                     return Err(runtime_error(
                         "plugin timed out: exceeded the wall-clock budget",

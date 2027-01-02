@@ -3,6 +3,7 @@
 //! They use only synthetic Lua and OS temp directories, never a real library
 //! or the network.
 
+use crate::rate_limit::{self, RateLimitConfig};
 use crate::test_support::{TempDir, manifest as base_manifest};
 use crate::{
     LogEntry, Manifest, PluginError, PluginKind, PluginRuntime, PluginSource, RuntimeLimits,
@@ -10,7 +11,10 @@ use crate::{
 };
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{Duration, Instant};
 
 fn source_with(
@@ -729,6 +733,233 @@ fn storage_persists_across_instances_in_data_dir_and_clears() {
     );
 }
 
+fn shared_storage_source() -> PluginSource {
+    let mut manifest = base_manifest();
+    manifest.permissions.storage = true;
+    source_with(
+        manifest,
+        r#"
+        return {
+          call = function(operation, args)
+            if operation == "set" then
+              host.storage_set(args.key, args.value)
+              return true
+            elseif operation == "get" then
+              return host.storage_get(args.key)
+            elseif operation == "keys" then
+              return host.storage_keys()
+            elseif operation == "clear" then
+              host.storage_clear()
+              return true
+            end
+            error("unsupported")
+          end,
+        }
+        "#,
+        &[],
+        &[],
+    )
+}
+
+#[test]
+fn concurrent_vms_writing_different_keys_keep_every_update_without_temp_residue() {
+    let dir = TempDir::new("lilt-storage-concurrent");
+    let data_dir = dir.path().join("plugin-data");
+    let source = shared_storage_source();
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for worker in 0..2 {
+        let source = source.clone();
+        let data_dir = data_dir.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut runtime = PluginRuntime::with_data_dir(&source, data_dir).unwrap();
+            barrier.wait();
+            for round in 0..25 {
+                runtime
+                    .call(
+                        "set",
+                        json!({
+                            "key": format!("worker-{worker}-{round}"),
+                            "value": {"worker": worker, "round": round},
+                        }),
+                    )
+                    .unwrap();
+            }
+        }));
+    }
+    barrier.wait();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let persisted: Json =
+        serde_json::from_slice(&fs::read(data_dir.join("storage.json")).unwrap()).unwrap();
+    let object = persisted.as_object().unwrap();
+    assert_eq!(object.len(), 50, "lost updates: {object:?}");
+    for worker in 0..2 {
+        for round in 0..25 {
+            assert_eq!(
+                object[&format!("worker-{worker}-{round}")],
+                json!({"worker": worker, "round": round})
+            );
+        }
+    }
+    let mut entries: Vec<String> = fs::read_dir(&data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["storage.json".to_string()],
+        "leftover temporary files: {entries:?}"
+    );
+    let mut fresh = PluginRuntime::with_data_dir(&source, data_dir).unwrap();
+    let keys = fresh.call("keys", json!({})).unwrap();
+    assert_eq!(keys.as_array().unwrap().len(), 50);
+}
+
+#[test]
+fn a_new_vm_and_existing_vms_see_the_latest_login_token_and_merge_external_writes() {
+    let dir = TempDir::new("lilt-storage-token");
+    let data_dir = dir.path().join("plugin-data");
+    let source = shared_storage_source();
+    let mut first = PluginRuntime::with_data_dir(&source, data_dir.clone()).unwrap();
+    first
+        .call(
+            "set",
+            json!({"key": "cookie", "value": "login-token-value"}),
+        )
+        .unwrap();
+    // A newly created VM for the same directory reads the value written by the
+    // first VM through the shared state / persisted file.
+    let mut second = PluginRuntime::with_data_dir(&source, data_dir.clone()).unwrap();
+    assert_eq!(
+        second.call("get", json!({"key": "cookie"})).unwrap(),
+        "login-token-value"
+    );
+    // A runtime created before the write also observes it, and a path spelled
+    // with a non-existent `..` segment resolves to the same shared state.
+    let mut third =
+        PluginRuntime::with_data_dir(&source, data_dir.join("not-created").join("..")).unwrap();
+    first
+        .call("set", json!({"key": "token", "value": {"expires": 42}}))
+        .unwrap();
+    assert_eq!(
+        third.call("get", json!({"key": "token"})).unwrap(),
+        json!({"expires": 42})
+    );
+    // An external writer (another process, or a manual edit) is visible to
+    // reads and keys without restarting the runtimes.
+    fs::write(
+        data_dir.join("storage.json"),
+        br#"{"cookie":"fresh-cookie","external":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        second.call("get", json!({"key": "cookie"})).unwrap(),
+        "fresh-cookie"
+    );
+    assert_eq!(
+        second.call("get", json!({"key": "external"})).unwrap(),
+        true
+    );
+    assert_eq!(
+        third.call("keys", json!({})).unwrap(),
+        json!(["cookie", "external"])
+    );
+    // A write merges into the externally modified file instead of replacing it
+    // with this runtime's stale snapshot.
+    third
+        .call("set", json!({"key": "added", "value": 1}))
+        .unwrap();
+    let persisted: Json =
+        serde_json::from_slice(&fs::read(data_dir.join("storage.json")).unwrap()).unwrap();
+    assert_eq!(persisted["cookie"], "fresh-cookie");
+    assert_eq!(persisted["external"], true);
+    assert_eq!(persisted["added"], 1);
+}
+
+#[test]
+fn storage_without_permission_never_reads_or_writes_the_shared_file() {
+    let dir = TempDir::new("lilt-storage-denied-shared");
+    let data_dir = dir.path().join("plugin-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("storage.json"), br#"{"secret":"value"}"#).unwrap();
+    let mut denied = base_manifest();
+    denied.permissions.storage = false;
+    let source = source_with(
+        denied,
+        r#"
+        return {
+          call = function(operation, _args)
+            if operation == "get" then
+              return { value = host.storage_get("secret"), keys = #host.storage_keys() }
+            elseif operation == "set" then
+              local ok, err = pcall(host.storage_set, "secret", "changed")
+              return { ok = ok, err = tostring(err) }
+            end
+            error("unsupported")
+          end,
+        }
+        "#,
+        &[],
+        &[],
+    );
+    let mut runtime = PluginRuntime::with_data_dir(&source, data_dir.clone()).unwrap();
+    let read = runtime.call("get", json!({})).unwrap();
+    assert_eq!(read["value"], Json::Null);
+    assert_eq!(read["keys"], 0);
+    let write = runtime.call("set", json!({})).unwrap();
+    assert_eq!(write["ok"], false);
+    assert!(
+        write["err"]
+            .as_str()
+            .unwrap()
+            .contains("Storage permission required")
+    );
+    assert_eq!(
+        fs::read(data_dir.join("storage.json")).unwrap(),
+        br#"{"secret":"value"}"#.to_vec()
+    );
+    assert_eq!(fs::read_dir(&data_dir).unwrap().count(), 1);
+}
+
+#[test]
+fn corrupt_storage_file_is_a_storage_error_and_is_not_overwritten_by_a_write() {
+    let dir = TempDir::new("lilt-storage-corrupt");
+    let data_dir = dir.path().join("plugin-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("storage.json"), b"{not json").unwrap();
+    let source = shared_storage_source();
+    let error = PluginRuntime::with_data_dir(&source, data_dir)
+        .err()
+        .expect("corrupt storage must fail construction");
+    assert!(matches!(error, PluginError::Storage(_)), "{error}");
+    // A runtime that loaded valid storage before an external corruption
+    // reports the parse error on its next write and leaves the file bytes
+    // untouched rather than overwriting them.
+    let other_dir = dir.path().join("plugin-other");
+    let mut runtime = PluginRuntime::with_data_dir(&source, other_dir.clone()).unwrap();
+    runtime
+        .call("set", json!({"key": "a", "value": 1}))
+        .unwrap();
+    fs::write(other_dir.join("storage.json"), b"{broken").unwrap();
+    let write_error = runtime
+        .call("set", json!({"key": "b", "value": 2}))
+        .unwrap_err();
+    assert!(
+        write_error
+            .to_string()
+            .contains("cannot parse persisted storage"),
+        "{write_error}"
+    );
+    assert_eq!(
+        fs::read(other_dir.join("storage.json")).unwrap(),
+        b"{broken".to_vec()
+    );
+}
+
 #[test]
 fn instruction_timeout_returns_timeout_then_rebuild_keeps_storage_and_logs() {
     let mut manifest = base_manifest();
@@ -1262,4 +1493,199 @@ fn console_timeout_drops_the_vm_and_next_use_recovers() {
     let error = runtime.eval_console("while true do end").unwrap_err();
     assert!(matches!(error, PluginError::Timeout(_)), "{error}");
     assert_eq!(runtime.call("ping", json!({})).unwrap(), json!("alive"));
+}
+
+fn http_test_source(plugin_id: &str) -> PluginSource {
+    let mut manifest = base_manifest();
+    manifest.id = plugin_id.to_owned();
+    manifest.permissions.network = vec!["example.com".into()];
+    source_with(
+        manifest,
+        r#"
+        return {
+          call = function(operation, args)
+            if operation ~= "http" then error("unsupported") end
+            local response = host.http({ url = args.url })
+            return { status = response.status, body = response.body }
+          end,
+        }
+        "#,
+        &[],
+        &[],
+    )
+}
+
+#[test]
+fn host_http_rate_limit_rejection_is_explicit_and_counted_without_network() {
+    let plugin_id = "org.example.fixture.host-rate-limit";
+    let limiter = rate_limit::install_for_tests(
+        plugin_id,
+        RateLimitConfig {
+            max_concurrent: 1,
+            burst: 1.0,
+            refill_per_second: 100.0,
+            max_wait: Duration::from_millis(40),
+        },
+    );
+    let source = http_test_source(plugin_id);
+    let mut runtime = PluginRuntime::new(&source).unwrap();
+    let held = limiter.acquire_until(None).expect("hold the only slot");
+    let started = Instant::now();
+    let error = runtime
+        .call("http", json!({"url": "https://example.com/"}))
+        .unwrap_err();
+    assert!(
+        matches!(error, PluginError::Network(_)),
+        "expected a network-class rejection, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("plugin request rate limited"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let metrics = rate_limit::plugin_rate_limit_metrics(plugin_id).expect("metrics");
+    // One request for the permit held by the test, one for the rejected call.
+    assert_eq!(metrics.total_requests, 2);
+    assert_eq!(metrics.rate_limit_waits, 1);
+    assert_eq!(metrics.rate_limit_rejections, 1);
+    assert_eq!(metrics.upstream_429_responses, 0);
+    drop(held);
+    thread::sleep(Duration::from_millis(30));
+    // The transport policy rejects this URL before any network access; the
+    // permit must still be released after that failed request.
+    let refused = runtime
+        .call("http", json!({"url": "https://not-allowed.invalid/"}))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("Network permission denied"),
+        "{refused}"
+    );
+    let metrics = rate_limit::plugin_rate_limit_metrics(plugin_id).expect("metrics");
+    assert_eq!(metrics.total_requests, 3);
+    assert_eq!(metrics.rate_limit_rejections, 1);
+    let permit = limiter
+        .acquire_until(Some(Instant::now() + Duration::from_millis(200)))
+        .expect("permit released after the failed request");
+    drop(permit);
+    rate_limit::remove_for_tests(plugin_id);
+}
+
+#[test]
+fn host_http_rate_limit_wait_never_outlives_the_call_wall_budget() {
+    let plugin_id = "org.example.fixture.host-rate-limit-budget";
+    let limiter = rate_limit::install_for_tests(
+        plugin_id,
+        RateLimitConfig {
+            max_concurrent: 1,
+            burst: 1.0,
+            refill_per_second: 0.1,
+            max_wait: Duration::from_secs(30),
+        },
+    );
+    let _held = limiter.acquire_until(None).expect("hold the only slot");
+    let source = http_test_source(plugin_id);
+    let mut runtime = PluginRuntime::with_options(
+        &source,
+        RuntimeOptions {
+            data_dir: None,
+            limits: RuntimeLimits {
+                wall_timeout: Duration::from_millis(150),
+                max_instructions: 20_000_000,
+                ..RuntimeLimits::default()
+            },
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    let error = runtime
+        .call("http", json!({"url": "https://example.com/"}))
+        .unwrap_err();
+    assert!(
+        matches!(error, PluginError::Timeout(_)),
+        "expected the wall budget to win over the limiter wait, got {error:?}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(5),
+        "wall budget was not respected: {elapsed:?}"
+    );
+    let metrics = rate_limit::plugin_rate_limit_metrics(plugin_id).expect("metrics");
+    // One request for the permit held by the test, one for the rejected call.
+    assert_eq!(metrics.total_requests, 2);
+    assert_eq!(metrics.rate_limit_waits, 1);
+    assert_eq!(metrics.rate_limit_rejections, 1);
+    rate_limit::remove_for_tests(plugin_id);
+}
+
+#[test]
+fn download_media_rate_limit_rejection_is_counted_without_network() {
+    let plugin_id = "org.example.fixture.media-rate-limit";
+    let limiter = rate_limit::install_for_tests(
+        plugin_id,
+        RateLimitConfig {
+            max_concurrent: 1,
+            burst: 1.0,
+            refill_per_second: 0.001,
+            max_wait: Duration::from_millis(40),
+        },
+    );
+    let source = http_test_source(plugin_id);
+    let runtime = PluginRuntime::new(&source).unwrap();
+    let held = limiter.acquire_until(None).expect("hold the only slot");
+    let error = runtime
+        .download_media("https://example.com/media", BTreeMap::new(), 1024)
+        .unwrap_err();
+    assert!(matches!(error, PluginError::Network(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("plugin request rate limited"),
+        "{error}"
+    );
+    let metrics = rate_limit::plugin_rate_limit_metrics(plugin_id).expect("metrics");
+    // One request for the permit held by the test, one for the rejected call.
+    assert_eq!(metrics.total_requests, 2);
+    assert_eq!(metrics.rate_limit_waits, 1);
+    assert_eq!(metrics.rate_limit_rejections, 1);
+    assert_eq!(metrics.upstream_429_responses, 0);
+    drop(held);
+    rate_limit::remove_for_tests(plugin_id);
+}
+
+#[test]
+fn download_media_stream_for_plugin_rate_limit_rejection_is_counted_without_network() {
+    let plugin_id = "org.example.fixture.stream-rate-limit";
+    let limiter = rate_limit::install_for_tests(
+        plugin_id,
+        RateLimitConfig {
+            max_concurrent: 1,
+            burst: 1.0,
+            refill_per_second: 0.001,
+            max_wait: Duration::from_millis(40),
+        },
+    );
+    let mut permissions = base_manifest().permissions;
+    permissions.network = vec!["example.com".into()];
+    let held = limiter.acquire_until(None).expect("hold the only slot");
+    let error = crate::download_media_stream_for_plugin(
+        plugin_id,
+        &permissions,
+        "https://example.com/media",
+        BTreeMap::new(),
+        1024,
+        |_status, _headers| Ok(()),
+        |_chunk| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, PluginError::Network(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("plugin request rate limited"),
+        "{error}"
+    );
+    let metrics = rate_limit::plugin_rate_limit_metrics(plugin_id).expect("metrics");
+    // One request for the permit held by the test, one for the rejected call.
+    assert_eq!(metrics.total_requests, 2);
+    assert_eq!(metrics.rate_limit_waits, 1);
+    assert_eq!(metrics.rate_limit_rejections, 1);
+    assert_eq!(metrics.upstream_429_responses, 0);
+    drop(held);
+    rate_limit::remove_for_tests(plugin_id);
 }

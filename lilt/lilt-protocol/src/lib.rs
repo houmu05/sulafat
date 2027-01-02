@@ -200,6 +200,11 @@ pub mod lilt {
         pub duration: String,
         #[content]
         pub source: String,
+        /// Non-empty when several results in the same list share a normalized
+        /// title and artist (other sources or other versions), for example
+        /// `同曲 · 3 个版本`. The rows themselves are never removed.
+        #[content]
+        pub group_label: String,
     }
 
     /// One album card.
@@ -334,6 +339,8 @@ pub mod lilt {
         #[content]
         pub empty_note: String,
         pub has_playlists: bool,
+        /// Whether this source's playlist list is collapsed on the Playlists page.
+        pub collapsed: bool,
         pub playlists: Vec<RemotePlaylistRow>,
     }
 
@@ -811,8 +818,12 @@ pub mod lilt {
         pub plugin_updates: Vec<PluginUpdateRow>,
         #[content]
         pub plugin_update_repo_url: String,
+        /// Status line for the online (Lua gateway) search.
         #[content]
-        pub online_status: String,
+        pub online_search_status: String,
+        /// Status line for resolving and playing the current online track.
+        #[content]
+        pub online_play_status: String,
         /// Whether the enabled online gateway reports a signed-in account.
         pub online_logged_in: bool,
         #[content]
@@ -978,6 +989,8 @@ pub mod lilt {
         fn open_playlist(&mut self, id: String) -> Result<(), CommandError>;
         /// Re-fetch every enabled Lua gateway's remote playlist list.
         fn sync_remote_playlists(&mut self) -> Result<(), CommandError>;
+        /// Collapse or expand one Lua gateway's remote playlist group.
+        fn toggle_remote_playlist_source(&mut self, id: String) -> Result<(), CommandError>;
         /// Re-fetch the songs of one remote playlist into its cache.
         fn refresh_remote_playlist(&mut self, id: String) -> Result<(), CommandError>;
         /// Play the first cached song of the selected remote playlist.

@@ -2187,13 +2187,19 @@ pub fn online_track_row(app: lilt::Client, track: lilt::OnlineTrackRow) -> impl 
                                 Text(content: track.title, style: body, bold: true, lines: 1)
                             }
                             Text(content: tr! { "zh-Hans" => "{artist} · {album} · {duration}", "en" => "{artist} · {album} · {duration}"; artist: track.artist, album: track.album, duration: track.duration }, style: caption, emphasis: secondary, lines: 1)
+                            if track.group_label != "" {
+                                Text(content: track.group_label, style: caption, emphasis: secondary, lines: 1)
+                            }
                         }
                     } else {
-                        Column(width: 200) {
+                        Column(width: 200, gap: 1) {
                             if track.id == app.current_id {
                                 Text(content: track.title, style: body, bold: true, color: accent, lines: 1)
                             } else {
                                 Text(content: track.title, style: body, bold: true, lines: 1)
+                            }
+                            if track.group_label != "" {
+                                Text(content: track.group_label, style: caption, emphasis: secondary, lines: 1)
                             }
                         }
                     }
@@ -2413,8 +2419,8 @@ pub fn search_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
                     if window.compact {
                         Column(gap: 4) {
                             Text(content: tr! { "zh-Hans" => "在线搜索结果", "en" => "Online results" }, style: headline, bold: true)
-                            if app.online_status != "" {
-                                Text(content: app.online_status, style: caption, emphasis: secondary)
+                            if app.online_search_status != "" {
+                                Text(content: app.online_search_status, style: caption, emphasis: secondary)
                             }
                         }
                     } else {
@@ -2422,7 +2428,7 @@ pub fn search_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl View 
                             Text(content: tr! { "zh-Hans" => "在线搜索结果", "en" => "Online results" }, style: headline, bold: true)
                             Text(content: tr! { "zh-Hans" => "在线来源", "en" => "Online sources" }, style: caption, color: accent)
                             Spacer
-                            Text(content: app.online_status, style: caption, emphasis: secondary)
+                            Text(content: app.online_search_status, style: caption, emphasis: secondary)
                         }
                     }
                     if app.has_online_tracks {
@@ -3880,20 +3886,57 @@ pub fn remote_playlists_section(app: lilt::Client) -> impl View {
                 ForEach(items: app.remote_playlist_sources, key: id) |source| {
                     Stack(variant: panel) {
                         Column(gap: 10, padding: 14) {
-                            Row(gap: 10, align: center) {
-                                Stack(variant: logo, width: 38, height: 38) {
-                                    Column(width: 38, height: 38, align: center, padding_y: 8) {
-                                        Label(title: source.name, icon: "music.note.list", display: icon, color: accent)
-                                    }
-                                }
-                                Column(gap: 2) {
-                                    Text(content: source.name, style: headline, bold: true, lines: 1)
-                                    Text(content: source.detail, style: caption, emphasis: secondary, lines: 1)
-                                }
-                                Spacer
-                                Text(content: source.status, style: caption, emphasis: secondary, lines: 2)
-                            }
                             if source.has_playlists {
+                                Button(id: toggle_remote_playlist_source, label: tr! { "zh-Hans" => "展开或收起 {source} 的歌单", "en" => "Expand or collapse {source} playlists"; source: source.name }, variant: trackbtn, width: fill) {
+                                    Row(gap: 10, padding_x: 12, padding_y: 4, align: center) {
+                                        Stack(variant: logo, width: 38, height: 38) {
+                                            Column(width: 38, height: 38, align: center, padding_y: 8) {
+                                                Label(title: source.name, icon: "music.note.list", display: icon, color: accent)
+                                            }
+                                        }
+                                        Column(gap: 2) {
+                                            Text(content: source.name, style: headline, bold: true, lines: 1)
+                                            Text(content: source.detail, style: caption, emphasis: secondary, lines: 1)
+                                        }
+                                        Spacer
+                                        Text(content: source.status, style: caption, emphasis: secondary, lines: 2)
+                                        if source.collapsed {
+                                            if window.compact {
+                                                Label(title: tr! { "zh-Hans" => "展开", "en" => "Expand" }, icon: "chevron.down", display: icon)
+                                            } else {
+                                                Row(gap: 4, align: center) {
+                                                    Text(content: tr! { "zh-Hans" => "展开", "en" => "Expand" }, style: caption, emphasis: secondary)
+                                                    Label(title: tr! { "zh-Hans" => "展开", "en" => "Expand" }, icon: "chevron.down", display: icon)
+                                                }
+                                            }
+                                        } else {
+                                            if window.compact {
+                                                Label(title: tr! { "zh-Hans" => "收起", "en" => "Collapse" }, icon: "chevron.up", display: icon)
+                                            } else {
+                                                Row(gap: 4, align: center) {
+                                                    Text(content: tr! { "zh-Hans" => "收起", "en" => "Collapse" }, style: caption, emphasis: secondary)
+                                                    Label(title: tr! { "zh-Hans" => "收起", "en" => "Collapse" }, icon: "chevron.up", display: icon)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } => app.toggle_remote_playlist_source(source.id)
+                            } else {
+                                Row(gap: 10, align: center) {
+                                    Stack(variant: logo, width: 38, height: 38) {
+                                        Column(width: 38, height: 38, align: center, padding_y: 8) {
+                                            Label(title: source.name, icon: "music.note.list", display: icon, color: accent)
+                                        }
+                                    }
+                                    Column(gap: 2) {
+                                        Text(content: source.name, style: headline, bold: true, lines: 1)
+                                        Text(content: source.detail, style: caption, emphasis: secondary, lines: 1)
+                                    }
+                                    Spacer
+                                    Text(content: source.status, style: caption, emphasis: secondary, lines: 2)
+                                }
+                            }
+                            if source.has_playlists && !source.collapsed {
                                 Column(gap: 6) {
                                     ForEach(items: source.playlists, key: id) |playlist| {
                                         Button(id: open_remote_playlist, label: playlist.name, variant: trackbtn, width: fill) {
@@ -3914,7 +3957,8 @@ pub fn remote_playlists_section(app: lilt::Client) -> impl View {
                                         } => app.open_playlist(playlist.id)
                                     }
                                 }
-                            } else {
+                            }
+                            if !source.has_playlists {
                                 Text(content: source.empty_note, style: body, emphasis: secondary)
                             }
                         }
@@ -5056,8 +5100,8 @@ pub fn settings_page(app: lilt::Client, #[session] draft: LiltDraft) -> impl Vie
                         }
                     }
                     Text(content: tr! { "zh-Hans" => "需要先在设置 → Lua 插件中启用 Lua 并打开在线音乐插件的开关。扫码与 Cookie 登录都通过插件自己的存储保存登录凭据，不会写入界面状态或日志；短信、密码登录与歌单写入暂未接入界面。", "en" => "Enable Lua under Settings > Lua plugins and switch on the online music plugin first. QR and cookie sign-in store credentials only in the plugin's own storage, never in snapshots or logs; SMS and password login plus playlist writes are not wired into the UI yet." }, style: caption, emphasis: secondary)
-                    if app.online_status != "" {
-                        Text(content: app.online_status, style: caption, emphasis: secondary)
+                    if app.online_search_status != "" {
+                        Text(content: app.online_search_status, style: caption, emphasis: secondary)
                     }
                 }
             }

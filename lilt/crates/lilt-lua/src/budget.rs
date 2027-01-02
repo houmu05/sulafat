@@ -85,6 +85,12 @@ impl Budget {
         self.lock().exhausted
     }
 
+    /// The wall-clock deadline of the current call. Used by host network
+    /// pacing so a rate-limit wait can never outlive the plugin call budget.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.lock().deadline
+    }
+
     pub(crate) fn reason(&self) -> &'static str {
         let state = self.lock();
         if state.exhausted { state.reason } else { "" }

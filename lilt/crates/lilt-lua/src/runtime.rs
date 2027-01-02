@@ -2,10 +2,11 @@
 
 use crate::PluginError;
 use crate::budget::Budget;
-use crate::host::{HostState, LogEntry, install_host};
+use crate::host::{HostRateLimitError, HostState, LogEntry, install_host};
 use crate::http::{self, HttpRequest};
 use crate::manifest::{Manifest, Permissions, validate_manifest};
 use crate::package::PluginSource;
+use crate::rate_limit;
 use crate::value::{DataLimits, json_to_lua, lua_to_json};
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 use serde_json::{Value as Json, json};
@@ -90,6 +91,10 @@ where
 /// Stream a resolved media URL through the same HTTPS transport and manifest
 /// allow-list policy as [`PluginRuntime::download_media`], forwarding chunks
 /// to `on_chunk` instead of buffering the whole response in memory.
+///
+/// This legacy wrapper carries no plugin id, so it is not paced by the
+/// per-plugin limiter. New callers should use
+/// [`download_media_stream_for_plugin`].
 pub fn download_media_stream(
     permissions: &Permissions,
     url: &str,
@@ -98,8 +103,64 @@ pub fn download_media_stream(
     on_response: impl FnMut(u16, &BTreeMap<String, String>) -> Result<(), String>,
     on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<u64, PluginError> {
-    let mut on_response = on_response;
-    let mut on_chunk = on_chunk;
+    download_media_stream_inner(
+        None,
+        permissions,
+        url,
+        headers,
+        max_bytes,
+        on_response,
+        on_chunk,
+    )
+}
+
+/// Same transport, policy and streaming behavior as [`download_media_stream`],
+/// but participates in the host-side per-plugin rate limiter for `plugin_id`
+/// (the plugin's `manifest.id`) and counts upstream HTTP 429 responses for it.
+///
+/// The request waits for a concurrency slot and token up to the limiter's
+/// configured bounded wait. If it still cannot start, it fails with
+/// `PluginError::Network("plugin request rate limited: ...")` without opening
+/// a connection.
+pub fn download_media_stream_for_plugin(
+    plugin_id: &str,
+    permissions: &Permissions,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    max_bytes: usize,
+    on_response: impl FnMut(u16, &BTreeMap<String, String>) -> Result<(), String>,
+    on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, PluginError> {
+    download_media_stream_inner(
+        Some(plugin_id),
+        permissions,
+        url,
+        headers,
+        max_bytes,
+        on_response,
+        on_chunk,
+    )
+}
+
+fn download_media_stream_inner(
+    plugin_id: Option<&str>,
+    permissions: &Permissions,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    max_bytes: usize,
+    mut on_response: impl FnMut(u16, &BTreeMap<String, String>) -> Result<(), String>,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, PluginError> {
+    let _permit = match plugin_id {
+        Some(plugin_id) => Some(rate_limit::acquire_bounded(plugin_id)?),
+        None => None,
+    };
+    let mut record_status = |status: u16, headers: &BTreeMap<String, String>| {
+        if let Some(plugin_id) = plugin_id {
+            rate_limit::record_upstream_status(plugin_id, status);
+        }
+        on_response(status, headers)
+    };
     let request = HttpRequest {
         url: url.to_string(),
         method: "GET".to_string(),
@@ -107,7 +168,7 @@ pub fn download_media_stream(
         body: Vec::new(),
     };
     let mut sink = StreamSink {
-        on_response: &mut on_response,
+        on_response: &mut record_status,
         on_chunk: &mut on_chunk,
         bytes: 0,
     };
@@ -349,7 +410,8 @@ impl PluginRuntime {
             let call: Function = vm.entry.get("call").map_err(lua_error)?;
             let lua_args = json_to_lua(&vm.lua, &args, limits)
                 .map_err(|error| PluginError::Result(format!("args: {error}")))?;
-            call.call::<Value>((operation, lua_args)).map_err(lua_error)
+            call.call::<Value>((operation, lua_args))
+                .map_err(map_lua_call_error)
         };
 
         match outcome {
@@ -578,6 +640,8 @@ impl PluginRuntime {
         headers: BTreeMap<String, String>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, PluginError> {
+        let plugin_id = self.source.manifest.id.as_str();
+        let _permit = rate_limit::acquire_bounded(plugin_id)?;
         let response = http::request_limited(
             &self.source.manifest.permissions,
             HttpRequest {
@@ -589,6 +653,7 @@ impl PluginRuntime {
             max_bytes,
         )
         .map_err(PluginError::Network)?;
+        rate_limit::record_upstream_status(plugin_id, response.status);
         if !(200..300).contains(&response.status) {
             return Err(PluginError::Network(format!(
                 "media request returned HTTP {}",
@@ -650,7 +715,7 @@ impl PluginRuntime {
                     if self.budget.exhausted() {
                         Err(self.timeout_error("console"))
                     } else {
-                        Err(lua_error(error))
+                        Err(map_lua_call_error(error))
                     }
                 }
             }
@@ -677,6 +742,26 @@ impl PluginRuntime {
 
 fn lua_error(error: mlua::Error) -> PluginError {
     PluginError::Lua(error.to_string())
+}
+
+/// Unwrap a host rate-limit rejection raised inside a Rust callback
+/// (`host.http`) so callers see the same explicit error class and message as
+/// the media download helpers instead of an opaque Lua error.
+fn map_lua_call_error(error: mlua::Error) -> PluginError {
+    let mut current = &error;
+    loop {
+        match current {
+            mlua::Error::CallbackError { cause, .. } => current = cause.as_ref(),
+            mlua::Error::ExternalError(inner) => {
+                if let Some(rate_limited) = inner.downcast_ref::<HostRateLimitError>() {
+                    return PluginError::Network(rate_limited.0.clone());
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    lua_error(error)
 }
 
 fn console_format(lua: &Lua, value: Value, limits: DataLimits) -> String {
